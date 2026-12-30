@@ -493,7 +493,7 @@ pub(in crate::server::dashboard) fn render_pings_page(
 }
 
 pub(in crate::server::dashboard) fn render_token_heatmap(
-    rows: &[crate::db::repositories::DashboardTokenActivityRow],
+    rows: &[crate::db::DashboardTokenActivityRow],
     theme: &str,
 ) -> String {
     if rows.is_empty() {
@@ -602,7 +602,7 @@ pub(in crate::server::dashboard) fn render_token_heatmap(
 }
 
 pub(in crate::server::dashboard) fn render_bandwidth_heatmap(
-    rows: &[crate::db::repositories::DashboardTokenActivityRow],
+    rows: &[crate::db::DashboardTokenActivityRow],
     theme: &str,
 ) -> String {
     if rows.is_empty() {

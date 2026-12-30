@@ -6,6 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).parents[2]
 RUST_SRC = ROOT / "rust" / "src"
 PLAN = RUST_SRC / "commercial_plan.rs"
+PLAN_PERSISTENCE = RUST_SRC / "db" / "domains" / "commercial_plan.rs"
 BUDGET = RUST_SRC / "user_budget.rs"
 HOT = RUST_SRC / "db" / "hot_statements.rs"
 MIGRATION = ROOT / "rust/assets/db/migrations/0071_commercial_plans.sql"
@@ -33,7 +34,7 @@ def test_a_plan_reaches_only_the_four_budget_windows() -> None:
 def test_only_the_plan_module_inserts_plan_sourced_rules() -> None:
     offenders: list[str] = []
     for path in sorted(RUST_SRC.rglob("*.rs")):
-        if path == PLAN:
+        if path in (PLAN, PLAN_PERSISTENCE):
             continue
         text = path.read_text(encoding="utf-8")
         for match in re.finditer(
@@ -42,20 +43,23 @@ def test_only_the_plan_module_inserts_plan_sourced_rules() -> None:
             if "'plan'" in match.group(0):
                 offenders.append(path.relative_to(ROOT).as_posix())
     assert not offenders, (
-        "only rust/src/commercial_plan.rs may write a plan-sourced budget rule:\n"
-        + "\n".join(offenders)
+        "only the commercial plan policy and its persistence owner may write a "
+        "plan-sourced budget rule:\n" + "\n".join(offenders)
     )
 
 
 def test_the_admission_evaluator_reads_every_source() -> None:
     hot = HOT.read_text(encoding="utf-8")
     entry = re.search(
-        r'"SELECT model_id, window, max_requests.*?user_budget_rules[^"]*"',
+        r'"SELECT model_id, \\"window\\", max_requests(?:[^"\\]|\\.)*?'
+        r'user_budget_rules(?:[^"\\]|\\.)*?"',
         hot,
         re.DOTALL,
     )
     assert entry, "the admission rule loader must stay in the hot-statement census"
-    assert "source" not in entry.group(0), (
+    statement = entry.group(0)[1:-1].replace('\\"', '"').replace("\\n", "\n")
+    where = statement.split(" WHERE ", 1)[1].split(" ORDER BY ", 1)[0]
+    assert "source" not in where, (
         "the evaluator must read every applicable rule, not filter by source"
     )
     budget = BUDGET.read_text(encoding="utf-8")
@@ -67,11 +71,13 @@ def test_the_admission_evaluator_reads_every_source() -> None:
 
 def test_the_plan_module_is_the_only_materialization_authority() -> None:
     plan = PLAN.read_text(encoding="utf-8")
-    assert "pub async fn assign(" in plan
-    assert "pub async fn unassign(" in plan
-    assert "with_transaction" in plan, "materialization must be one transaction"
-    assert "source = 'plan'" in plan
-    assert "user_admin_audit" in plan, "every plan mutation must be audited"
+    persistence = PLAN_PERSISTENCE.read_text(encoding="utf-8")
+    assert "pub struct CommercialPlanService" in plan
+    assert "pub async fn assign(" in persistence
+    assert "pub async fn unassign(" in persistence
+    assert "sql_transaction" in persistence, "materialization must be one transaction"
+    assert "source = 'plan'" in persistence
+    assert "user_admin_audit" in persistence, "every plan mutation must be audited"
 
 
 def test_the_v71_migration_keeps_the_v70_rule_shape() -> None:

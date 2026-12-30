@@ -387,6 +387,12 @@ envelope and needs its own decision.
   supply can land before or after it; neither gates the other's closure.
 - M041 → M051 (soft): the benchmark store, its projection, and its panel are
   the consumer and the renderer the supply writes for.
+- ADR-0042 → M063 (decision, accepted): the shared persistence contract
+  requires paired SQLite and PostgreSQL schema changes and one logical schema
+  authority.
+- public-production M011 → M063 (soft): the payment route's 401 evidence
+  exposed the missing security-event vocabulary; the corrective is scoped
+  independently and gates no route work.
 
 ## 7. Milestones
 
@@ -2967,6 +2973,16 @@ freshness, `304` path, and security headers hold; every bundled theme's
 public palette digest and the 52-variable count are unchanged; the public
 surface stays script-free; full matrix passes.
 
+Closure: `plans/closure/public-deployment/061-status.md` (`closed`).
+The public-surface presentation defects, the code-owned presentation
+revision, the narrow `group_digits` exposure, the shared form-field rules,
+the public palette digest pin, and the rendered and tooling guards pass;
+Public deployment M064 and Public deployment M065 closed the statistics
+chart labels and the member shell's classic-scrollbar gutter; browser
+measurement at 390x844, 1280x800, 1600x900, and 1920x1080 records zero
+page overflow, and the focused, full serial workspace, and tooling gates
+pass.
+
 Deferred work: operator console presentation (Dashboard M016), member surface
 renderers (Public deployment M062), public palette derivation or output,
 caching the pricing projections, server-side response caching, and
@@ -3021,16 +3037,176 @@ same snippets; zero page-level overflow at 390 on all eight member routes; no
 member response carries a public validator or console stylesheet; full matrix
 passes.
 
+Closure: `plans/closure/public-deployment/062-status.md` (`closed`).
+The member counts, USD labels, 25-row request log with the same cursor link
+above and below the table, visible 12-character password rule, and eleven
+client-configuration disclosures pass; browser measurement at 390x844 and
+1280x800 on all eight member routes for both members records zero page
+overflow, and the focused, full serial workspace, and tooling gates pass.
+
 Deferred work: public stylesheet and public renderer changes (Public
 deployment M061), operator console presentation (Dashboard M016), upstream
 request-log filtering or sorting, scripted controls or copy buttons, and new
 client targets.
 
+### Milestone 63 — Security-event payment-code schema corrective
+
+Class: invariant
+
+Objective: close the paired-schema gap the payment boundary exposed. The
+inbound credit route records `payment_grant_rejected` with principal
+`operator_service`, but the SQLite v88 `security_events` CHECK vocabularies and
+the frozen v87 PostgreSQL baseline's CHECK constraints admit neither, so the
+bounded flush fails and no event persists. Add paired SQLite migration v88
+and generated PostgreSQL migration v89 without rewriting history.
+
+Dependencies: none hard. Public production M011's route evidence exposed the
+gap; ADR-0042 is accepted and ADR-0014/ADR-0015 stand unamended. Public
+deployment M006 and M007 and the security-hardening event store are closed.
+
+Deliverable boundary: SQLite v88 table rebuild and checksums entry; generated
+PostgreSQL v89 CHECK replacement and checksums entry; frozen v87 baseline
+CHECK overrides plus the incremental renderer; schema manifest v88, runtime
+manifest, migration inventories and tests, tooling guards, route payment
+evidence, and documentation. No new event code, principal kind, column,
+table, index, trigger, route, field, configuration leaf, or dependency.
+
+Identifier: `plans/implementation/public-deployment/063-security-event-payment-codes-schema-corrective.md`.
+
+User or operator value: a refused operator credential on the credit route
+leaves the durable security-event row the audit view expects on both SQLite
+and PostgreSQL, instead of failing the flush and dropping the batch.
+
+Exit conditions: both CHECK vocabularies admit the two values; SQLite v88 and
+PostgreSQL v89 preserve rows, ids, and indexes and 087/088 are byte-identical;
+manifest v88 validates the live SQLite schema and the PostgreSQL head is 89
+with matching checksums; the route test persists two rejected events;
+focused, tooling, and full matrix gates pass; PostgreSQL live migration
+results are recorded truthfully as not run where no service exists.
+
+Deferred work: live PostgreSQL migration execution where no service is
+available; any new event code, principal kind, schema object, or payment
+behavior.
+
+### Milestone 64 — Public statistics model-label corrective
+
+Class: polish
+
+Objective: apply the existing `published_model_label` resolver to the public
+statistics daily-traffic chart series so the aligned table's column headers,
+the chart legend's names, the bucket tooltip lines, and the bucket aria-label
+descriptions read the display name for an already-published model and the
+identifier otherwise, matching the leaderboard, *By model* table, model
+directory, model page, comparison page, and pricing rates — without changing
+any figure, window, methodology sentence, disclosure boundary, offering,
+route, query, palette colour, stylesheet, script, asset, or schema.
+
+Dependencies: none hard. Public deployment M061 is implemented and supplied
+the shared resolver and published-offering projection; its closure waits on
+this corrective, so M061 stays implemented until this milestone closes.
+M012 is closure-only and records the finding instead of editing the public
+renderer during its sweep. ADR-0019, ADR-0029, ADR-0036, ADR-0022, and the
+other accepted public-surface decisions remain unchanged.
+
+Deliverable boundary: thread the already-loaded `Option<&PublishedModels>`
+through `render_period_traffic` and the chart helpers, use
+`published_model_label` only in the aligned-table column headers, legend
+names, tooltip lines, and bucket aria-label descriptions, and keep raw model
+identifiers for series matching, segment classes, and ordering. Add focused
+tests for a display name, a published model with no display name, and a
+non-published identifier; update `PUBLIC_PRESENTATION_REVISION` and the
+tooling digest; update the display-name bullet in
+`architecture/deep-dive-dashboard.md`. No public stylesheet, palette,
+52-variable vocabulary, asset manifest, route, query parameter, stored data,
+migration, configuration leaf, or dependency changes.
+
+Identifier: `plans/implementation/public-deployment/064-public-statistics-model-label-corrective.md`.
+
+User or operator value: a reader of the public statistics page sees one
+consistent model name in the daily chart's aligned table, legend, tooltip, and
+spoken description for every model whose offering is published, while an
+unpublished identifier still shows its identifier and never reveals a hidden
+mapping.
+
+Exit conditions: every published model with a display name reads that display
+name in the aligned table column headers, legend, tooltip lines, and bucket
+aria-label descriptions; a published model without a display name and a
+non-published identifier both read the identifier; every figure, caption,
+window, methodology sentence, chart geometry, series order, segment class,
+and disclosure boundary is unchanged; `PUBLIC_PRESENTATION_REVISION` matches
+the tooling digest and the unchanged-revision `304` and code-change `200`
+behaviour holds; the focused statistics, public-surface, and tooling guards
+pass; browser measurement at 390x844 and 1280x800 records the resolved labels
+and zero page overflow; the public palette digest, 52-variable vocabulary,
+stylesheets, manifest, routes, queries, and stored data are unchanged.
+
+Closure: `plans/closure/public-deployment/064-status.md` (`closed`).
+The statistics daily-chart aligned-table headers, legend names, tooltip
+lines, and bucket aria-label descriptions now use `published_model_label`
+for the published offering while non-published identifiers keep their
+identifier; the focused fixture, public-surface targets, tooling guards, and
+390x844 and 1280x800 browser measurements pass.
+
+Deferred work: any chart behaviour, figure, window, methodology, disclosure,
+route, query, or storage change, and any public stylesheet, palette, font,
+script, or third-party asset change.
+
+### Milestone 65 — Member-shell scroll-gutter corrective
+
+Class: polish
+
+Objective: keep the member-shell navigation horizontally scrollable and its
+destinations at least 44px high while preventing a classic scrollbar gutter from
+adding 48px to the header-plus-navigation height at 390x844, so the measured
+shell stays within the 220px bound of M061 on both overlay-scrollbar and
+classic-scrollbar hosts.
+
+Dependencies: none hard. Public deployment M061 is implemented and supplied the
+compact shell, shared `.site-nav` rule, 44px link height, and 220px acceptance
+criterion; its closure waits on this corrective. M062 waits on M061. M012 is
+closure-only and records the finding instead of editing the public stylesheet
+during its sweep. ADR-0019, ADR-0022, and ADR-0026 remain unchanged.
+
+Deliverable boundary: add `scrollbar-width:thin` to the base `.site-nav` rule,
+keep `overflow-x:auto` and every destination unchanged, update
+`PUBLIC_PRESENTATION_REVISION`, extend the member-surface tooling guard, and
+record current browser geometry at 390x844, 1280x800, 1600x900, and 1920x1080.
+No navigation destination, 44px target, public content, figure, window, route,
+query, palette, asset, script, stored value, schema, migration, configuration
+leaf, or dependency changes.
+
+Identifier: `plans/implementation/public-deployment/065-member-shell-scroll-gutter-corrective.md`.
+
+User or operator value: a member on a host that draws classic scrollbars gets
+the compact shell M061 promised, can still reach every destination, and reads
+the page without a 10px shortfall in the first 844px.
+
+Exit conditions: the member landing at 390x844 measures no more than 220px for
+the header plus both navigation rows and still scrolls horizontally; every
+destination remains at least 44px high; public and member routes keep zero page
+overflow at all four measured viewports; the tooling guard passes and fails on a
+deliberate removal; `PUBLIC_PRESENTATION_REVISION` matches the digest; M060's
+validator and 304 behavior, the 52-variable public palette, and all assets stay
+unchanged.
+
+Closure: `plans/closure/public-deployment/065-status.md` (`closed`).
+`.site-nav` now carries `scrollbar-width:thin` beside `overflow-x:auto`; the
+member shell measures 217.03px at 390x844 (inside the 220px bound) with both
+rows scrollable and every destination 44px high, and all measured public and
+member routes keep zero page overflow.
+
+Deferred work: any change to navigation destinations, labels, routes, 44px
+targets, public/member content, figures, windows, queries, stored data, schema,
+migration, configuration, dependency, script, font, third-party asset, or palette
+colour.
+
 ## 8. Cross-cutting requirements
 
 **Storage and migration.** Append-only migrations only; `0059`/`0062` CHECK
-vocabularies change by table rebuild following `0068`. Every new migration
-needs its checksums entry. No edit to v1–v69.
+vocabularies change by table rebuild following `0068`, and migration `0088`
+rebuilds `security_events` for the payment-boundary vocabulary following the
+`0073` pattern. Every new migration needs its checksums entry. No edit to
+v1–v69 or the frozen PostgreSQL 087/088 history.
 
 **Protocol and compatibility.** Public `FiniteRequest`/`CompactAdmittedRequest`
 shapes and the `/v1/models` response are unchanged. Inference surfaces stay as
@@ -3229,5 +3405,8 @@ invariant in §2 regressed.
 | 58 | closed | `plans/implementation/public-deployment/058-the-member-client-configuration-corrective.md` | `plans/closure/public-deployment/058-status.md` | None. Corrective over M055, which is closed; ADR-0019 and ADR-0028 are accepted and no hard dependency is open. A polish milestone: one shared derivation of the base-URL root, a member context that derives its root from its own normalised base URL, and a percent-encoded model chooser query value. No route, published figure, stored value, migration, or configuration leaf, and the operator's command-line output is unchanged apart from the `opencode` renderer's own wall-clock warning timestamp. Implemented and closed at baseline `6a4c49e1`: the shared derivation, the five production sites that route through it, the encoded chooser, the escaped-once model note, and the guard that keeps the member path from growing a second derivation landed. |
 | 59 | closed | `plans/implementation/public-deployment/059-the-response-request-identifier-corrective.md` | `plans/closure/public-deployment/059-status.md` | None. Corrective over M057, which is closed; ADR-0019 and ADR-0032 are accepted and no hard dependency is open. An invariant milestone: one owner writes the member-facing `x-eggpool-request-id` and the pre-existing `x-proxy-request-id` from one bounded value on every post-admission response, the published documentation states the relationship, and the M057 plan's false sentences are corrected. No header is withdrawn, and the request path's writes are unchanged. Implemented and closed at baseline `6a4c49e1`: the one owner that writes both names, the ingress block for the alias, the published documentation's statement of the relationship, and the three corrected sentences of the M057 plan landed. |
 | 60 | closed | `plans/implementation/public-deployment/060-public-page-read-consolidation-and-validators.md` | `plans/closure/public-deployment/060-status.md` | None. No hard dependency; ADR-0017, ADR-0019, ADR-0024, ADR-0028, and ADR-0032 are accepted and the pricing projections are not cached. A polish milestone: consolidated site-content and published-model reads, on-demand catalog parsing, and fresh ETag/304 support for visitor-independent public HTML; no script, route, stored value, migration, or configuration leaf changes. Implemented and closed at baseline `595db2e4`: `site_content` and `published_models` take one acquisition each, directory/model/comparison pages two, catalog JSON is parsed only for page-bounded rows, eligible public HTML carries fresh ETag/304 and `Cache-Control: no-cache` with session-bearing responses excluded, and both pricing projections are read fresh on every request. |
-| 61 | implemented | `plans/implementation/public-deployment/061-public-surface-presentation-corrective.md` | — | Implemented on the working tree at baseline `595db2e4`; not closed (closure needs a commit and a closure record). None. No hard dependency; Public deployment M060 and the earlier public-surface presentation milestones are closed and ADR-0017 to ADR-0036 stay accepted. A polish milestone: presentation fixes across the public site, a code-owned presentation revision for public validators, narrow `group_digits` exposure, shared `.form-field`/`.form-stack`/`.field-help` rules, a public palette digest pin, and new rendered and tooling guards. |
-| 62 | implemented | `plans/implementation/public-deployment/062-member-surface-presentation-corrective.md` | — | Implemented on the working tree at baseline `595db2e4`; Public deployment M061 is implemented on the working tree, not yet closed. Grouped counts, USD labels, the 25-row request log with the same cursor link above and below, the visible 12-character rule, and the eleven client-configuration disclosures, without editing a stylesheet; not closed (closure needs a commit and a closure record). |
+| 61 | closed | `plans/implementation/public-deployment/061-public-surface-presentation-corrective.md` | `plans/closure/public-deployment/061-status.md` | — |
+| 62 | closed | `plans/implementation/public-deployment/062-member-surface-presentation-corrective.md` | `plans/closure/public-deployment/062-status.md` | — |
+| 63 | closed | `plans/implementation/public-deployment/063-security-event-payment-codes-schema-corrective.md` | `plans/closure/public-deployment/063-status.md` | — |
+| 64 | closed | `plans/implementation/public-deployment/064-public-statistics-model-label-corrective.md` | `plans/closure/public-deployment/064-status.md` | — |
+| 65 | closed | `plans/implementation/public-deployment/065-member-shell-scroll-gutter-corrective.md` | `plans/closure/public-deployment/065-status.md` | — |

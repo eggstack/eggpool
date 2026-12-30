@@ -238,29 +238,55 @@ pub fn validate_base_url(base_url: &str) -> Result<(), ClientConfigError> {
     if rest.is_empty() || rest.starts_with('/') || rest.starts_with(':') {
         return Err(ClientConfigError::InvalidBaseUrl);
     }
-    // Explicit authority parse: reject single-label hosts unless loopback.
     let authority = rest.split('/').next().unwrap_or_default();
-    let host = authority.split('@').next_back().unwrap_or_default();
-    let host = host.split(':').next().unwrap_or_default();
-    let is_loopback = host == "localhost" || host.starts_with("127.") || host == "[::1]";
-    if !is_loopback && !host.contains('.') {
+    if authority.is_empty() {
         return Err(ClientConfigError::InvalidBaseUrl);
     }
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, host_port)| host_port)
+        .unwrap_or(authority);
+    let (host, is_ipv6_literal) = if let Some(rest_host) = host_port.strip_prefix('[') {
+        let Some(end) = rest_host.find(']') else {
+            return Err(ClientConfigError::InvalidBaseUrl);
+        };
+        let literal = &rest_host[..end];
+        if literal.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(ClientConfigError::InvalidBaseUrl);
+        }
+        let remainder = &rest_host[end + 1..];
+        if !remainder.is_empty() {
+            let Some(port) = remainder.strip_prefix(':') else {
+                return Err(ClientConfigError::InvalidBaseUrl);
+            };
+            if port.parse::<u16>().is_err() {
+                return Err(ClientConfigError::InvalidBaseUrl);
+            }
+        }
+        (literal, true)
+    } else {
+        match host_port.split_once(':') {
+            Some((host, port)) => {
+                if host.contains(':') || port.parse::<u16>().is_err() {
+                    return Err(ClientConfigError::InvalidBaseUrl);
+                }
+                (host, false)
+            }
+            None => (host_port, false),
+        }
+    };
     if host.is_empty() {
         return Err(ClientConfigError::InvalidBaseUrl);
     }
-    if !base_url.contains("://") {
-        return Err(ClientConfigError::InvalidBaseUrl);
-    }
-    // Preserve original for authority check (case-sensitive host is allowed).
-    let authority = base_url
-        .split("://")
-        .nth(1)
-        .unwrap_or_default()
-        .split('/')
-        .next()
-        .unwrap_or_default();
-    if authority.is_empty() {
+    // Explicit authority parse: reject single-label hosts unless loopback;
+    // bracketed IPv6 literals are complete hosts without a dot.
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host.starts_with("127.")
+        || host
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .is_some_and(|address| address.is_loopback());
+    if !is_loopback && !is_ipv6_literal && !host.contains('.') {
         return Err(ClientConfigError::InvalidBaseUrl);
     }
     Ok(())
@@ -410,5 +436,29 @@ mod tests {
         );
         profile.targets = Vec::new();
         assert!(profile.validate().is_err());
+    }
+
+    #[test]
+    fn base_url_accepts_bracketed_ipv6_and_rejects_malformed_authorities() {
+        assert!(validate_base_url("http://[::1]:11300/v1").is_ok());
+        assert!(validate_base_url("https://[2001:db8::1]/v1").is_ok());
+        assert!(validate_base_url("http://[fe80::1]:11300/prefix/v1").is_ok());
+        assert!(validate_base_url("http://[::1/v1").is_err());
+        assert!(validate_base_url("http://[]/v1").is_err());
+        assert!(validate_base_url("http://[not-ipv6]/v1").is_err());
+        assert!(validate_base_url("http://[::1]extra/v1").is_err());
+        assert!(validate_base_url("http://pool.example:notaport/v1").is_err());
+        let ipv6_profile = ConnectionProfileV1::new(
+            vec![ClientTarget::Codex],
+            "http://[::1]:11300/v1",
+            "EGGPOOL_API_KEY",
+            "/api/integrations/v1/profile",
+            1,
+            None,
+        )
+        .expect("ipv6 profile");
+        let token = crate::token::encode_profile(&ipv6_profile).expect("encode");
+        let decoded = crate::token::decode_profile(&token).expect("decode");
+        assert_eq!(decoded, ipv6_profile);
     }
 }

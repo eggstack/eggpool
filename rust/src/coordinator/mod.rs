@@ -29,6 +29,8 @@ pub use failure::{
     FailureObservation, FailureSource, NextAction, ProviderModelPresence, RetryPolicy, RetryScope,
     classify, is_wire_rejection_signal, parse_retry_after, retry_after_from_headers,
 };
+#[cfg(test)]
+pub(crate) use finalization::TestForcedFailure;
 pub use finalization::{
     DurableFinalizer, FinalizationCommand, FinalizationData, FinalizationDrainError,
     FinalizationError, FinalizationHandle, FinalizationOutcome, FinalizationProgress,
@@ -41,6 +43,7 @@ pub use finite::{
     filter_response_headers, remote_compaction_capable,
 };
 
+pub(crate) use publication::PublishedAttemptGuard;
 pub use publication::{
     FinalizationIdentity, PostCommitInterruption, PublicationError, PublicationFaultInjector,
     PublicationInput, PublicationOutcome, PublicationService, PublicationStage, PublishedAttempt,
@@ -76,7 +79,6 @@ pub use endpoints::{
     execute_stream, new_proxy_request_id, parse_provider_qualified_model,
     validate_responses_stateless,
 };
-pub(crate) use finalization::release_claim;
 pub use semantic::{
     ModelSelection, SELECTOR_MAX_RESPONSE_BYTES, SelectionSource, SelectorDiagnostics,
     SelectorFallback, SelectorPrompt, SemanticSelector, build_semantic_view, compile_repair_prompt,

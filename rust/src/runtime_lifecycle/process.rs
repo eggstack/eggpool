@@ -19,10 +19,11 @@ use crate::{
 };
 
 use super::{
-    ActiveGenerationDiagnostics, GenerationBuildError, PublicationDiagnostics,
-    ReloadDiagnosticRecord, ReloadDiagnostics, RetentionStatusStore, RuntimeDiagnosticsSnapshot,
-    RuntimeManager, RuntimeTaskCapability, RuntimeTaskSupervisor, ShutdownDiagnostics,
-    StartupRecoveryError, StartupRecoveryReport, TaskSpecError, TaskTransition,
+    ActiveGenerationDiagnostics, FinalizationSupervisorDiagnostics, GenerationBuildError,
+    PublicationDiagnostics, ReloadDiagnosticRecord, ReloadDiagnostics, RetentionStatusStore,
+    RuntimeDiagnosticsSnapshot, RuntimeManager, RuntimeTaskCapability, RuntimeTaskSupervisor,
+    ShutdownDiagnostics, StartupRecoveryError, StartupRecoveryReport, TaskSpecError,
+    TaskTransition,
 };
 use super::{
     RuntimeDiagnosticState, bounded_strings, bounded_text, digest_prefix, format_reload_category,
@@ -36,6 +37,7 @@ use super::{
 pub struct ProcessRuntime {
     database: Database,
     model_router_affinity: Arc<ModelRouterAffinity>,
+    capacity_registry: crate::routing::CapacityRegistry,
     wire_profile_resolver: WireResolver,
     config_path: Option<PathBuf>,
     task_supervisor: RuntimeTaskSupervisor,
@@ -48,6 +50,7 @@ pub struct ProcessRuntime {
     startup_recovery_report: Arc<Mutex<Option<StartupRecoveryReport>>>,
     retention_status: Arc<RetentionStatusStore>,
     diagnostics: Arc<Mutex<RuntimeDiagnosticState>>,
+    coordination: Arc<Mutex<Option<Arc<crate::coordination::SharedCoordination>>>>,
 }
 
 impl Clone for ProcessRuntime {
@@ -55,6 +58,7 @@ impl Clone for ProcessRuntime {
         Self {
             database: self.database.clone(),
             model_router_affinity: Arc::clone(&self.model_router_affinity),
+            capacity_registry: self.capacity_registry.clone(),
             wire_profile_resolver: self.wire_profile_resolver.clone(),
             config_path: self.config_path.clone(),
             task_supervisor: self.task_supervisor.clone(),
@@ -67,6 +71,7 @@ impl Clone for ProcessRuntime {
             startup_recovery_report: Arc::clone(&self.startup_recovery_report),
             retention_status: Arc::clone(&self.retention_status),
             diagnostics: Arc::clone(&self.diagnostics),
+            coordination: Arc::clone(&self.coordination),
         }
     }
 }
@@ -115,6 +120,7 @@ impl ProcessRuntime {
         Ok(Self {
             database,
             model_router_affinity: Arc::new(ModelRouterAffinity::new()),
+            capacity_registry: crate::routing::CapacityRegistry::new(),
             wire_profile_resolver: WireResolver::new(WireResolverConfig::default()),
             config_path: None,
             task_supervisor: RuntimeTaskSupervisor::with_callbacks(callbacks),
@@ -127,6 +133,7 @@ impl ProcessRuntime {
             startup_recovery_report: Arc::new(Mutex::new(None)),
             retention_status,
             diagnostics: Arc::new(Mutex::new(RuntimeDiagnosticState::default())),
+            coordination: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -160,6 +167,20 @@ impl ProcessRuntime {
         Ok(runtime)
     }
 
+    /// Build a process runtime that resolves config-adjacent secrets without
+    /// installing the long-lived automatic-backup callback. Short-lived
+    /// operator commands use this so a generation can read the adjacent
+    /// `.env` file without registering a task-supervisor callback.
+    pub fn with_config_path_and_config_without_backup(
+        database: Database,
+        config_path: impl Into<PathBuf>,
+        config: &Config,
+    ) -> Result<Self, GenerationBuildError> {
+        let mut runtime = Self::new_with_config(database, config)?;
+        runtime.config_path = Some(config_path.into());
+        Ok(runtime)
+    }
+
     pub fn with_config_path_and_config(
         database: Database,
         config_path: impl Into<PathBuf>,
@@ -176,6 +197,51 @@ impl ProcessRuntime {
 
     pub fn database(&self) -> Database {
         self.database.clone()
+    }
+
+    /// The shared coordination handle selected for this process, or `None` in
+    /// single mode (and before multi-mode startup installs it).
+    pub(crate) fn coordination(&self) -> Option<Arc<crate::coordination::SharedCoordination>> {
+        self.coordination
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Install shared coordination in multi mode. Single mode retains the
+    /// process-local limiters and performs no coordination startup.
+    pub(crate) async fn start_coordination(
+        &self,
+        config: &Config,
+    ) -> Result<(), crate::coordination::CoordinationError> {
+        if config.resolved_cluster_mode() != crate::config::ClusterMode::Multi {
+            tracing::info!(
+                cluster_mode = "single",
+                backend = ?self.database.backend(),
+                coordination = false,
+                "cluster coordination mode selected"
+            );
+            return Ok(());
+        }
+        let coordination =
+            crate::coordination::SharedCoordination::start(self.database.clone()).await?;
+        let schema_version = crate::db::MigrationRunner::postgres_migrations()
+            .last()
+            .map_or(0, |migration| migration.version);
+        tracing::info!(
+            cluster_mode = "multi",
+            node_id = coordination.node_id(),
+            backend = "postgres",
+            schema_version,
+            coordination = true,
+            "shared cluster coordination started"
+        );
+        *self
+            .coordination
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Arc::clone(&coordination));
+        self.task_supervisor.set_coordination(Some(coordination));
+        Ok(())
     }
 
     pub fn model_router_affinity(&self) -> Arc<ModelRouterAffinity> {
@@ -199,6 +265,12 @@ impl ProcessRuntime {
 
     pub fn config_path(&self) -> Option<&Path> {
         self.config_path.as_deref()
+    }
+
+    /// The process-lifetime capacity registry. Every generation shares this
+    /// handle so a reload never duplicates counters or strands waiters.
+    pub fn capacity_registry(&self) -> crate::routing::CapacityRegistry {
+        self.capacity_registry.clone()
     }
 
     pub fn task_supervisor(&self) -> RuntimeTaskSupervisor {
@@ -277,9 +349,9 @@ impl ProcessRuntime {
     ) -> Result<TaskTransition, TaskSpecError> {
         self.task_supervisor.set_generation_manager(manager);
         let current = self.task_supervisor.active_specs();
-        let candidate = self
-            .task_supervisor
-            .available_specs_for_config(config, true);
+        let candidate =
+            self.task_supervisor
+                .available_specs_for_config_near(config, true, self.config_path());
         let mut diff = self.task_supervisor.prepare_diff(&current, &candidate)?;
         diff.commit().await
     }
@@ -404,6 +476,16 @@ impl ProcessRuntime {
                 finalization_active_jobs: finalization.active_jobs,
                 finalization_capacity: finalization.capacity,
             },
+            finalization_supervisor: FinalizationSupervisorDiagnostics {
+                active_jobs: finalization.active_jobs,
+                waiting_registrations: finalization.waiting_registrations,
+                capacity: finalization.capacity,
+                capacity_waits: finalization.capacity_waits,
+                abandoned_registrations: finalization.abandoned_registrations,
+                refused_registrations: finalization.refused_registrations,
+                failed_jobs: finalization.failed_jobs,
+                last_failure_present: finalization.last_failure.is_some(),
+            },
             publication: PublicationDiagnostics {
                 publication_epoch: manager_snapshot.publication_epoch,
                 admission_closed: manager_snapshot.admission_closed,
@@ -429,6 +511,21 @@ impl ProcessRuntime {
             counters: diagnostics.counters,
             retention: self.retention_status.status(),
             metrics: self.metrics_coalescer.snapshot(),
+            capacity: self
+                .capacity_registry
+                .metrics()
+                .into_iter()
+                .take(256)
+                .map(|metrics| super::CapacityDiagnostics {
+                    key_kind: metrics.key.kind().as_str().to_owned(),
+                    key: metrics.key.canonical_id(),
+                    active: metrics.active,
+                    max_observed: metrics.max_observed,
+                    queued: metrics.queued,
+                    wait_buckets: metrics.wait_samples,
+                    overflow_count: metrics.overflow_count,
+                })
+                .collect(),
         }
     }
 }

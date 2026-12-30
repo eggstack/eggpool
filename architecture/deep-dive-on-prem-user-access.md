@@ -62,11 +62,20 @@ bytes.
 Password hashing is Argon2id with fixed parameters (`m = 19456`, `t = 2`,
 `p = 1`) and a per-password salt. `verify_password` rejects any stored hash
 whose algorithm, version, or parameters differ from the pinned values, so a
-weakened or foreign hash cannot be accepted. Hashing runs on a bounded
-two-slot semaphore *before* the SQLite gate is acquired, so a slow hash never
-holds the single database gate. An unknown username is verified against a
-lazily initialized dummy hash, so a missing user and a wrong password take the
-same work.
+weakened or foreign hash cannot be accepted. One process-wide semaphore sizes
+both hashing and verification from a code-owned CPU-derived budget
+(`hash_worker_budget`): available parallelism clamped to a floor of two and a
+ceiling of eight workers, with roughly 19 MiB of Argon2 working memory per
+active worker (at most about 152 MiB at the ceiling). The budget is computed
+once from `std::thread::available_parallelism` and has no configuration leaf
+or environment override. A permit waits at most the existing five seconds and
+returns the existing `HashWorker` refusal when the budget is saturated instead
+of queueing unbounded blocking work; the permit is owned by the blocking
+closure until the Argon2 work exits, even if the async caller is cancelled.
+Hashing runs in `spawn_blocking` *before* the SQLite gate is acquired, so the
+current-thread runtime stays responsive and a slow hash never holds the single
+database gate. An unknown username is verified against a lazily initialized
+dummy hash, so a missing user and a wrong password take the same work.
 
 Personal API credentials are high-entropy `epk1_<selector>_<secret>` tokens.
 Only the SHA-256 digest is stored; the row is found by the non-secret
@@ -166,6 +175,24 @@ deliberately survives, because clearing it would let any valid account reset an
 address's cross-account failure budget and multiply that address's brute-force
 throughput without bound. Failed token digests are remembered for one second so
 a repeated wrong token is rejected before it reaches SQLite.
+
+In multi mode the same login limits, window, bucket capacity, and eviction
+order are stored in `coordination_throttles` and shared across nodes. Each
+operation locks only its hashed namespace keys — account and IP together in
+sorted/deduplicated order for `login_allowed` and failure recording, account
+for `clear_login_failures`, and registration/personal-token keys for their
+operations — plus the shared node-lease key; lock names never expose raw
+usernames, IP addresses, or tokens. Where a missing or expired key needs the
+exact live bucket count or oldest-row eviction, a two-pass outer retry
+pre-locks only the narrow login-bucket or registration-bucket namespace gate
+before `BEGIN`; existing active keys never take that gate and update under
+their subject key alone. Registration keeps its typed
+`Admitted`/`Exceeded`/`AtCapacity` verdicts, login and token buckets keep
+exact eviction order, and clearing removes only the matching login-account
+row. Every shared operation verifies the live node lease read-only, uses
+database time, and fails closed on lease, database, or cancellation failure;
+session, CSRF, cookie, status/`Retry-After`, and account-enumeration responses
+are unchanged, and no auth outcome is lease-cached.
 
 `web_session::SessionFence` is the transaction-time fence for browser-originated
 mutations. It binds a mutation to the exact session and privilege snapshot
@@ -536,6 +563,23 @@ override applies to the next registration because `effective_verification` reads
 it per call; only the configured baseline and the routes themselves are
 restart-required, and the page says exactly that.
 
+## Multi-instance persistence and mutation boundary
+
+In multi mode, every node reads the same PostgreSQL-backed identities,
+credentials, browser sessions, and session CSRF digests. Login-failure,
+registration-action, and personal-token throttles use shared coordination and
+database time; a coordination failure refuses authentication/intake instead
+of falling back to a node-local throttle. The registration feature still
+requires its public route gates and configured intake path.
+
+Member self-service personal-upstream add/remove operations are refused
+before any database or local file write in multi mode. `personal_upstream.rs`
+scopes this guard to self-service (`require_self_service: true`). The active
+administrator/operator/CLI path uses `require_self_service: false` and may add
+or remove a personal upstream in multi mode. Configuration and `.env` secret
+files remain operator-managed and must be kept equivalent on every node;
+EggPool does not distribute those files or secrets.
+
 ## Durable tables
 
 Identity, session, policy, budget, upstream, and security-event tables are additive migrations of the embedded chain:
@@ -556,6 +600,7 @@ Identity, session, policy, budget, upstream, and security-event tables are addit
 | 70 `anchored_budget_windows` | `window` CHECK widened on `user_budget_rules`, `user_budget_usage`, `user_budget_rule_audit`, `instance_budget_rules`, `instance_budget_usage`, `instance_budget_rule_audit`; `user_budget_periods`, `instance_budget_periods`; `five_hour_start` and `week_start` on both reservation tables |
 | 72 `registration` | `policy_state.registration_verification_required`, `pending_registrations`, `email_tokens` |
 | 73 `security_event_registration_codes` | `security_events` rebuilt to add `registration_throttled`, `verification_rejected`, `recovery_throttled` |
+| 88 `security_event_payment_codes` | `security_events` rebuilt to add `payment_grant_rejected` and `operator_service` |
 
 Anchored budget windows keep their start in `user_budget_periods` and
 `instance_budget_periods` rather than deriving it from the clock. `BudgetWindow`
@@ -596,9 +641,10 @@ digests only, plus the environment file when the backup includes it.
 - An anchored budget period starts only from an admitted request: a denial
   leaves no period, a retry reuses its request's periods, a request keeps
   counting against the period it was admitted in, and a period never moves
-  backwards. Usage rows are keyed by `window_start`, so one period is shared
-  per user and window (and per window at instance scope) rather than per rule
-  scope.
+  backwards. Reads never persist or fabricate a period; an expired stored period
+  reads as `(not started)` until the next admission opens a new one. Usage rows
+  are keyed by `window_start`, so one period is shared per user and window (and
+  per window at instance scope) rather than per rule scope.
 - A personal upstream account is selectable only by its owner. No binding
   means the account stays shared. The instance grant defaults to deny and
   does not change routing. Disabling a user withdraws that user's active

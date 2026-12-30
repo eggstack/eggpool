@@ -246,8 +246,11 @@ Only an admitted request creates a period. A denied request leaves none behind,
 and a retry reuses the periods of the request it retries instead of claiming new
 ones. A request keeps counting against the period it was admitted in even after
 that period has ended. `/api/user-budget` and the admin views show the period
-start for an anchored rule, and a rule that never admitted a request reports
-`(not started)` rather than a fabricated date.
+start for an anchored rule, and a rule with no current period — one that never
+admitted a request, or whose stored period has ended and has not yet been
+reopened by an admission — reports `(not started)` with zero usage rather than
+a fabricated date or the expired period's totals. A read never creates, advances,
+or rewrites a period.
 
 Period rows are keyed per user and window, and per window at the instance
 scope, deliberately not per rule scope. Usage rows are keyed by `(user_id,

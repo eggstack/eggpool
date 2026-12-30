@@ -9,8 +9,10 @@ See also the review index in [overview.md](overview.md) (§8).
 `rust/src/health/` owns account health, bounded backoff, circuit breaking, narrow effect
 application, per-model quarantine, and restart-safety persistence. Authority files are
 `mod.rs`, `health_manager.rs`, `backoff.rs`, `circuit_breaker.rs`,
-`quarantine.rs`, and `repository.rs`. The module never retries requests, chooses
-destinations, or finalizes durable request rows.
+`quarantine.rs`, and `repository.rs`. Durable backoff/quarantine SQL and row mapping
+are owned by `db/domains/health.rs`; `repository.rs` is the health-domain adapter.
+The module never retries requests, chooses destinations, or finalizes durable request
+rows.
 
 ## Health manager
 
@@ -175,6 +177,17 @@ reads cached snapshots with no outbound provider probes and no writes; it does n
 the durable tables. A restart therefore observes the persisted backoff and quarantine
 because generation build hydrated them into the in-memory state, not because readiness
 reads them.
+
+## Shared visibility in multi mode
+
+Each generation keeps node-local health/quarantine and quota projections, but
+multi-mode routers check PostgreSQL visibility revisions before using them.
+During admissions, revision checks occur no more often than once every five
+seconds, and a complete durable refresh is forced when 30 seconds have elapsed,
+so scoring is boundedly stale rather than synchronously replicated. A revision
+or hydration failure fails admission with the existing coordination-unavailable
+path; it does not route on the stale projection. Shared hard-quota admission uses transactional reservations, not
+this advisory scoring refresh (see [Routing](deep-dive-routing.md)).
 
 ## Invariants
 

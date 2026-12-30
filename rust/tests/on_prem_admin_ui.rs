@@ -1889,7 +1889,9 @@ async fn personal_upstream_browser_grant_never_echoes_the_key() {
     )
     .await;
     assert!(users.contains("action=\"/admin/users/upstream/grant\""));
-    assert!(!users.contains("name=\"secret\""));
+    assert!(users.contains("action=\"/admin/users/upstream/add\""));
+    assert!(users.contains("type=\"password\" name=\"secret\""));
+    assert!(!users.contains(secret));
     let granted = http_request(
         address,
         "POST",
@@ -2105,6 +2107,14 @@ async fn routing_policy_mutations_refuse_a_bad_token_and_a_non_admin_principal()
             "/admin/routing/metadata/remove",
             "model=model-a&provider=provider-a",
         ),
+        (
+            "/admin/routing/capacity",
+            "key_kind=provider&provider=provider-a&max_concurrent=2&queue_depth=1&wait_budget_ms=100&enabled=1",
+        ),
+        (
+            "/admin/routing/capacity/remove",
+            "key_kind=provider&provider=provider-a",
+        ),
     ];
     for (path, fields) in mutations {
         let forged = format!("{fields}&csrf=forged-token");
@@ -2168,7 +2178,7 @@ async fn routing_policy_mutations_refuse_a_bad_token_and_a_non_admin_principal()
         revision, 1,
         "a refused mutation never advances the revision"
     );
-    let counts: (i64, i64, i64) = database
+    let counts: (i64, i64, i64, i64) = database
         .call(|connection| {
             let policies =
                 connection.query_row("SELECT COUNT(*) FROM provider_model_policy", [], |row| {
@@ -2183,13 +2193,16 @@ async fn routing_policy_mutations_refuse_a_bad_token_and_a_non_admin_principal()
                 connection.query_row("SELECT COUNT(*) FROM routing_policy_audit", [], |row| {
                     row.get(0)
                 })?;
-            Ok((policies, metadata, audit))
+            let capacity =
+                connection
+                    .query_row("SELECT COUNT(*) FROM capacity_policy", [], |row| row.get(0))?;
+            Ok((policies, metadata, audit, capacity))
         })
         .await
         .unwrap();
     assert_eq!(
         counts,
-        (0, 0, 0),
+        (0, 0, 0, 0),
         "a refused mutation writes no policy and no audit row"
     );
     let mode: String = database
@@ -2254,7 +2267,6 @@ async fn the_accounts_page_shows_the_redistribution_attestation_state() {
     };
     provider.accounts.push(eggpool::config::AccountConfig {
         name: "attested-account".into(),
-        redistribution_approved: true,
         ..Default::default()
     });
     provider.accounts.push(eggpool::config::AccountConfig {
@@ -2305,7 +2317,7 @@ async fn the_accounts_page_shows_the_redistribution_attestation_state() {
     )
     .await;
     assert!(page.starts_with("HTTP/1.1 200"), "{page}");
-    assert!(page.contains(">Attested</th>"), "{page}");
+    assert!(!page.contains(">Attested</th>"), "{page}");
     assert!(page.contains("attested-account"), "{page}");
     assert!(page.contains("plain-account"), "{page}");
 
@@ -3222,6 +3234,130 @@ async fn the_profiles_page_states_the_declared_public_admission_ceiling() {
         page.contains("600000 requests per minute across the instance (operator-configured)"),
         "the half the operator configured is named as the operator's own: {page}"
     );
+
+    shutdown(handle, task).await;
+    database.close().await.unwrap();
+}
+
+/// The console's model facts form writes through the shared service: the
+/// default "Unchanged" visibility, blank optional facts, and the clear-all
+/// benchmark submit must all reach the handler instead of failing form parsing.
+#[tokio::test]
+async fn the_administrator_model_facts_form_saves_sparse_facts_and_clears_benchmarks() {
+    let (_directory, database, address, handle, task) = managed_member_instance(false).await;
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO models (model_id, display_name, protocol, capabilities, source_metadata) \
+                 VALUES ('m051-console', 'm051-console', 'openai', '{}', '{}')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let origin = format!("http://{address}");
+    let (_session, csrf, admin_cookies) = administrator_session(address).await;
+    let referer = format!("{origin}/models/m051-console");
+
+    // Default "Unchanged" visibility plus empty optional inputs must save the
+    // one supplied fact and leave the other facts absent.
+    let saved = browser_form_post(
+        address,
+        "/admin/models/facts",
+        &format!(
+            "action=facts&model_id=m051-console&family=Console+family&license=&display_name=&operator_note=&hidden=&csrf={csrf}"
+        ),
+        Some(&admin_cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert!(saved.starts_with("HTTP/1.1 303"), "{saved}");
+    assert_eq!(
+        response_header(&saved, "location").as_deref(),
+        Some("/models")
+    );
+    let detail_json: String = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT detail_json FROM model_info_canonical WHERE model_id='m051-console'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    let detail: serde_json::Value = serde_json::from_str(&detail_json).unwrap();
+    assert_eq!(detail["family"], "Console family");
+    assert!(detail.get("license").is_none(), "{detail}");
+    assert!(detail.get("display_name").is_none(), "{detail}");
+    assert!(detail.get("operator_note").is_none(), "{detail}");
+
+    // A visibility-only save with every fact input blank must not be refused
+    // as an empty fact update.
+    let hidden = browser_form_post(
+        address,
+        "/admin/models/facts",
+        &format!(
+            "action=facts&model_id=m051-console&family=&license=&display_name=&operator_note=&hidden=1&csrf={csrf}"
+        ),
+        Some(&admin_cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert!(hidden.starts_with("HTTP/1.1 303"), "{hidden}");
+    let hide_benchmark_sources: i64 = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT hide_benchmark_sources FROM model_info_overrides WHERE model_id='m051-console'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(hide_benchmark_sources, 1);
+
+    // Adding a benchmark and then clearing every benchmark both work through
+    // the console.
+    let added = browser_form_post(
+        address,
+        "/admin/models/facts",
+        &format!(
+            "action=benchmark&model_id=m051-console&benchmark_name=mmlu&benchmark_score=0.82&benchmark_source=vendor-a&benchmark_observed_at=2026-01-01T00%3A00%3A00Z&csrf={csrf}"
+        ),
+        Some(&admin_cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert!(added.starts_with("HTTP/1.1 303"), "{added}");
+    let cleared = browser_form_post(
+        address,
+        "/admin/models/facts",
+        &format!(
+            "action=clear-benchmark&model_id=m051-console&benchmark_name=&benchmark_source=&clear_all=1&csrf={csrf}"
+        ),
+        Some(&admin_cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert!(cleared.starts_with("HTTP/1.1 303"), "{cleared}");
+    let detail_json: String = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT detail_json FROM model_info_canonical WHERE model_id='m051-console'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    let detail: serde_json::Value = serde_json::from_str(&detail_json).unwrap();
+    assert!(detail.get("benchmarks").is_none(), "{detail}");
 
     shutdown(handle, task).await;
     database.close().await.unwrap();

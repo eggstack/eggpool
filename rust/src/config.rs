@@ -6,7 +6,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -141,9 +143,41 @@ pub const RETIRED_WORKER_THREADS_KEY: &str = "database.worker_threads";
 /// being accepted in 0.9.1.
 pub const RETIRED_WORKER_THREADS_LAST_ACCEPTED_RELEASE: &str = "0.9.1";
 
+/// The retired per-account redistribution attestation key.
+///
+/// The loader accepts the key for one release, ignores its value, and never
+/// reads it. The notice names the key and the release in which the key stops
+/// being accepted.
+pub const RETIRED_REDISTRIBUTION_APPROVED_KEY: &str =
+    "providers.<id>.accounts.redistribution_approved";
+
+/// The release in which the retired attestation key stops being accepted.
+pub const RETIRED_REDISTRIBUTION_APPROVED_LAST_ACCEPTED_RELEASE: &str = "0.9.1";
+
+/// The persistence backend an instance uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DatabaseBackend {
+    /// Local/on-prem SQLite: the single connection, gate, and worker.
+    #[default]
+    Sqlite,
+    /// Single-node PostgreSQL: bounded pool over the async driver.
+    Postgres,
+}
+
+impl DatabaseBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sqlite => "sqlite",
+            Self::Postgres => "postgres",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct DatabaseConfig {
+    pub backend: DatabaseBackend,
     pub path: String,
     pub busy_timeout_ms: u32,
     pub wal: bool,
@@ -154,16 +188,24 @@ pub struct DatabaseConfig {
     #[serde(skip_serializing, rename = "worker_threads")]
     pub retired_worker_threads: Option<u8>,
     pub journal_size_limit: Option<u64>,
+    /// The environment variable name holding the PostgreSQL connection URL.
+    /// It is a name only; the value never enters the configuration model.
+    pub url_env: Option<String>,
+    /// Bounded PostgreSQL pool capacity.
+    pub pool_max_connections: u32,
 }
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
+            backend: DatabaseBackend::Sqlite,
             path: default_database_path(),
             busy_timeout_ms: 5000,
             wal: true,
             synchronous: "NORMAL".into(),
             retired_worker_threads: None,
             journal_size_limit: None,
+            url_env: None,
+            pool_max_connections: 8,
         }
     }
 }
@@ -221,9 +263,75 @@ impl DeploymentConfig {
         &self,
         config: &Config,
     ) -> Result<crate::deployment::DeploymentProfile, ConfigError> {
-        crate::deployment::resolve(&self.profile, config)
+        self.resolve_near(config, None)
+    }
+
+    /// Resolve and check the declared profile, resolving environment-backed
+    /// secrets from the process environment and the config-adjacent env file.
+    pub fn resolve_near(
+        &self,
+        config: &Config,
+        config_path: Option<&Path>,
+    ) -> Result<crate::deployment::DeploymentProfile, ConfigError> {
+        crate::deployment::resolve_near(&self.profile, config, config_path)
             .map_err(|error| ConfigError::validation(error.to_string()))
     }
+}
+
+/// Whether this process is the only node serving the deployment or one node
+/// of an explicitly configured shared-PostgreSQL fleet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClusterMode {
+    /// The deployment's existing process-local coordination and in-memory
+    /// limiters. This is the default and leaves SQLite and single-node
+    /// PostgreSQL behavior unchanged.
+    #[default]
+    Single,
+    /// Several operator-public nodes share one PostgreSQL database and
+    /// coordinate admission, capacity, health/quota visibility, and global
+    /// background work through it. No local SQLite fallback exists.
+    Multi,
+}
+
+impl ClusterMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Multi => "multi",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "single" => Some(Self::Single),
+            "multi" => Some(Self::Multi),
+            _ => None,
+        }
+    }
+
+    pub const fn accepted_values() -> &'static str {
+        "single, multi"
+    }
+}
+
+/// Cluster coordination selection. The default keeps every existing
+/// deployment on its process-local implementation.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ClusterConfig {
+    pub mode: String,
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            mode: ClusterMode::Single.as_str().to_owned(),
+        }
+    }
+}
+
+fn bounded_config_value(value: &str) -> String {
+    value.chars().take(64).collect()
 }
 
 /// Longest operator-supplied brand name.
@@ -503,16 +611,17 @@ impl EmailConfig {
     /// The value is returned only to the mailer that must present it.
     #[must_use]
     pub fn resolved_password(&self) -> Option<String> {
+        self.resolved_password_near(None)
+    }
+
+    /// Resolve the SMTP password, inline value first, then the process
+    /// environment or the config-adjacent env file. The value is never logged.
+    #[must_use]
+    pub fn resolved_password_near(&self, config_path: Option<&Path>) -> Option<String> {
         self.password
             .as_ref()
             .map(|secret| secret.expose_secret().to_owned())
-            .or_else(|| {
-                if self.password_env.trim().is_empty() {
-                    None
-                } else {
-                    env::var(self.password_env.trim()).ok()
-                }
-            })
+            .or_else(|| secret_from_env(config_path, self.password_env.trim()))
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
     }
@@ -651,16 +760,17 @@ impl BillingConfig {
     /// rejects as unauthenticated while looking configured here.
     #[must_use]
     pub fn resolved_token(&self) -> Option<String> {
+        self.resolved_token_near(None)
+    }
+
+    /// Resolve the bearer credential, inline value first, then the process
+    /// environment or the config-adjacent env file. The value is never logged.
+    #[must_use]
+    pub fn resolved_token_near(&self, config_path: Option<&Path>) -> Option<String> {
         self.token
             .as_ref()
             .map(|secret| secret.expose_secret().to_owned())
-            .or_else(|| {
-                if self.token_env.trim().is_empty() {
-                    None
-                } else {
-                    env::var(self.token_env.trim()).ok()
-                }
-            })
+            .or_else(|| secret_from_env(config_path, self.token_env.trim()))
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
     }
@@ -680,7 +790,14 @@ impl BillingConfig {
     /// `local` configuration fail to load.
     #[must_use]
     pub fn is_deliverable(&self) -> bool {
-        self.has_endpoint() && self.resolved_token().is_some()
+        self.is_deliverable_near(None)
+    }
+
+    /// Whether the section can actually deliver with a credential resolved
+    /// from the process environment or the config-adjacent env file.
+    #[must_use]
+    pub fn is_deliverable_near(&self, config_path: Option<&Path>) -> bool {
+        self.has_endpoint() && self.resolved_token_near(config_path).is_some()
     }
 
     /// The endpoint split into the origin a transport is built from and the
@@ -810,16 +927,17 @@ impl PaymentsConfig {
     /// key, so an unresolved secret can never silently sign anything.
     #[must_use]
     pub fn resolved_signing_key(&self) -> Option<String> {
+        self.resolved_signing_key_near(None)
+    }
+
+    /// Resolve the redirect signing key, inline value first, then the process
+    /// environment or the config-adjacent env file. The value is never logged.
+    #[must_use]
+    pub fn resolved_signing_key_near(&self, config_path: Option<&Path>) -> Option<String> {
         self.signing_key
             .as_ref()
             .map(|secret| secret.expose_secret().to_owned())
-            .or_else(|| {
-                if self.signing_key_env.trim().is_empty() {
-                    None
-                } else {
-                    env::var(self.signing_key_env.trim()).ok()
-                }
-            })
+            .or_else(|| secret_from_env(config_path, self.signing_key_env.trim()))
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
     }
@@ -828,16 +946,17 @@ impl PaymentsConfig {
     /// first, then the environment.
     #[must_use]
     pub fn resolved_grant_token(&self) -> Option<String> {
+        self.resolved_grant_token_near(None)
+    }
+
+    /// Resolve the credential the operator service presents, inline value
+    /// first, then the process environment or the config-adjacent env file.
+    #[must_use]
+    pub fn resolved_grant_token_near(&self, config_path: Option<&Path>) -> Option<String> {
         self.grant_token
             .as_ref()
             .map(|secret| secret.expose_secret().to_owned())
-            .or_else(|| {
-                if self.grant_token_env.trim().is_empty() {
-                    None
-                } else {
-                    env::var(self.grant_token_env.trim()).ok()
-                }
-            })
+            .or_else(|| secret_from_env(config_path, self.grant_token_env.trim()))
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
     }
@@ -1535,14 +1654,11 @@ pub struct AccountConfig {
     pub api_key: Option<SecretString>,
     pub api_key_env: String,
     pub enabled: bool,
-    /// Operator attestation that this upstream's terms permit redistributing
-    /// the account's traffic to people the operator did not create offline.
-    ///
-    /// Absence means *not approved*: the closed posture is the default. The
-    /// flag is required only by an operator-public deployment profile and is
-    /// inert under `local`. It is a configuration fact, not a durable record:
-    /// there is no timestamp, actor, or attestation history.
-    pub redistribution_approved: bool,
+    /// Retired: the key is accepted for one release, ignored, and never
+    /// read. It is excluded from the serialized shape, so it is not a schema
+    /// path and the reload policy carries no row for it.
+    #[serde(skip_serializing, rename = "redistribution_approved")]
+    pub retired_redistribution_approved: Option<bool>,
     pub weight: f64,
     pub five_hour_offset_microdollars: i64,
     pub weekly_offset_microdollars: i64,
@@ -1559,7 +1675,6 @@ impl std::fmt::Debug for AccountConfig {
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("api_key_env", &self.api_key_env)
             .field("enabled", &self.enabled)
-            .field("redistribution_approved", &self.redistribution_approved)
             .field("weight", &self.weight)
             .field(
                 "five_hour_offset_microdollars",
@@ -1586,7 +1701,7 @@ impl Default for AccountConfig {
             api_key: None,
             api_key_env: String::new(),
             enabled: true,
-            redistribution_approved: false,
+            retired_redistribution_approved: None,
             weight: 1.0,
             five_hour_offset_microdollars: 0,
             weekly_offset_microdollars: 0,
@@ -2177,6 +2292,24 @@ pub fn is_loopback_host(host: &str) -> bool {
     is_dotted_quad_first_octet(&lower, 127)
 }
 
+/// Render a configured host for use as an HTTP URL authority host.
+///
+/// IPv6 literals are bracketed exactly once; an already bracketed host is
+/// normalized to one bracket pair. IPv4 addresses and hostnames are returned
+/// unchanged. Surrounding whitespace is trimmed.
+pub fn http_authority_host(host: &str) -> String {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if unbracketed.contains(':') {
+        format!("[{unbracketed}]")
+    } else {
+        unbracketed.to_owned()
+    }
+}
+
 /// Whether `host` is exactly four decimal octets whose first octet is
 /// `expected`. Anything else (a hostname, a different label count, a
 /// non-numeric or out-of-range octet) is not a dotted quad.
@@ -2552,6 +2685,7 @@ fn model_router_policies(
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
     pub deployment: DeploymentConfig,
+    pub cluster: ClusterConfig,
     pub public_site: PublicSiteConfig,
     pub public_stats: PublicStatsConfig,
     pub email: EmailConfig,
@@ -2605,11 +2739,42 @@ impl Config {
         crate::deployment::DeploymentProfile::parse(&self.deployment.profile).unwrap_or_default()
     }
 
-    /// Resolve the configured capacity posture. This accessor is deterministic
-    /// and I/O-free; validation and operator diagnostics share the same owner.
+    /// Resolve the configured capacity posture. This accessor is
+    /// deterministic and performs no network or database I/O; validation and
+    /// operator diagnostics share the same owner.
     pub fn capacity(&self) -> Result<crate::deployment::ResolvedCapacity, ConfigError> {
-        crate::deployment::resolve_capacity(self)
+        self.capacity_near(None)
+    }
+
+    /// Resolve the configured capacity posture, resolving environment-backed
+    /// proxy references from the process environment and the config-adjacent
+    /// env file.
+    pub fn capacity_near(
+        &self,
+        config_path: Option<&Path>,
+    ) -> Result<crate::deployment::ResolvedCapacity, ConfigError> {
+        crate::deployment::resolve_capacity_near(self, config_path)
             .map_err(|error| ConfigError::validation(error.to_string()))
+    }
+
+    /// Resolve the configured cluster coordination mode.
+    ///
+    /// An unrecognized value is refused at validation; before validation it
+    /// falls back to `single`, the closed process-local behavior.
+    pub fn cluster_mode(&self) -> Result<ClusterMode, ConfigError> {
+        ClusterMode::parse(&self.cluster.mode).ok_or_else(|| {
+            ConfigError::validation(format!(
+                "cluster.mode must be one of {}; got {}",
+                ClusterMode::accepted_values(),
+                bounded_config_value(&self.cluster.mode)
+            ))
+        })
+    }
+
+    /// The validated mode, or the closed single-node default when this
+    /// configuration has not been validated yet.
+    pub fn resolved_cluster_mode(&self) -> ClusterMode {
+        self.cluster_mode().unwrap_or_default()
     }
 
     /// Compile the optional virtual-router registry before publishing a
@@ -2631,11 +2796,22 @@ impl Config {
         &self,
         account: &AccountConfig,
     ) -> Result<Option<String>, ConfigError> {
+        self.resolve_account_proxy_url_near(account, None)
+    }
+
+    /// Resolve an account's explicit outbound proxy using the established
+    /// precedence contract, resolving environment-backed leaves from the
+    /// process environment and the config-adjacent env file.
+    pub fn resolve_account_proxy_url_near(
+        &self,
+        account: &AccountConfig,
+        config_path: Option<&Path>,
+    ) -> Result<Option<String>, ConfigError> {
         if let Some(proxy_url) = &account.proxy_url {
             return Ok(Some(proxy_url.clone()));
         }
         if let Some(env_name) = &account.proxy_url_env {
-            return Self::resolve_proxy_url_env(env_name, &account.name).map(Some);
+            return Self::resolve_proxy_url_env(env_name, &account.name, config_path).map(Some);
         }
         let Some(proxy_name) = &account.proxy else {
             return Ok(None);
@@ -2651,11 +2827,15 @@ impl Config {
         let Some(env_name) = &proxy.url_env else {
             return Err(ConfigError::validation("proxy url_env is not set"));
         };
-        Self::resolve_proxy_url_env(env_name, &account.name).map(Some)
+        Self::resolve_proxy_url_env(env_name, &account.name, config_path).map(Some)
     }
 
-    fn resolve_proxy_url_env(env_name: &str, account_name: &str) -> Result<String, ConfigError> {
-        let value = env::var(env_name).ok();
+    fn resolve_proxy_url_env(
+        env_name: &str,
+        account_name: &str,
+        config_path: Option<&Path>,
+    ) -> Result<String, ConfigError> {
+        let value = secret_from_env(config_path, env_name);
         Self::resolve_proxy_url_env_value(env_name, account_name, value)
     }
 
@@ -2721,7 +2901,7 @@ impl Config {
                 "configuration contains an unsupported field, type, or value: {error}"
             ))
         })?;
-        config.validate()?;
+        config.validate_near(Some(path))?;
         if config.server.port == 0 {
             return Err(ConfigError::validation(
                 "server.port must be between 1 and 65535 in production configuration",
@@ -2731,12 +2911,37 @@ impl Config {
     }
 
     pub fn validate(&mut self) -> Result<(), ConfigError> {
+        self.validate_near(None)
+    }
+
+    /// Validate the configuration, resolving environment-backed secret
+    /// references from the process environment and the config-adjacent env
+    /// file.
+    pub fn validate_near(&mut self, config_path: Option<&Path>) -> Result<(), ConfigError> {
         // Exposure posture first: a configuration that names an unimplemented
         // profile must never reach account, model, or account-credential work
         // that assumes an ordinary `local` instance.
-        self.deployment.resolve(self)?;
-        crate::deployment::resolve_capacity(self)
+        self.deployment.resolve_near(self, config_path)?;
+        crate::deployment::resolve_capacity_near(self, config_path)
             .map_err(|error| ConfigError::validation(error.to_string()))?;
+        let cluster_mode = self.cluster_mode()?;
+        if cluster_mode == ClusterMode::Multi {
+            if !self.deployment_profile().is_operator_public() {
+                return Err(ConfigError::validation(
+                    "cluster.mode = \"multi\" requires an operator-public deployment profile",
+                ));
+            }
+            if self.database.backend != DatabaseBackend::Postgres {
+                return Err(ConfigError::validation(
+                    "cluster.mode = \"multi\" requires database.backend = \"postgres\"",
+                ));
+            }
+            if !cfg!(feature = "postgres") {
+                return Err(ConfigError::validation(
+                    "cluster.mode = \"multi\" requires the 'postgres' feature",
+                ));
+            }
+        }
         validate_public_site(&self.public_site)?;
         validate_public_stats(&self.public_stats)?;
         validate_email(&self.email)?;
@@ -2995,10 +3200,47 @@ impl Config {
                 "readiness_probe.freshness_s must be greater than readiness_probe.interval_s",
             ));
         }
-        if self.database.busy_timeout_ms == 0 {
+        if !(1..=64).contains(&self.database.pool_max_connections) {
             return Err(ConfigError::validation(
-                "database.busy_timeout_ms must be greater than zero",
+                "database.pool_max_connections must be between 1 and 64",
             ));
+        }
+        match self.database.backend {
+            DatabaseBackend::Sqlite => {
+                if self.database.busy_timeout_ms == 0 {
+                    return Err(ConfigError::validation(
+                        "database.busy_timeout_ms must be greater than zero",
+                    ));
+                }
+            }
+            DatabaseBackend::Postgres => {
+                #[cfg(not(feature = "postgres"))]
+                {
+                    return Err(ConfigError::validation(
+                        "database.backend = \"postgres\" requires the 'postgres' feature",
+                    ));
+                }
+                #[cfg(feature = "postgres")]
+                {
+                    let Some(url_env) = self.database.url_env.as_deref() else {
+                        return Err(ConfigError::validation(
+                            "database.backend = \"postgres\" requires database.url_env to name the environment variable holding the PostgreSQL URL",
+                        ));
+                    };
+                    let url_env = url_env.trim();
+                    let valid_name = !url_env.is_empty()
+                        && url_env.len() <= 128
+                        && !url_env.as_bytes()[0].is_ascii_digit()
+                        && url_env
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+                    if !valid_name {
+                        return Err(ConfigError::validation(
+                            "database.url_env must name an environment variable, never a connection URL or value",
+                        ));
+                    }
+                }
+            }
         }
         if self.limits.five_hour_microdollars == 0
             || self.limits.weekly_microdollars == 0
@@ -3023,24 +3265,70 @@ impl Config {
 }
 
 pub(crate) fn account_secret_from_env(config_path: Option<&Path>, name: &str) -> Option<String> {
-    if name.trim().is_empty() {
-        return None;
+    secret_from_env(config_path, name)
+}
+
+/// Why a required secret reference did not resolve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SecretEnvironmentError {
+    /// The name is empty, the process variable is absent, and the env file has
+    /// no assignment for it.
+    Missing,
+    /// The process variable exists but is not valid Unicode and the env file
+    /// has no assignment for it.
+    NotUnicode,
+}
+
+/// Resolve one secret reference from the process environment, then the
+/// resolved env file (see [`resolve_env_path`]). The name is trimmed once here
+/// so every reference has the same tolerance for surrounding whitespace. The
+/// value is never logged.
+pub(crate) fn required_secret_from_env(
+    config_path: Option<&Path>,
+    name: &str,
+) -> Result<String, SecretEnvironmentError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(SecretEnvironmentError::Missing);
     }
-    if let Ok(value) = env::var(name) {
-        return Some(value);
-    }
-    let mut paths = Vec::new();
-    if let Some(config_path) = config_path
-        && let Some(parent) = config_path.parent()
+    let process_error = match env::var(name) {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    if let Some(path) = resolve_env_path(config_path)
+        && let Some(value) = env_file_assignment(&path, name)
     {
-        paths.push(parent.join(".env"));
+        return Ok(value);
     }
-    if let Some(explicit) = env::var_os("EGGPOOL_ENV") {
-        paths.push(PathBuf::from(explicit));
+    Err(match process_error {
+        env::VarError::NotUnicode(_) => SecretEnvironmentError::NotUnicode,
+        env::VarError::NotPresent => SecretEnvironmentError::Missing,
+    })
+}
+
+/// Resolve one secret reference from the process environment, then the
+/// resolved env file (see [`resolve_env_path`]). The value is never logged.
+pub(crate) fn secret_from_env(config_path: Option<&Path>, name: &str) -> Option<String> {
+    required_secret_from_env(config_path, name).ok()
+}
+
+fn resolve_static_header_values(
+    headers: &mut [ProviderStaticHeaderConfig],
+    config_path: Option<&Path>,
+) {
+    for header in headers {
+        if header.value.is_some() {
+            continue;
+        }
+        let Some(name) = header.value_env.clone() else {
+            continue;
+        };
+        let Some(value) = secret_from_env(config_path, &name) else {
+            continue;
+        };
+        header.value = Some(SecretString::from(value));
+        header.value_env = None;
     }
-    paths
-        .into_iter()
-        .find_map(|path| env_file_assignment(&path, name))
 }
 
 fn env_file_assignment(path: &Path, name: &str) -> Option<String> {
@@ -3050,7 +3338,9 @@ fn env_file_assignment(path: &Path, name: &str) -> Option<String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (key, raw) = line.split_once('=')?;
+        let Some((key, raw)) = line.split_once('=') else {
+            continue;
+        };
         if key.trim() != name {
             continue;
         }
@@ -3138,13 +3428,40 @@ impl Config {
     /// Resolve the server key using the inline-before-environment rule.
     /// The value is used only by inbound authentication.
     pub fn resolved_server_api_key(&self) -> Option<String> {
+        self.resolved_server_api_key_near(None)
+    }
+
+    /// Resolve the server key using the inline-before-environment rule,
+    /// resolving an environment reference from the process environment and the
+    /// config-adjacent env file. The value is used only by inbound
+    /// authentication.
+    pub fn resolved_server_api_key_near(&self, config_path: Option<&Path>) -> Option<String> {
         self.server
             .api_key
             .as_ref()
             .map(|secret| secret.expose_secret().to_owned())
-            .or_else(|| env::var(&self.server.api_key_env).ok())
+            .or_else(|| secret_from_env(config_path, self.server.api_key_env.trim()))
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
+    }
+
+    /// Return a generation-local copy whose provider and wire-surface static
+    /// header environment references resolve from the process environment and
+    /// the config-adjacent env file.
+    ///
+    /// A resolved header moves its value into `value` and clears `value_env`,
+    /// preserving the exactly-one `value`/`value_env` invariant every
+    /// downstream consumer relies on. Unresolved references stay in place.
+    #[must_use]
+    pub fn with_resolved_static_headers_near(&self, config_path: Option<&Path>) -> Self {
+        let mut resolved = self.clone();
+        for provider in resolved.providers.values_mut() {
+            resolve_static_header_values(&mut provider.headers, config_path);
+            for surface in provider.wire_surfaces.values_mut() {
+                resolve_static_header_values(&mut surface.headers, config_path);
+            }
+        }
+        resolved
     }
 
     /// Parsed security settings that remain accepted for compatibility but
@@ -3774,18 +4091,76 @@ pub fn default_state_dir() -> PathBuf {
 }
 
 pub fn resolve_env_path(config_path: Option<&Path>) -> Option<PathBuf> {
-    if let Some(value) = env::var_os("EGGPOOL_ENV").filter(|value| !value.is_empty()) {
-        let path = expand_path(&value.to_string_lossy());
+    let explicit = env::var_os("EGGPOOL_ENV");
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    resolve_env_path_with(
+        config_path,
+        explicit.as_deref(),
+        &default_env_path(),
+        &cwd,
+        &home_dir(),
+    )
+}
+
+fn resolve_env_path_with(
+    config_path: Option<&Path>,
+    explicit_env: Option<&OsStr>,
+    default_env: &Path,
+    cwd: &Path,
+    home: &Path,
+) -> Option<PathBuf> {
+    if let Some(path) = explicit_env_path_from(explicit_env, cwd, home) {
         return path.exists().then_some(path);
     }
     if let Some(config_path) = config_path {
+        let config_path = if config_path.is_absolute() {
+            config_path.to_path_buf()
+        } else {
+            cwd.join(config_path)
+        };
         let path = config_path.parent()?.join(".env");
         if path.exists() {
-            return Some(absolute(path));
+            return Some(path);
         }
     }
-    let path = default_env_path();
-    path.exists().then_some(absolute(path))
+    let path = if default_env.is_absolute() {
+        default_env.to_path_buf()
+    } else {
+        cwd.join(default_env)
+    };
+    path.exists().then_some(path)
+}
+
+/// Resolve the environment file a mutation writes: a non-empty `$EGGPOOL_ENV`
+/// override with `~/` expanded, otherwise the config-adjacent `.env`. The
+/// target need not exist yet.
+pub(crate) fn env_file_write_path(config_path: &Path) -> PathBuf {
+    let explicit = env::var_os("EGGPOOL_ENV");
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    env_file_write_path_with(config_path, explicit.as_deref(), &cwd, &home_dir())
+}
+
+fn env_file_write_path_with(
+    config_path: &Path,
+    explicit_env: Option<&OsStr>,
+    cwd: &Path,
+    home: &Path,
+) -> PathBuf {
+    explicit_env_path_from(explicit_env, cwd, home).unwrap_or_else(|| {
+        config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(".env")
+    })
+}
+
+fn explicit_env_path_from(
+    explicit_env: Option<&OsStr>,
+    cwd: &Path,
+    home: &Path,
+) -> Option<PathBuf> {
+    let value = explicit_env.filter(|value| !value.to_string_lossy().trim().is_empty())?;
+    Some(expand_path_from_home(&value.to_string_lossy(), cwd, home))
 }
 
 fn expand_path(value: &str) -> PathBuf {
@@ -3794,9 +4169,13 @@ fn expand_path(value: &str) -> PathBuf {
 }
 
 fn expand_path_from(value: &str, cwd: &Path) -> PathBuf {
+    expand_path_from_home(value, cwd, &home_dir())
+}
+
+fn expand_path_from_home(value: &str, cwd: &Path, home: &Path) -> PathBuf {
     let value = value.strip_prefix("~/").map_or_else(
         || value.to_owned(),
-        |tail| home_dir().join(tail).to_string_lossy().into_owned(),
+        |tail| home.join(tail).to_string_lossy().into_owned(),
     );
     let path = PathBuf::from(value);
     if path.is_absolute() {
@@ -4055,6 +4434,17 @@ mod tests {
             invalid.admission_fairness.max_tracked_principals = limit;
             assert!(invalid.validate().is_err());
         }
+    }
+
+    #[test]
+    fn http_authority_host_brackets_ipv6_literals_once() {
+        assert_eq!(http_authority_host("::"), "[::]");
+        assert_eq!(http_authority_host("[::]"), "[::]");
+        assert_eq!(http_authority_host("::1"), "[::1]");
+        assert_eq!(http_authority_host("[::1]"), "[::1]");
+        assert_eq!(http_authority_host(" 2001:db8::1 "), "[2001:db8::1]");
+        assert_eq!(http_authority_host("127.0.0.1"), "127.0.0.1");
+        assert_eq!(http_authority_host("pool.example"), "pool.example");
     }
 
     #[test]
@@ -4462,5 +4852,555 @@ mod tests {
         );
         assert!(message.contains("model_info.sources.openrouter.enabled"));
         assert!(!message.contains("sk-local-doctor-secret"));
+    }
+
+    #[test]
+    fn database_backend_defaults_to_sqlite_and_pool_capacity_is_bounded() {
+        let mut config = Config::default();
+        assert_eq!(config.database.backend, DatabaseBackend::Sqlite);
+        assert_eq!(config.database.pool_max_connections, 8);
+        config
+            .validate()
+            .expect("default SQLite database config validates");
+
+        for capacity in [1, 64] {
+            let mut bounded = Config::default();
+            bounded.database.pool_max_connections = capacity;
+            bounded
+                .validate()
+                .expect("pool capacity boundary validates");
+        }
+        for capacity in [0, 65] {
+            let mut invalid = Config::default();
+            invalid.database.pool_max_connections = capacity;
+            let error = invalid.validate().expect_err("out-of-range pool capacity");
+            assert!(error.to_string().contains("database.pool_max_connections"));
+        }
+    }
+
+    #[test]
+    fn sqlite_backend_does_not_validate_the_inert_postgres_url_environment_name() {
+        for url_env in [
+            None,
+            Some(String::new()),
+            Some("not a variable name".to_owned()),
+        ] {
+            let mut config = Config::default();
+            config.database.url_env = url_env;
+            config
+                .validate()
+                .expect("PostgreSQL URL environment setting is inert for SQLite");
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn postgres_requires_a_bounded_environment_variable_name_not_a_connection_value() {
+        let mut valid = Config::default();
+        valid.database.backend = DatabaseBackend::Postgres;
+        valid.database.url_env = Some("POSTGRES_URL_1".to_owned());
+        valid
+            .validate()
+            .expect("environment variable name validates");
+
+        for url_env in [
+            None,
+            Some(String::new()),
+            Some(" \t ".to_owned()),
+            Some("1POSTGRES_URL".to_owned()),
+            Some("postgresql://user:secret@db.invalid/app".to_owned()),
+            Some("POSTGRES-URL".to_owned()),
+            Some("A".repeat(129)),
+        ] {
+            let mut invalid = Config::default();
+            invalid.database.backend = DatabaseBackend::Postgres;
+            invalid.database.url_env = url_env;
+            let error = invalid.validate().expect_err("invalid PostgreSQL env name");
+            assert!(error.to_string().contains("database.url_env"));
+            assert!(!error.to_string().contains("secret"));
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn postgres_accepts_sqlite_only_settings_as_inert_values() {
+        let mut config = Config::default();
+        config.database.backend = DatabaseBackend::Postgres;
+        config.database.url_env = Some("POSTGRES_URL".to_owned());
+        config.database.path = "unused-sqlite-path".to_owned();
+        config.database.busy_timeout_ms = 0;
+        config.database.wal = false;
+        config.database.synchronous = "FULL".to_owned();
+        config.database.journal_size_limit = Some(4096);
+        config
+            .validate()
+            .expect("SQLite maintenance settings do not constrain PostgreSQL");
+    }
+
+    #[cfg(not(feature = "postgres"))]
+    #[test]
+    fn postgres_backend_without_feature_returns_typed_configuration_refusal() {
+        let mut config = Config::default();
+        config.database.backend = DatabaseBackend::Postgres;
+        let error = config.validate().expect_err("PostgreSQL feature is absent");
+        let ConfigError::Validation { detail } = error else {
+            panic!("feature refusal must remain a typed configuration validation error");
+        };
+        assert!(detail.contains("requires the 'postgres' feature"));
+    }
+
+    #[test]
+    fn env_file_resolution_prefers_override_then_adjacent_then_default() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let cwd = root.join("cwd");
+        let home = root.join("home");
+        let config_path = root.join("config").join("config.toml");
+        let adjacent = root.join("config").join(".env");
+        let default_env = root.join("default").join(".env");
+        let override_env = root.join("override.env");
+        fs::create_dir_all(adjacent.parent().expect("adjacent parent")).expect("config directory");
+        fs::create_dir_all(default_env.parent().expect("default parent"))
+            .expect("default directory");
+        fs::create_dir_all(&cwd).expect("working directory");
+        fs::create_dir_all(&home).expect("home directory");
+        fs::write(&override_env, "OVERRIDE_KEY=override-value\n").expect("override env");
+        fs::write(&adjacent, "ADJACENT_KEY=adjacent-value\n").expect("adjacent env");
+        fs::write(&default_env, "DEFAULT_KEY=default-value\n").expect("default env");
+
+        assert_eq!(
+            resolve_env_path_with(
+                Some(&config_path),
+                Some(override_env.as_os_str()),
+                &default_env,
+                &cwd,
+                &home
+            ),
+            Some(override_env.clone())
+        );
+
+        let home_override = home.join("home.env");
+        fs::write(&home_override, "HOME_KEY=home-value\n").expect("home env");
+        assert_eq!(
+            resolve_env_path_with(
+                Some(&config_path),
+                Some(OsStr::new("~/home.env")),
+                &default_env,
+                &cwd,
+                &home
+            ),
+            Some(home_override)
+        );
+
+        let relative_override = cwd.join("relative.env");
+        fs::write(&relative_override, "RELATIVE_KEY=relative-value\n").expect("relative env");
+        assert_eq!(
+            resolve_env_path_with(
+                Some(&config_path),
+                Some(OsStr::new("relative.env")),
+                &default_env,
+                &cwd,
+                &home
+            ),
+            Some(relative_override)
+        );
+
+        for explicit in [None, Some(OsStr::new("")), Some(OsStr::new(" \t "))] {
+            assert_eq!(
+                resolve_env_path_with(Some(&config_path), explicit, &default_env, &cwd, &home),
+                Some(adjacent.clone())
+            );
+        }
+        assert_eq!(
+            env_file_assignment(&adjacent, "ADJACENT_KEY").as_deref(),
+            Some("adjacent-value")
+        );
+        assert_eq!(
+            resolve_env_path_with(
+                Some(&config_path),
+                Some(OsStr::new("missing.env")),
+                &default_env,
+                &cwd,
+                &home
+            ),
+            None
+        );
+
+        fs::remove_file(&adjacent).expect("remove adjacent env");
+        assert_eq!(
+            resolve_env_path_with(Some(&config_path), None, &default_env, &cwd, &home),
+            Some(default_env.clone())
+        );
+        fs::remove_file(&default_env).expect("remove default env");
+        assert_eq!(
+            resolve_env_path_with(Some(&config_path), None, &default_env, &cwd, &home),
+            None
+        );
+        assert_eq!(
+            resolve_env_path_with(None, None, &default_env, &cwd, &home),
+            None
+        );
+    }
+
+    #[test]
+    fn personal_env_write_path_ignores_empty_override_and_expands_home() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let cwd = root.join("cwd");
+        let home = root.join("home");
+        let config_path = root.join("profile").join("config.toml");
+        let adjacent = root.join("profile").join(".env");
+
+        for explicit in [None, Some(OsStr::new("")), Some(OsStr::new(" \t "))] {
+            assert_eq!(
+                env_file_write_path_with(&config_path, explicit, &cwd, &home),
+                adjacent
+            );
+        }
+        assert_eq!(
+            env_file_write_path_with(&config_path, Some(OsStr::new("~/custom.env")), &cwd, &home),
+            home.join("custom.env")
+        );
+        assert_eq!(
+            env_file_write_path_with(
+                &config_path,
+                Some(OsStr::new("relative/custom.env")),
+                &cwd,
+                &home
+            ),
+            cwd.join("relative/custom.env")
+        );
+        let absolute = root.join("absolute.env");
+        assert_eq!(
+            env_file_write_path_with(&config_path, Some(absolute.as_os_str()), &cwd, &home),
+            absolute
+        );
+        assert_eq!(
+            env_file_write_path_with(Path::new("config.toml"), None, &cwd, &home),
+            PathBuf::from(".env")
+        );
+    }
+
+    #[test]
+    fn env_file_lookup_skips_lines_without_assignments() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let env_file = directory.path().join(".env");
+        fs::write(
+            &env_file,
+            "BARE_LINE\n# comment\nOTHER=first\nTARGET=\"quoted\\\"value\"\n",
+        )
+        .expect("env file writes");
+        assert_eq!(
+            env_file_assignment(&env_file, "TARGET").as_deref(),
+            Some("quoted\"value")
+        );
+        assert_eq!(
+            env_file_assignment(&env_file, "OTHER").as_deref(),
+            Some("first")
+        );
+        assert_eq!(env_file_assignment(&env_file, "MISSING"), None);
+    }
+
+    #[test]
+    fn near_secret_resolvers_read_the_adjacent_env_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let config_path = root.join("config.toml");
+        let suffix = std::process::id();
+        let server_env = format!("EGGPOOL_CYCLE17_SERVER_KEY_{suffix}");
+        let email_env = format!("EGGPOOL_CYCLE17_EMAIL_PASSWORD_{suffix}");
+        let billing_env = format!("EGGPOOL_CYCLE17_BILLING_TOKEN_{suffix}");
+        let signing_env = format!("EGGPOOL_CYCLE17_SIGNING_KEY_{suffix}");
+        let grant_env = format!("EGGPOOL_CYCLE17_GRANT_TOKEN_{suffix}");
+        fs::write(
+            root.join(".env"),
+            format!(
+                "{server_env}=server-key-value\n\
+                 {email_env}=smtp-password-value\n\
+                 {billing_env}=billing-token-value\n\
+                 {signing_env}=signing-key-value\n\
+                 {grant_env}=grant-token-value\n"
+            ),
+        )
+        .expect("env file writes");
+
+        let mut config = Config::default();
+        config.server.api_key_env = server_env;
+        config.email.password_env = email_env;
+        config.billing.endpoint = "https://billing.example.test/settlements".to_owned();
+        config.billing.token_env = billing_env;
+        config.payments.signing_key_env = signing_env;
+        config.payments.grant_token_env = grant_env;
+
+        assert_eq!(
+            config
+                .resolved_server_api_key_near(Some(&config_path))
+                .as_deref(),
+            Some("server-key-value")
+        );
+        assert_eq!(
+            config
+                .email
+                .resolved_password_near(Some(&config_path))
+                .as_deref(),
+            Some("smtp-password-value")
+        );
+        assert_eq!(
+            config
+                .billing
+                .resolved_token_near(Some(&config_path))
+                .as_deref(),
+            Some("billing-token-value")
+        );
+        assert!(config.billing.is_deliverable_near(Some(&config_path)));
+        assert_eq!(
+            config
+                .payments
+                .resolved_signing_key_near(Some(&config_path))
+                .as_deref(),
+            Some("signing-key-value")
+        );
+        assert_eq!(
+            config
+                .payments
+                .resolved_grant_token_near(Some(&config_path))
+                .as_deref(),
+            Some("grant-token-value")
+        );
+
+        // Without a configuration path the unique references stay unresolved
+        // from the process environment.
+        assert_eq!(config.resolved_server_api_key(), None);
+        assert_eq!(config.email.resolved_password(), None);
+        assert_eq!(config.billing.resolved_token(), None);
+        assert!(!config.billing.is_deliverable());
+        assert_eq!(config.payments.resolved_signing_key(), None);
+        assert_eq!(config.payments.resolved_grant_token(), None);
+    }
+
+    #[test]
+    fn proxy_env_resolution_reads_the_adjacent_env_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let config_path = root.join("config.toml");
+        let suffix = std::process::id();
+        let direct_env = format!("EGGPOOL_CYCLE17_ACCOUNT_PROXY_{suffix}");
+        let named_env = format!("EGGPOOL_CYCLE17_NAMED_PROXY_{suffix}");
+        fs::write(
+            root.join(".env"),
+            format!(
+                "{direct_env}=http://direct-proxy.example:8080\n\
+                 {named_env}=socks5://named-proxy.example:1080\n"
+            ),
+        )
+        .expect("env file writes");
+        let mut config = Config::default();
+        config.proxies.insert(
+            "named".into(),
+            ProxyConfig {
+                url: None,
+                url_env: Some(named_env),
+            },
+        );
+        let account = AccountConfig {
+            name: "env-proxied".into(),
+            proxy_url_env: Some(direct_env),
+            ..Default::default()
+        };
+        assert_eq!(
+            config
+                .resolve_account_proxy_url_near(&account, Some(&config_path))
+                .unwrap(),
+            Some("http://direct-proxy.example:8080".into())
+        );
+        let named_account = AccountConfig {
+            name: "named-proxied".into(),
+            proxy: Some("named".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            config
+                .resolve_account_proxy_url_near(&named_account, Some(&config_path))
+                .unwrap(),
+            Some("socks5://named-proxy.example:1080".into())
+        );
+        assert!(config.resolve_account_proxy_url(&account).is_err());
+        assert!(config.resolve_account_proxy_url(&named_account).is_err());
+    }
+
+    #[test]
+    fn static_header_env_references_resolve_from_the_adjacent_env_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let config_path = root.join("config.toml");
+        let suffix = std::process::id();
+        let provider_env = format!("EGGPOOL_CYCLE17_PROVIDER_HEADER_{suffix}");
+        let surface_env = format!("EGGPOOL_CYCLE17_SURFACE_HEADER_{suffix}");
+        let unresolved_env = format!("EGGPOOL_CYCLE17_UNRESOLVED_HEADER_{suffix}");
+        fs::write(
+            root.join(".env"),
+            format!(
+                "{provider_env}=provider-header-secret\n\
+                 {surface_env}=surface-header-secret\n"
+            ),
+        )
+        .expect("env file writes");
+        let mut config = Config::default();
+        config.providers.insert(
+            "header-provider".into(),
+            ProviderConfig {
+                id: "header-provider".into(),
+                base_url: "https://provider.example/v1".into(),
+                headers: vec![
+                    ProviderStaticHeaderConfig {
+                        name: "x-provider".into(),
+                        value: None,
+                        value_env: Some(provider_env),
+                    },
+                    ProviderStaticHeaderConfig {
+                        name: "x-unresolved".into(),
+                        value: None,
+                        value_env: Some(unresolved_env.clone()),
+                    },
+                ],
+                wire_surfaces: BTreeMap::from([(
+                    "openai_responses".to_owned(),
+                    ProviderWireSurfaceConfig {
+                        path_template: "/responses".into(),
+                        headers: vec![ProviderStaticHeaderConfig {
+                            name: "x-surface".into(),
+                            value: None,
+                            value_env: Some(surface_env),
+                        }],
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            },
+        );
+
+        let resolved = config.with_resolved_static_headers_near(Some(&config_path));
+        let provider = resolved
+            .providers
+            .get("header-provider")
+            .expect("provider exists");
+        assert_eq!(
+            provider.headers[0]
+                .value
+                .as_ref()
+                .map(|secret| secret.expose_secret()),
+            Some("provider-header-secret")
+        );
+        assert!(provider.headers[0].value_env.is_none());
+        assert!(provider.headers[1].value.is_none());
+        assert_eq!(
+            provider.headers[1].value_env.as_deref(),
+            Some(unresolved_env.as_str())
+        );
+        let surface = provider
+            .wire_surfaces
+            .get("openai_responses")
+            .expect("surface exists");
+        assert_eq!(
+            surface.headers[0]
+                .value
+                .as_ref()
+                .map(|secret| secret.expose_secret()),
+            Some("surface-header-secret")
+        );
+        assert!(surface.headers[0].value_env.is_none());
+
+        // The original configuration keeps its environment references.
+        let original = config
+            .providers
+            .get("header-provider")
+            .expect("provider exists");
+        assert!(original.headers[0].value.is_none());
+        assert!(original.headers[0].value_env.is_some());
+    }
+
+    #[test]
+    fn validate_near_accepts_a_paid_profile_with_env_file_secrets() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let config_path = root.join("config.toml");
+        let suffix = std::process::id();
+        let billing_env = format!("EGGPOOL_CYCLE17_VALIDATE_BILLING_{suffix}");
+        let account_env = format!("EGGPOOL_CYCLE17_VALIDATE_ACCOUNT_{suffix}");
+        fs::write(
+            root.join(".env"),
+            format!(
+                "{billing_env}=validated-billing-token\n\
+                 {account_env}=validated-upstream-key\n"
+            ),
+        )
+        .expect("env file writes");
+        let mut config = Config::default();
+        config.deployment.profile = crate::deployment::DeploymentProfile::PublicPaid
+            .as_str()
+            .to_owned();
+        config.registration.base_url = "https://eggpool.example.test".to_owned();
+        config.billing.endpoint = "https://billing.example.test/settlements".to_owned();
+        config.billing.token_env = billing_env;
+        config.providers.insert(
+            "provider".to_owned(),
+            ProviderConfig {
+                id: "provider".to_owned(),
+                base_url: "http://127.0.0.1:1/v1".to_owned(),
+                protocols: vec!["openai".to_owned()],
+                max_connections: 64,
+                pool_timeout_s: 10.0,
+                accounts: vec![AccountConfig {
+                    name: "paid-account".to_owned(),
+                    enabled: true,
+                    api_key_env: account_env,
+                    ..AccountConfig::default()
+                }],
+                ..ProviderConfig::default()
+            },
+        );
+        assert!(config.validate_near(None).is_err());
+        config
+            .validate_near(Some(&config_path))
+            .expect("paid profile resolves with env-file secrets");
+    }
+
+    #[test]
+    fn generic_secret_resolver_reads_the_adjacent_env_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let config_path = root.join("config.toml");
+        fs::write(
+            root.join(".env"),
+            "EGGPOOL_GENERIC_SECRET_RESOLVER_TEST=file-secret\nEGGPOOL_GENERIC_SECRET_EMPTY=\n",
+        )
+        .expect("env file writes");
+        assert_eq!(
+            secret_from_env(Some(&config_path), "EGGPOOL_GENERIC_SECRET_RESOLVER_TEST").as_deref(),
+            Some("file-secret")
+        );
+        assert_eq!(
+            secret_from_env(
+                Some(&config_path),
+                "  EGGPOOL_GENERIC_SECRET_RESOLVER_TEST  "
+            )
+            .as_deref(),
+            Some("file-secret"),
+            "the resolver trims a padded reference name"
+        );
+        assert_eq!(
+            required_secret_from_env(Some(&config_path), "EGGPOOL_GENERIC_SECRET_RESOLVER_TEST"),
+            Ok("file-secret".to_owned())
+        );
+        assert_eq!(
+            required_secret_from_env(Some(&config_path), "EGGPOOL_GENERIC_SECRET_EMPTY"),
+            Ok(String::new()),
+            "an empty assignment stays an empty value, not Missing"
+        );
+        assert_eq!(
+            required_secret_from_env(Some(&config_path), "EGGPOOL_GENERIC_SECRET_ABSENT"),
+            Err(SecretEnvironmentError::Missing)
+        );
+        assert_eq!(secret_from_env(Some(&config_path), "   "), None);
     }
 }

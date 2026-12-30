@@ -79,3 +79,61 @@ Omit `[tools]`, or leave `enabled`, `gateway_enabled`, and
 `hosted_execution_enabled` false. Any true switch fails `check-config`
 and startup. EggPool does not execute tools. See
 [Tool execution](tool-gateway.md).
+
+## Database backend
+
+`[database].backend` selects `"sqlite"` (default; local and on-prem) or
+`"postgres"` (single-node public deployment). `"postgres"` requires the
+compiled `postgres` feature; a `--no-default-features` build rejects it with
+a typed error. Every `[database]` leaf is restart-required, and reload never
+switches backends. There is no automatic fallback: a PostgreSQL instance whose
+feature, environment variable, or connection is unavailable fails closed and
+never creates or opens a SQLite database.
+
+`[database].pool_max_connections` bounds the PostgreSQL pool (1–64, default 8).
+The connection URL is supplied only through the environment variable named by
+`[database].url_env`; that leaf is the variable name, never the URL. The URL,
+its credentials, and driver internals are never written to logs, and
+`eggpool check-config` reports only the variable name and pool size. The
+PostgreSQL client uses pure-Rust TLS with the bundled WebPKI roots and no
+OpenSSL. Under `"postgres"`, the SQLite-only leaves (`path`,
+`busy_timeout_ms`, `wal`, `synchronous`, and `journal_size_limit`) are
+inert and startup prints one bounded notice; they are not rejected so an
+existing file can switch backends.
+
+Schema migrations apply at startup or through `eggpool migrate` from the
+generated PostgreSQL baseline under an advisory lock with checksum validation.
+PostgreSQL backup and point-in-time recovery are operator-owned; the SQLite
+backup, restore, vacuum, cron, and qualification paths are SQLite-only and
+return a typed refusal under PostgreSQL. See the
+[Backup and Restore guide](backup-restore.md) and
+[Deployment Guide](deployment.md).
+
+## Cluster mode
+
+`[cluster].mode` selects the coordination scope for a process. The default
+`"single"` preserves existing SQLite and single-node PostgreSQL behavior.
+`"multi"` enables PostgreSQL-backed shared coordination and is
+restart-required; a live reload cannot switch between local and shared
+limiters.
+
+| Path | Type | Default | Validation |
+|---|---|---|---|
+| `cluster.mode` | string | `single` | `single` or `multi`; `multi` requires an operator-public profile, `[database].backend = "postgres"`, and the compiled `postgres` feature |
+
+```toml
+[cluster]
+mode = "multi"
+```
+
+Multi mode has no SQLite fallback and does not distribute configuration or
+secrets. Each node needs equivalent provider/account configuration and
+credentials, plus matching `[server].api_key` or `api_key_env` settings.
+Configuration leaves continue to express the policy: `[admission_fairness]`
+rates use shared buckets in multi mode;
+`routing.local_quota_mode = "hard_cap"` enables shared durable account-quota
+reservations (the default `score_only` is advisory); and
+`[registration].enabled` / `invitations_enabled` still control which public
+intake routes are mounted. Registration, login, and personal-token throttles
+are fleet-wide in multi mode. See the [Deployment Guide](deployment.md) for
+node, database, and upgrade operations.

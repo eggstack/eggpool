@@ -13,6 +13,7 @@ pub struct StartupRecoveryReport {
     pub attempts_terminalized: usize,
     pub user_budget_holds_released: usize,
     pub instance_budget_holds_released: usize,
+    pub billing_splits_released: usize,
     pub last_classification: crate::coordinator::ReconciliationClassification,
     pub converged: bool,
 }
@@ -34,18 +35,7 @@ pub(crate) async fn reconcile(
     process: &ProcessRuntime,
 ) -> Result<StartupRecoveryReport, StartupRecoveryError> {
     let reconciler = CrashReconciler::new(process.database());
-    let affected_accounts = process
-        .database()
-        .call(|connection| {
-            connection.query_row(
-                "SELECT COUNT(DISTINCT account_id) FROM (\
-                SELECT account_id FROM requests WHERE status = 'pending'\
-                UNION SELECT account_id FROM reservations WHERE status = 'active'\
-             )",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-        })
+    let affected_accounts = crate::db::domains::lifecycle::affected_accounts(&process.database())
         .await?
         .max(0) as usize;
     let mut aggregate = StartupRecoveryReport {
@@ -55,6 +45,7 @@ pub(crate) async fn reconcile(
         attempts_terminalized: 0,
         user_budget_holds_released: 0,
         instance_budget_holds_released: 0,
+        billing_splits_released: 0,
         last_classification: Default::default(),
         converged: false,
     };
@@ -76,6 +67,9 @@ pub(crate) async fn reconcile(
         aggregate.instance_budget_holds_released = aggregate
             .instance_budget_holds_released
             .saturating_add(report.instance_budget_holds_released);
+        aggregate.billing_splits_released = aggregate
+            .billing_splits_released
+            .saturating_add(report.billing_splits_released);
         aggregate.last_classification = report.classification;
         if !report.truncated && report.converged {
             aggregate.converged = true;
@@ -83,13 +77,8 @@ pub(crate) async fn reconcile(
                 "{{\"interrupted_requests\":{},\"released_reservations\":{},\"affected_accounts\":{}}}",
                 aggregate.requests_interrupted, aggregate.reservations_released, affected_accounts,
             );
-            process.database().with_transaction(move |connection| {
-                connection.execute(
-                    "INSERT INTO operational_events (event_type, details_json) VALUES ('crash_recovery', ?1)",
-                    [details],
-                )?;
-                Ok(())
-            }).await?;
+            crate::db::domains::lifecycle::record_crash_recovery(&process.database(), details)
+                .await?;
             process.set_startup_recovery_report(aggregate.clone());
             return Ok(aggregate);
         }

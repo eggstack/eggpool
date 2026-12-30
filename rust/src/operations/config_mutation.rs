@@ -332,7 +332,7 @@ where
 }
 
 fn line_header(line: &str) -> Option<&str> {
-    let trimmed = line.trim();
+    let trimmed = eggpool_client_config::text::strip_toml_comment(line).trim();
     if let Some(value) = trimmed
         .strip_prefix("[[")
         .and_then(|value| value.strip_suffix("]]"))
@@ -550,8 +550,7 @@ pub fn read_server_key(path: &Path) -> Result<Option<String>, MutationError> {
     let Some(env_name) = server.get("api_key_env").and_then(Value::as_str) else {
         return Ok(None);
     };
-    Ok(env::var(env_name)
-        .ok()
+    Ok(crate::config::secret_from_env(Some(path), env_name)
         .filter(|value| !value.trim().is_empty()))
 }
 
@@ -584,7 +583,7 @@ pub fn resolve_server_key(path: &Path) -> Result<(String, bool), MutationError> 
     if let Some(env_name) = server.get("api_key_env").and_then(Value::as_str)
         && !env_name.trim().is_empty()
     {
-        let key = env::var(env_name).map_err(|_| {
+        let key = crate::config::secret_from_env(Some(path), env_name).ok_or_else(|| {
                 MutationError::Invalid(
                     "[server].api_key_env is configured, but the referenced environment variable is not available to this process".into(),
                 )
@@ -951,11 +950,24 @@ fn append_account(
     let index = end;
     if start.is_none() {
         let provider_header = format!("providers.{provider_id}");
+        let child_prefix = format!("providers.{provider_id}.");
         let provider_end = updated
             .iter()
             .position(|line| line_header(line).is_some_and(|header| header == provider_header))
-            .map(|value| value + 1)
-            .unwrap_or(updated.len());
+            .map_or(updated.len(), |index| {
+                let mut end = index + 1;
+                while end < updated.len() {
+                    match line_header(&updated[end]) {
+                        Some(header) if header.starts_with(&child_prefix) => end += 1,
+                        Some(_) => break,
+                        None => end += 1,
+                    }
+                }
+                while end > index + 1 && updated[end - 1].trim().is_empty() {
+                    end -= 1;
+                }
+                end
+            });
         updated.splice(provider_end..provider_end, insertion);
     } else {
         updated.splice(index..index, insertion);
@@ -1206,7 +1218,10 @@ pub fn list_accounts(path: &Path) -> Result<Vec<AccountMatch>, MutationError> {
                     .api_key
                     .as_ref()
                     .map(|secret| secret.expose_secret().to_owned())
-                    .or_else(|| env::var(&account.api_key_env).ok()),
+                    .or_else(|| {
+                        crate::config::secret_from_env(Some(path), &account.api_key_env)
+                            .filter(|value| !value.trim().is_empty())
+                    }),
             })
         })
         .collect())
@@ -1607,6 +1622,9 @@ pub fn install_personal_account_files(
     let env_text = String::from_utf8(previous_env.clone().unwrap_or_default())
         .map_err(|_| MutationError::Invalid("environment file is not valid UTF-8".into()))?;
     let updated_env = upsert_env(&env_text, api_key_env, secret)?;
+    // Validate the config target before touching the env file: a rejected
+    // config path must not leave a new secret assignment behind.
+    let config_mode = existing_mode(config_path)?;
     #[cfg(unix)]
     let env_mode = Some(fs::Permissions::from_mode(0o600));
     #[cfg(not(unix))]
@@ -1616,8 +1634,7 @@ pub fn install_personal_account_files(
         restore_env(env_path, previous_env.as_deref(), env_mode)?;
         return Err(error.into());
     }
-    if let Err(error) = atomic_replace(config_path, updated.as_bytes(), existing_mode(config_path)?)
-    {
+    if let Err(error) = atomic_replace(config_path, updated.as_bytes(), config_mode) {
         let _ = restore_env(env_path, previous_env.as_deref(), env_mode);
         return Err(error);
     }
@@ -1775,7 +1792,8 @@ fn _duration_for_control() -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use super::{MutationError, map_select_error};
+    use super::{MutationError, append_account, map_select_error};
+    use crate::config::Config;
     use crate::operations::terminal;
 
     #[test]
@@ -1792,5 +1810,27 @@ mod tests {
         let io_error = std::io::Error::other("boom");
         let error = map_select_error(terminal::SelectError::Io(io_error));
         assert!(matches!(error, MutationError::Read(_)));
+    }
+
+    #[test]
+    fn append_account_places_the_first_account_table_after_provider_keys() {
+        let original = "[providers.fixture]\n\
+id = \"fixture\"\n\
+base_url = \"http://127.0.0.1:9000\"\n\
+protocols = [\"openai\"]\n\
+\n\
+[server]\n\
+port = 8080\n";
+        let updated = append_account(original, "fixture", "work", Some("fixture-secret"), None)
+            .expect("the account is appended");
+        let parsed = Config::from_toml_bytes("fixture.toml", updated.as_bytes())
+            .expect("the updated configuration parses and validates");
+        let provider = parsed.providers.get("fixture").expect("provider survives");
+        assert_eq!(provider.base_url, "http://127.0.0.1:9000");
+        assert_eq!(provider.protocols, vec!["openai".to_owned()]);
+        assert_eq!(provider.accounts.len(), 1);
+        assert_eq!(provider.accounts[0].name, "work");
+        assert!(provider.accounts[0].api_key.is_some());
+        assert_eq!(parsed.server.port, 8080);
     }
 }

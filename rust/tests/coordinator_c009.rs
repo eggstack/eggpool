@@ -28,9 +28,10 @@ use eggpool::{
     },
     coordinator::{
         AttemptBuilder, DownstreamResult, DurableFinalizer, FinalizationSupervisor,
-        FiniteCoordinator, InferenceState, PublicationService, RetryPolicy, StreamingCoordinator,
-        WireResolver, WireResolverConfig, endpoint_error_body, execute_finite, execute_stream,
-        new_proxy_request_id, parse_provider_qualified_model, validate_responses_stateless,
+        FiniteCoordinator, InferenceState, PublicationFaultInjector, PublicationService,
+        PublicationStage, RetryPolicy, StreamingCoordinator, WireResolver, WireResolverConfig,
+        endpoint_error_body, execute_finite, execute_stream, new_proxy_request_id,
+        parse_provider_qualified_model, validate_responses_stateless,
     },
     db::{Account, Database, DatabaseConfig, MigrationRunner},
     model_router::{ModelRouterAffinity, ModelRouterRegistry},
@@ -178,6 +179,139 @@ impl LocalProvider {
             .await
             .unwrap_or_else(|_| panic!("LocalProvider fixture did not stop within 10s"))
             .unwrap_or_else(|_| panic!("LocalProvider fixture task panicked"));
+    }
+}
+
+/// A provider that records a request, signals that it observed the full
+/// request, and holds the response open until the test releases it. This
+/// makes "abort the request future after provider dispatch" deterministic:
+/// the test waits on the observation signal rather than a wall-clock guess.
+struct HoldingProvider {
+    port: u16,
+    request_count: Arc<AtomicUsize>,
+    observed: Option<tokio::sync::oneshot::Receiver<()>>,
+    release: Arc<tokio::sync::Notify>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl HoldingProvider {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("holding listener");
+        listener.set_nonblocking(true).expect("holding nonblocking");
+        let port = listener.local_addr().expect("holding address").port();
+        let listener = tokio::net::TcpListener::from_std(listener).expect("tokio holding listener");
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&request_count);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let held_release = Arc::clone(&release);
+        let (observed_tx, observed_rx) = tokio::sync::oneshot::channel();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut shutdown_rx = shutdown_rx;
+            let mut observed_tx = Some(observed_tx);
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = &mut shutdown_rx => return,
+                    accepted = listener.accept() => accepted,
+                };
+                let Ok((mut socket, _)) = accepted else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                while let Ok(count) = socket.read(&mut buffer).await {
+                    if count == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..count]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let header_end = request
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .map(|position| position + 4)
+                    .unwrap_or(request.len());
+                let head = String::from_utf8_lossy(&request[..header_end]);
+                let content_length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        (name.trim().eq_ignore_ascii_case("content-length"))
+                            .then(|| value.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or_default();
+                while request.len() < header_end + content_length {
+                    let Ok(count) = socket.read(&mut buffer).await else {
+                        break;
+                    };
+                    if count == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                let _ = counted.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = observed_tx.take() {
+                    let _ = tx.send(());
+                    tokio::select! {
+                        biased;
+                        _ = &mut shutdown_rx => return,
+                        _ = held_release.notified() => {}
+                    }
+                }
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        Self {
+            port,
+            request_count,
+            observed: Some(observed_rx),
+            release,
+            shutdown: Some(shutdown_tx),
+            task: Some(task),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn count(&self) -> usize {
+        self.request_count.load(Ordering::SeqCst)
+    }
+
+    async fn wait_observed(&mut self) {
+        let receiver = self
+            .observed
+            .take()
+            .expect("holding provider observation receiver is pending");
+        tokio::time::timeout(Duration::from_secs(10), receiver)
+            .await
+            .expect("holding provider observes the request within 10s")
+            .expect("holding provider observation signal is sent");
+    }
+
+    fn release(&self) {
+        self.release.notify_one();
+    }
+
+    async fn join(mut self) {
+        let Some(task) = self.task.take() else {
+            return;
+        };
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .unwrap_or_else(|_| panic!("HoldingProvider fixture did not stop within 10s"))
+            .unwrap_or_else(|_| panic!("HoldingProvider fixture task panicked"));
     }
 }
 
@@ -356,6 +490,16 @@ async fn build_fixture(
     models: &[&str],
     routers: BTreeMap<String, ModelRouterConfig>,
 ) -> Fixture {
+    build_fixture_with_publication_fault(client_protocol, specs, models, routers, None).await
+}
+
+async fn build_fixture_with_publication_fault(
+    client_protocol: &str,
+    specs: &[ProviderSpec],
+    models: &[&str],
+    routers: BTreeMap<String, ModelRouterConfig>,
+    publication_fault: Option<PublicationFaultInjector>,
+) -> Fixture {
     let database = Database::open(DatabaseConfig::default())
         .await
         .expect("database opens");
@@ -495,7 +639,10 @@ async fn build_fixture(
     let clients = ProviderClientPool::from_config(&config).expect("client pool");
     let wire = WireRuntime::embedded().expect("wire runtime");
     let attempts = AttemptBuilder::new(clients, wire.clone());
-    let publication = PublicationService::new(database.clone());
+    let publication = match publication_fault {
+        Some(injector) => PublicationService::new(database.clone()).with_fault_injector(injector),
+        None => PublicationService::new(database.clone()),
+    };
     let finalizer = DurableFinalizer::new(database.clone());
     let supervisor = FinalizationSupervisor::new(finalizer);
     let retry_policy = RetryPolicy::default();
@@ -652,6 +799,83 @@ async fn db_request_usage_row(
         .expect("request usage row reads")
 }
 
+/// Bounded wait for the interrupted terminal command retained by a dropped
+/// published-attempt guard to converge its durable rows and local claim.
+async fn wait_for_aborted_request_convergence(fixture: &Fixture, proxy_request_id: &str) {
+    let converged = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let rows = fixture
+                .database
+                .call({
+                    let proxy_request_id = proxy_request_id.to_owned();
+                    move |connection| {
+                        connection.query_row(
+                            "SELECT r.status, r.completed_at IS NOT NULL,
+                                    (SELECT COUNT(*) FROM request_attempts a
+                                      WHERE a.request_id = r.id),
+                                    (SELECT COUNT(*) FROM request_attempts a
+                                      WHERE a.request_id = r.id AND a.completed_at IS NOT NULL),
+                                    (SELECT COALESCE(a.error_class, '')
+                                       FROM request_attempts a
+                                      WHERE a.request_id = r.id ORDER BY a.id DESC LIMIT 1),
+                                    (SELECT COUNT(*) FROM reservations s
+                                      WHERE s.request_id = r.id),
+                                    (SELECT COUNT(*) FROM reservations s
+                                      WHERE s.request_id = r.id AND s.status = 'active'),
+                                    (SELECT COALESCE(s.release_reason, '')
+                                       FROM reservations s
+                                      WHERE s.request_id = r.id ORDER BY s.id DESC LIMIT 1)
+                             FROM requests r WHERE r.proxy_request_id = ?1",
+                            [proxy_request_id],
+                            |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, i64>(1)?,
+                                    row.get::<_, i64>(2)?,
+                                    row.get::<_, i64>(3)?,
+                                    row.get::<_, String>(4)?,
+                                    row.get::<_, i64>(5)?,
+                                    row.get::<_, i64>(6)?,
+                                    row.get::<_, String>(7)?,
+                                ))
+                            },
+                        )
+                    }
+                })
+                .await
+                .expect("aborted request convergence rows read");
+            let (
+                status,
+                request_completed,
+                attempts,
+                completed_attempts,
+                attempt_error_class,
+                reservations,
+                active_reservations,
+                reservation_release_reason,
+            ) = rows;
+            if status == "error"
+                && request_completed == 1
+                && attempts == 1
+                && completed_attempts == 1
+                && attempt_error_class == "CoordinatorInterrupted"
+                && reservations == 1
+                && active_reservations == 0
+                && reservation_release_reason == "pending_response_dropped"
+                && fixture.state.active_request_count("account-a") == 0
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        converged.is_ok(),
+        "aborted request converged its claim and durable rows"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Thin-handler contract: handlers invoke one coordinator API
 // ---------------------------------------------------------------------------
@@ -772,6 +996,72 @@ async fn thin_stream_path_covers_three_surfaces_without_buffering() {
         server.join().await;
         fixture.database.close().await.expect("database closes");
     }
+}
+
+#[tokio::test]
+async fn stream_publication_after_commit_interruption_resumes_without_stranding_claim() {
+    let server = LocalProvider::start(vec![(
+        200,
+        vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+        upstream_chat_stream(),
+    )]);
+    let fixture = build_fixture_with_publication_fault(
+        "openai",
+        &[ProviderSpec {
+            name: "account-a".to_owned(),
+            provider_id: "provider-a".to_owned(),
+            account_id: 1,
+            base_url: server.base_url(),
+            surfaces: vec![WireSurface::OpenaiChatCompletions],
+        }],
+        &[MODEL],
+        BTreeMap::new(),
+        Some(PublicationFaultInjector::fail_once_at(
+            PublicationStage::AfterCommit,
+        )),
+    )
+    .await;
+    let proxy_id = new_proxy_request_id();
+    let (mut execution, _) = execute_stream(
+        &fixture.state,
+        ClientSurface::ChatCompletions,
+        client_stream_body(ClientSurface::ChatCompletions, MODEL),
+        HeaderMap::new(),
+        None,
+        proxy_id.clone(),
+    )
+    .await
+    .expect("post-commit interruption resumes the streaming publication");
+    assert_eq!(server.count(), 1, "the resumed publication dispatches once");
+    execution.mark_started();
+    let (chunks, clean) = drain_stream(&mut execution).await;
+    assert!(clean, "the resumed stream drains cleanly");
+    assert!(!chunks.is_empty(), "the provider response is forwarded");
+    let completion = execution
+        .complete(DownstreamResult::Delivered)
+        .await
+        .expect("stream completion finalizes");
+    assert!(completion.progress.completed);
+    let (status, _, _, _) = db_request_usage_row(&fixture.database, &proxy_id).await;
+    assert_eq!(status, "completed");
+    let active_reservations: i64 = fixture
+        .database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT COUNT(*) FROM reservations WHERE status = 'active'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("active reservations read");
+    assert_eq!(
+        active_reservations, 0,
+        "the resumed claim releases its reservation"
+    );
+    assert_eq!(fixture.state.active_request_count("account-a"), 0);
+    server.join().await;
+    fixture.database.close().await.expect("database closes");
 }
 
 #[tokio::test]
@@ -1642,6 +1932,102 @@ async fn cancellation_before_and_after_handoff_never_replays() {
     assert_eq!(server.count(), 2, "post-handoff cancel never replays");
     assert_eq!(fixture.state.active_request_count("account-a"), 0);
     server.join().await;
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn aborting_a_finite_request_after_provider_dispatch_converges_claim_and_rows() {
+    let mut provider = HoldingProvider::start();
+    let fixture = build_fixture(
+        "openai",
+        &[ProviderSpec {
+            name: "account-a".to_owned(),
+            provider_id: "provider-a".to_owned(),
+            account_id: 1,
+            base_url: provider.base_url(),
+            surfaces: vec![WireSurface::OpenaiChatCompletions],
+        }],
+        &[MODEL],
+        BTreeMap::new(),
+    )
+    .await;
+    let proxy_request_id = new_proxy_request_id();
+    {
+        let request = execute_finite(
+            &fixture.state,
+            ClientSurface::ChatCompletions,
+            client_finite_body(ClientSurface::ChatCompletions, MODEL),
+            HeaderMap::new(),
+            None,
+            proxy_request_id.clone(),
+        );
+        tokio::pin!(request);
+        tokio::select! {
+            biased;
+            result = &mut request => panic!(
+                "finite request completed before cancellation: {}",
+                result.is_ok()
+            ),
+            _ = provider.wait_observed() => {}
+        }
+    }
+    provider.release();
+    wait_for_aborted_request_convergence(&fixture, &proxy_request_id).await;
+    assert_eq!(
+        provider.count(),
+        1,
+        "the aborted finite request never dispatches again"
+    );
+    assert_eq!(fixture.state.active_request_count("account-a"), 0);
+    provider.join().await;
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn aborting_a_streaming_request_after_provider_dispatch_converges_claim_and_rows() {
+    let mut provider = HoldingProvider::start();
+    let fixture = build_fixture(
+        "openai",
+        &[ProviderSpec {
+            name: "account-a".to_owned(),
+            provider_id: "provider-a".to_owned(),
+            account_id: 1,
+            base_url: provider.base_url(),
+            surfaces: vec![WireSurface::OpenaiChatCompletions],
+        }],
+        &[MODEL],
+        BTreeMap::new(),
+    )
+    .await;
+    let proxy_request_id = new_proxy_request_id();
+    {
+        let request = execute_stream(
+            &fixture.state,
+            ClientSurface::ChatCompletions,
+            client_stream_body(ClientSurface::ChatCompletions, MODEL),
+            HeaderMap::new(),
+            None,
+            proxy_request_id.clone(),
+        );
+        tokio::pin!(request);
+        tokio::select! {
+            biased;
+            result = &mut request => panic!(
+                "streaming request completed before cancellation: {}",
+                result.is_ok()
+            ),
+            _ = provider.wait_observed() => {}
+        }
+    }
+    provider.release();
+    wait_for_aborted_request_convergence(&fixture, &proxy_request_id).await;
+    assert_eq!(
+        provider.count(),
+        1,
+        "the aborted streaming request never dispatches again"
+    );
+    assert_eq!(fixture.state.active_request_count("account-a"), 0);
+    provider.join().await;
     fixture.database.close().await.expect("database closes");
 }
 

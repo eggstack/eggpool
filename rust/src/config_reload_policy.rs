@@ -418,7 +418,16 @@ fn is_secret_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     matches!(
         name.as_str(),
-        "api_key" | "api_key_env" | "proxy_url" | "proxy_url_env"
+        "api_key"
+            | "api_key_env"
+            | "proxy_url"
+            | "proxy_url_env"
+            | "signing_key"
+            | "signing_key_env"
+            // A provider's static header collection carries credentials
+            // through `ProviderStaticHeaderConfig.value`; hide the whole
+            // collection rather than exposing individual header values.
+            | "headers"
     ) || name.contains("token")
         || name.contains("password")
         || name.contains("secret")
@@ -606,6 +615,7 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
     // Deprecated unused key (embedded dashboard assets); changing it is a
     // no-op and never requires a restart.
     ("dashboard.themes_dir", ReloadDisposition::Live),
+    ("database.backend", ReloadDisposition::RestartRequired),
     (
         "database.busy_timeout_ms",
         ReloadDisposition::RestartRequired,
@@ -615,7 +625,12 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
         ReloadDisposition::RestartRequired,
     ),
     ("database.path", ReloadDisposition::RestartRequired),
+    (
+        "database.pool_max_connections",
+        ReloadDisposition::RestartRequired,
+    ),
     ("database.synchronous", ReloadDisposition::RestartRequired),
+    ("database.url_env", ReloadDisposition::RestartRequired),
     ("database.wal", ReloadDisposition::RestartRequired),
     // Exposure posture is a startup decision: the published generation
     // carries the resolved profile and server adapters read it from there, so
@@ -625,6 +640,9 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
     // Capacity posture is fixed for admitted work: an in-flight request must
     // not observe two postures.
     ("deployment.capacity", ReloadDisposition::RestartRequired),
+    // Cluster coordination is selected once at startup; a running generation
+    // must not switch between process-local and shared limiters.
+    ("cluster.mode", ReloadDisposition::RestartRequired),
     // Email delivery and registration are published-generation facts: the
     // mailer and the route mount are built with the generation, so a change
     // under a running instance is not available. Both sections are inert
@@ -1091,16 +1109,6 @@ pub fn dynamic_rules() -> &'static [(&'static str, ReloadDisposition)] {
 pub fn disposition_for(path: &str) -> ReloadDisposition {
     if let Some((_, disposition)) = FIELD_DISPOSITIONS.iter().find(|(known, _)| *known == path) {
         return *disposition;
-    }
-    // An account leaf that carries an authorization fact cannot take effect
-    // under a running generation: the attestation is captured in the
-    // published generation, exactly like `deployment.profile`. The `accounts.`
-    // prefix arm below would otherwise classify it `Live`, because a path of
-    // the form `accounts.<provider>/<account>.<field>` carries an account id
-    // and can never match an exact row in the table above. Every other
-    // account leaf stays `Live`.
-    if path.starts_with("accounts.") && path.ends_with(".redistribution_approved") {
-        return ReloadDisposition::RestartRequired;
     }
     for (prefix, disposition) in [
         ("providers.", ReloadDisposition::Live),

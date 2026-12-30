@@ -4,8 +4,9 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-REPOSITORIES = ROOT / "rust" / "src" / "db" / "repositories.rs"
+USAGE_REPOSITORY = ROOT / "rust" / "src" / "db" / "domains" / "usage.rs"
 PUBLIC_STATS = ROOT / "rust" / "src" / "public_stats.rs"
+PUBLIC_STATS_PERSISTENCE = ROOT / "rust" / "src" / "db" / "domains" / "public_stats.rs"
 PUBLIC_SITE = ROOT / "rust" / "src" / "server" / "public_site.rs"
 AUTH = ROOT / "rust" / "src" / "server" / "auth.rs"
 INFERENCE = ROOT / "rust" / "src" / "server" / "inference.rs"
@@ -56,7 +57,7 @@ def _queries_naming(queries: dict[str, str], column: str) -> set[str]:
 
 def test_public_query_dimensions_are_admitted_to_one_query_each() -> None:
     """ADR-0032 replaces blanket denials with exactly three narrow query exceptions."""
-    repository = REPOSITORIES.read_text(encoding="utf-8")
+    repository = USAGE_REPOSITORY.read_text(encoding="utf-8")
     queries = _sql_constants(repository)
     assert len(queries) >= 20, (
         "the public query inventory must include the period family"
@@ -107,7 +108,7 @@ def test_public_query_dimensions_are_admitted_to_one_query_each() -> None:
 
 def test_sensitive_share_queries_have_bounded_sources_and_thresholds() -> None:
     """ADR-0032 withholds small groups and binds each share to its permitted store."""
-    repository = REPOSITORIES.read_text(encoding="utf-8")
+    repository = USAGE_REPOSITORY.read_text(encoding="utf-8")
     queries = _sql_constants(repository)
     provider = queries["PUBLIC_PERIOD_PROVIDER_SHARES_SQL"]
     geography = queries["PUBLIC_PERIOD_GEOGRAPHY_SQL"]
@@ -190,7 +191,8 @@ def test_authorship_is_operator_mapped_and_benchmarks_are_separate_from_traffic(
     ):
         assert field in benchmark, f"public benchmark must require {field}"
     assert "let sources_hidden" in stats and "if sources_hidden" in stats
-    assert "PUBLIC_BENCHMARK_METADATA_SQL" in stats
+    stats_persistence = PUBLIC_STATS_PERSISTENCE.read_text(encoding="utf-8")
+    assert "PUBLIC_BENCHMARK_METADATA_SQL" in stats_persistence
     period_stats = _region(stats, "pub struct PublicPeriodStats", "pub fn share_pct(")
     assert "benchmark" not in period_stats.lower(), (
         "benchmark scores must not be included in a traffic-statistics figure"
@@ -205,7 +207,7 @@ def test_authorship_is_operator_mapped_and_benchmarks_are_separate_from_traffic(
         re.search(
             r"\b(?:currency|cost_microdollars|cost_per_session)\b", sql, re.IGNORECASE
         )
-        for sql in _sql_constants(REPOSITORIES.read_text(encoding="utf-8")).values()
+        for sql in _sql_constants(USAGE_REPOSITORY.read_text(encoding="utf-8")).values()
     ), "public statistics queries must not select cost or currency figures"
 
 

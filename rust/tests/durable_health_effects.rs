@@ -749,6 +749,83 @@ async fn a_failure_effect_through_the_routing_path_leaves_a_durable_row() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn failure_effects_apply_in_memory_before_the_durable_await() {
+    let (database, path) = database("effect-pending").await;
+    seed_accounts(&database).await;
+    let generation = build_generation(&database).await;
+    let claim = generation
+        .router
+        .select_and_claim(&facts("shared-model"), &BTreeSet::new())
+        .await
+        .expect("claim operation")
+        .expect("a claim is published");
+    let account_name = claim.account_name().to_owned();
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder_database = database.clone();
+    let holder = tokio::spawn(async move {
+        holder_database
+            .call(move |connection| {
+                let _ = started_tx.send(());
+                release_rx.recv().expect("test releases the database gate");
+                connection.execute_batch("SELECT 1")
+            })
+            .await
+            .expect("held database gate completes");
+    });
+    started_rx.await.expect("database worker holds the gate");
+
+    let mut effect = Box::pin(generation.router.apply_failure_effects(
+        &claim,
+        true,
+        true,
+        "quarantine",
+        Some("rate_limited"),
+        Some(Duration::from_secs(30)),
+        true,
+    ));
+    let waker = std::task::Waker::noop();
+    let mut context = std::task::Context::from_waker(waker);
+    assert!(
+        matches!(
+            std::future::Future::poll(effect.as_mut(), &mut context),
+            std::task::Poll::Pending
+        ),
+        "the durable mirror must be pending while the database gate is held"
+    );
+
+    let snapshot = generation
+        .health
+        .snapshot(&account_name)
+        .expect("the claimed account is known to the health manager");
+    assert_eq!(snapshot.health_state, "rate_limited");
+    assert!(
+        snapshot.consecutive_cooldowns >= 1,
+        "the in-memory account penalty must apply before the durable await: {snapshot:?}"
+    );
+    assert!(
+        snapshot.disabled_models.contains_key("shared-model"),
+        "the in-memory model disable must apply before the durable await: {snapshot:?}"
+    );
+    let entries = generation.quarantine.list_entries(now_epoch(), true);
+    assert!(
+        entries.iter().any(|entry| {
+            entry.key.account_id == account_name && entry.key.canonical_model_id == "shared-model"
+        }),
+        "the in-memory quarantine must record before the durable await: {entries:?}"
+    );
+
+    drop(effect);
+    release_tx
+        .send(())
+        .expect("database gate holder is waiting");
+    holder.await.expect("database gate holder joins");
+    generation.database.close().await.expect("database closes");
+    let _ = fs::remove_file(&path);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn the_persisted_effects_survive_a_restart() {
     let (database, path) = database("restart").await;
     seed_accounts(&database).await;

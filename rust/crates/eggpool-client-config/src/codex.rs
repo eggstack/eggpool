@@ -802,6 +802,31 @@ mod tests {
     }
 
     #[test]
+    fn codex_mutation_converges_a_commented_provider_header() {
+        let existing = "model_provider = \"eggpool\"\nmodel_catalog_json = \"/tmp/c.json\"\n\n[model_providers.eggpool] # managed by eggpool\nname = \"EggPool\"\nbase_url = \"https://old.example/v1\"\nwire_api = \"responses\"\nsupports_websockets = false\nenv_key = \"EGGPOOL_API_KEY\"\n";
+        let (proposed, previous) = apply_codex_text_mutation(
+            existing,
+            "https://pool.example/v1",
+            "/tmp/c.json",
+            None,
+            false,
+        );
+        assert_eq!(
+            proposed.matches("[model_providers.eggpool]").count(),
+            1,
+            "{proposed}"
+        );
+        assert!(previous.provider_table.is_some());
+        assert!(proposed.contains("base_url = \"https://pool.example/v1\""));
+        assert!(codex_owned_matches(
+            &proposed,
+            "https://pool.example/v1",
+            "/tmp/c.json",
+            CodexModelExpectation::UserOwned,
+        ));
+    }
+
+    #[test]
     fn check_reports_drift_secret_free() {
         let issues = check_codex_state(CodexStateCheck {
             config_text: "",

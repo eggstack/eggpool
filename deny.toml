@@ -76,8 +76,10 @@ wildcards = "allow"
 [sources]
 # Production and test dependencies must come from crates.io or the local
 # workspace path member. Git dependencies and alternate registries are not
-# silently accepted into the lockfile.
+# silently accepted into the lockfile. The single git allowance is the
+# staged EggFetch PQC transport dependency carried by the hybrid rehearsal
+# branch; replace it with the published PQC release before release.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+allow-git = ["https://github.com/eggstack/eggfetch.git"]

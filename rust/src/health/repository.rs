@@ -2,12 +2,14 @@
 
 use std::{
     collections::BTreeMap,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use thiserror::Error;
-use tokio_rusqlite::rusqlite::{OptionalExtension, params};
 
+use crate::coordination::SharedCoordination;
+use crate::db::domains::health::{self as health_db, QuarantineWrite, RawBackoff, RawQuarantine};
 use crate::db::{Database, DatabaseError};
 
 use super::{
@@ -92,41 +94,6 @@ pub async fn hydrate_generation_health(
     })
 }
 
-#[derive(Debug, Clone)]
-struct RawBackoff {
-    id: i64,
-    account_id: i64,
-    model_id: Option<String>,
-    reason: String,
-    status_code: Option<i64>,
-    error_class: Option<String>,
-    consecutive_failures: i64,
-    backoff_until: Option<String>,
-    last_failure_at: String,
-    updated_at: String,
-}
-
-#[derive(Debug, Clone)]
-struct RawQuarantine {
-    id: i64,
-    provider_id: String,
-    account_id: String,
-    canonical_model_id: String,
-    upstream_model_id: Option<String>,
-    upstream_protocol: String,
-    state: String,
-    evidence_provenance: String,
-    reason: String,
-    first_observed: String,
-    last_observed: String,
-    observation_count: i64,
-    expiry: Option<String>,
-    cleared_at: Option<String>,
-    clear_reason: Option<String>,
-    last_status_code: Option<i64>,
-    last_error_class: Option<String>,
-}
-
 /// Validated account backoff state. Timestamps remain POSIX wall-clock
 /// epochs; health hydration converts them to monotonic remaining durations.
 #[derive(Debug, Clone, PartialEq)]
@@ -167,41 +134,59 @@ pub struct ModelQuarantineRecord {
 #[derive(Debug, Clone)]
 pub struct AccountBackoffRepository {
     database: Database,
+    coordination: Option<Arc<SharedCoordination>>,
 }
 
 impl AccountBackoffRepository {
     pub fn new(database: &Database) -> Self {
         Self {
             database: database.clone(),
+            coordination: None,
         }
     }
 
+    /// Notify other nodes after this repository commits a health change.
+    ///
+    /// The bump happens after the mutation commits; a notification failure
+    /// is reported and never rolls the committed mutation back.
+    pub(crate) fn with_coordination(mut self, coordination: Arc<SharedCoordination>) -> Self {
+        self.coordination = Some(coordination);
+        self
+    }
+
+    /// Bounded inspection listing, capped at 5,000 rows. Hydration and
+    /// visibility sync use the complete read instead so active durable
+    /// effects can never be dropped by the inspection limit.
     pub async fn list_all(
         &self,
         limit: u32,
     ) -> Result<Vec<AccountBackoffRecord>, AccountBackoffRepositoryError> {
         let limit = i64::from(limit.min(5_000));
-        let mut rows = self.database.call(move |connection| {
-            let mut statement = connection.prepare("SELECT id,account_id,model_id,reason,status_code,error_class,consecutive_failures,backoff_until,last_failure_at,updated_at FROM account_backoffs ORDER BY account_id,model_id,reason LIMIT ?1")?;
-            statement.query_map([limit + 1], |row| Ok(RawBackoff {
-                id: row.get(0)?, account_id: row.get(1)?, model_id: row.get(2)?, reason: row.get(3)?,
-                status_code: row.get(4)?, error_class: row.get(5)?, consecutive_failures: row.get(6)?,
-                backoff_until: row.get(7)?, last_failure_at: row.get(8)?, updated_at: row.get(9)?,
-            }))?.collect::<Result<Vec<_>, _>>()
-        }).await?;
+        let mut rows = health_db::read_backoffs(&self.database, limit + 1).await?;
         // Truncate instead of failing closed: one noisy account must not
-        // black out health hydration. Overflow is bounded and observable via
-        // truncation.
+        // black out a bounded inspection. Overflow is bounded and observable
+        // via truncation.
         let limit_usize = usize::try_from(limit).unwrap_or(5_000);
         if rows.len() > limit_usize {
             tracing::warn!(
                 limit,
                 rows = rows.len(),
-                "account backoff hydration truncated: limit exceeded"
+                "account backoff listing truncated: limit exceeded"
             );
             rows.truncate(limit_usize);
         }
         rows.into_iter().map(parse_backoff).collect()
+    }
+
+    /// Read the complete durable backoff table for hydration or sync.
+    async fn list_complete(
+        &self,
+    ) -> Result<Vec<AccountBackoffRecord>, AccountBackoffRepositoryError> {
+        health_db::read_all_backoffs(&self.database)
+            .await?
+            .into_iter()
+            .map(parse_backoff)
+            .collect()
     }
 
     /// Restore the durable backoff rows into one generation's health state.
@@ -215,9 +200,26 @@ impl AccountBackoffRepository {
         account_names: &BTreeMap<i64, String>,
         wall_now: f64,
     ) -> Result<(usize, usize), AccountBackoffRepositoryError> {
-        let records = self.list_all(5_000).await?;
+        let records = self.list_complete().await?;
         manager
             .hydrate_backoffs(&records, account_names, wall_now)
+            .map_err(|error| AccountBackoffRepositoryError::Invalid(error.to_string()))
+    }
+
+    /// Replace durable-backed health effects with the shared durable truth.
+    ///
+    /// Unlike startup hydration, this clears an effect another node
+    /// cleared, so a recovery committed elsewhere is observed within the
+    /// visibility refresh bound.
+    pub async fn sync_into(
+        &self,
+        manager: &super::HealthManager,
+        account_names: &BTreeMap<i64, String>,
+        wall_now: f64,
+    ) -> Result<usize, AccountBackoffRepositoryError> {
+        let records = self.list_complete().await?;
+        manager
+            .sync_backoffs(&records, account_names, wall_now)
             .map_err(|error| AccountBackoffRepositoryError::Invalid(error.to_string()))
     }
 
@@ -255,18 +257,11 @@ impl AccountBackoffRepository {
                 .max(0.0);
             value.min(now + ceiling)
         });
-        let reason = record.reason.as_str().to_owned();
-        self.database.with_transaction(move |connection| {
-            let existing: Option<i64> = connection.query_row("SELECT id FROM account_backoffs WHERE account_id=?1 AND model_id IS ?2 AND reason=?3", params![record.account_id, record.model_id, reason], |row| row.get(0)).optional()?;
-            let now_text = epoch_to_timestamp(now);
-            let deadline = deadline.map(epoch_to_timestamp);
-            if let Some(id) = existing {
-                connection.execute("UPDATE account_backoffs SET status_code=?1,error_class=?2,consecutive_failures=?3,backoff_until=?4,last_failure_at=?5,updated_at=?5 WHERE id=?6", params![record.status_code.map(i64::from), record.error_class, i64::from(record.consecutive_failures), deadline, now_text, id])?;
-            } else {
-                connection.execute("INSERT INTO account_backoffs (account_id,model_id,reason,status_code,error_class,consecutive_failures,backoff_until,last_failure_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8)", params![record.account_id, record.model_id, reason, record.status_code.map(i64::from), record.error_class, i64::from(record.consecutive_failures), deadline, now_text])?;
-            }
-            Ok(())
-        }).await.map_err(Into::into)
+        let last_failure_at = epoch_to_timestamp(now);
+        let backoff_until = deadline.map(epoch_to_timestamp);
+        health_db::upsert_backoff(&self.database, record, last_failure_at, backoff_until).await?;
+        notify_health_visibility(self.coordination.as_ref()).await;
+        Ok(())
     }
 
     pub async fn clear_success(
@@ -276,42 +271,14 @@ impl AccountBackoffRepository {
         reasons: &[BackoffReason],
     ) -> Result<usize, AccountBackoffRepositoryError> {
         let model_id = model_id.map(str::to_owned);
-        let reason_names: Vec<String> = reasons
+        let reason_names = reasons
             .iter()
             .map(|reason| reason.as_str().to_owned())
             .collect();
-        self.database
-            .with_transaction(move |connection| {
-                let mut sql = String::from("DELETE FROM account_backoffs WHERE account_id = ?1");
-                let mut values: Vec<Box<dyn tokio_rusqlite::rusqlite::ToSql>> =
-                    vec![Box::new(account_id)];
-                let reason_start = if let Some(model_id) = model_id {
-                    sql.push_str(" AND (model_id IS NULL OR model_id = ?2)");
-                    values.push(Box::new(model_id));
-                    3
-                } else {
-                    sql.push_str(" AND model_id IS NULL");
-                    2
-                };
-                if !reason_names.is_empty() {
-                    sql.push_str(" AND reason IN (");
-                    sql.push_str(
-                        &(0..reason_names.len())
-                            .map(|index| format!("?{}", index + reason_start))
-                            .collect::<Vec<_>>()
-                            .join(","),
-                    );
-                    sql.push(')');
-                    for reason in reason_names {
-                        values.push(Box::new(reason));
-                    }
-                }
-                let refs: Vec<&dyn tokio_rusqlite::rusqlite::ToSql> =
-                    values.iter().map(|value| value.as_ref()).collect();
-                connection.execute(&sql, refs.as_slice())
-            })
-            .await
-            .map_err(Into::into)
+        let cleared =
+            health_db::clear_backoffs(&self.database, account_id, model_id, reason_names).await?;
+        notify_health_visibility(self.coordination.as_ref()).await;
+        Ok(cleared)
     }
 
     pub async fn clear_authentication(
@@ -322,43 +289,77 @@ impl AccountBackoffRepository {
             .await
     }
 
+    /// Clear the model-scoped backoff rows a model success resets.
+    pub async fn clear_model_scope(
+        &self,
+        account_id: i64,
+        model_id: &str,
+    ) -> Result<usize, AccountBackoffRepositoryError> {
+        let cleared =
+            health_db::clear_model_backoffs(&self.database, account_id, model_id.to_owned())
+                .await?;
+        notify_health_visibility(self.coordination.as_ref()).await;
+        Ok(cleared)
+    }
+
     pub async fn expire_old(&self, now: f64) -> Result<usize, AccountBackoffRepositoryError> {
-        self.database.with_transaction(move |connection| connection.execute("DELETE FROM account_backoffs WHERE backoff_until IS NOT NULL AND backoff_until <= ?1", [epoch_to_timestamp(now)])).await.map_err(Into::into)
+        let expired = health_db::expire_backoffs(&self.database, epoch_to_timestamp(now)).await?;
+        notify_health_visibility(self.coordination.as_ref()).await;
+        Ok(expired)
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct ModelQuarantineRepository {
     database: Database,
+    coordination: Option<Arc<SharedCoordination>>,
 }
 
 impl ModelQuarantineRepository {
     pub fn new(database: &Database) -> Self {
         Self {
             database: database.clone(),
+            coordination: None,
         }
     }
 
+    /// Notify other nodes after this repository commits a quarantine change.
+    pub(crate) fn with_coordination(mut self, coordination: Arc<SharedCoordination>) -> Self {
+        self.coordination = Some(coordination);
+        self
+    }
+
+    /// Bounded inspection listing, capped at 5,000 rows. Hydration and
+    /// visibility sync use the complete read instead so active durable
+    /// quarantine entries can never be dropped by the inspection limit.
     pub async fn list_all(
         &self,
         limit: u32,
     ) -> Result<Vec<ModelQuarantineRecord>, ModelQuarantineRepositoryError> {
         let limit = i64::from(limit.min(5_000));
-        let mut rows = self.database.call(move |connection| {
-            let mut statement = connection.prepare("SELECT id,provider_id,account_id,canonical_model_id,upstream_model_id,upstream_protocol,state,evidence_provenance,reason,first_observed,last_observed,observation_count,expiry,cleared_at,clear_reason,last_status_code,last_error_class FROM model_quarantine ORDER BY last_observed DESC LIMIT ?1")?;
-            statement.query_map([limit + 1], raw_quarantine_from_row)?.collect::<Result<Vec<_>, _>>()
-        }).await?;
+        let mut rows = health_db::read_quarantines(&self.database, limit + 1).await?;
         // Truncate like backoffs instead of failing closed: oversized
         // quarantine must not restore zero entries (fail-open routing).
         if rows.len() > usize::try_from(limit).unwrap_or(5_000) {
             tracing::warn!(
                 limit,
                 rows = rows.len(),
-                "model quarantine hydration truncated: limit exceeded"
+                "model quarantine listing truncated: limit exceeded"
             );
             rows.truncate(usize::try_from(limit).unwrap_or(5_000));
         }
         rows.into_iter().map(parse_quarantine).collect()
+    }
+
+    /// Read the complete durable quarantine table for hydration or sync.
+    async fn list_complete(
+        &self,
+    ) -> Result<Vec<ModelQuarantineRecord>, ModelQuarantineRepositoryError> {
+        health_db::read_all_quarantines(&self.database)
+            .await?
+            .into_iter()
+            .map(parse_quarantine)
+            .collect()
     }
 
     pub async fn hydrate_into(
@@ -366,7 +367,7 @@ impl ModelQuarantineRepository {
         quarantine: &ModelQuarantine,
         wall_now: f64,
     ) -> Result<usize, ModelQuarantineRepositoryError> {
-        let records = self.list_all(5_000).await?;
+        let records = self.list_complete().await?;
         let mut count = 0;
         for record in records {
             let entry = entry_from_row(&record).map_err(ModelQuarantineRepositoryError::Invalid)?;
@@ -374,6 +375,21 @@ impl ModelQuarantineRepository {
             count += 1;
         }
         Ok(count)
+    }
+
+    /// Replace the in-memory quarantine map with the shared durable truth.
+    pub async fn sync_into(
+        &self,
+        quarantine: &ModelQuarantine,
+        wall_now: f64,
+    ) -> Result<usize, ModelQuarantineRepositoryError> {
+        let records = self.list_complete().await?;
+        let mut entries = BTreeMap::new();
+        for record in records {
+            let entry = entry_from_row(&record).map_err(ModelQuarantineRepositoryError::Invalid)?;
+            entries.insert(entry.key.clone(), entry);
+        }
+        Ok(quarantine.replace_entries(entries, wall_now))
     }
 
     pub async fn list_active(
@@ -399,16 +415,23 @@ impl ModelQuarantineRepository {
     ) -> Result<(), ModelQuarantineRepositoryError> {
         validate_entry(entry)?;
         let entry = entry.clone();
-        self.database.with_transaction(move |connection| {
-            let key = &entry.key;
-            let existing: Option<i64> = connection.query_row("SELECT id FROM model_quarantine WHERE provider_id=?1 AND account_id=?2 AND canonical_model_id=?3 AND upstream_model_id IS ?4 AND upstream_protocol=?5", params![key.provider_id, key.account_id, key.canonical_model_id, key.upstream_model_id, key.upstream_protocol], |row| row.get(0)).optional()?;
-            if let Some(id) = existing {
-                connection.execute("UPDATE model_quarantine SET state=?1,evidence_provenance=?2,reason=?3,last_observed=?4,observation_count=?5,expiry=?6,cleared_at=?7,clear_reason=?8,last_status_code=?9,last_error_class=?10,updated_at=CURRENT_TIMESTAMP WHERE id=?11", params![entry.state.as_str(), entry.evidence_provenance.as_str(), entry.reason, epoch_to_timestamp(entry.last_observed), i64::from(entry.observation_count), entry.expiry.map(epoch_to_timestamp), entry.cleared_at.map(epoch_to_timestamp), entry.clear_reason, entry.last_status_code.map(i64::from), entry.last_error_class, id])?;
-            } else {
-                connection.execute("INSERT INTO model_quarantine (provider_id,account_id,canonical_model_id,upstream_model_id,upstream_protocol,state,evidence_provenance,reason,first_observed,last_observed,observation_count,expiry,cleared_at,clear_reason,last_status_code,last_error_class) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)", params![key.provider_id, key.account_id, key.canonical_model_id, key.upstream_model_id, key.upstream_protocol, entry.state.as_str(), entry.evidence_provenance.as_str(), entry.reason, epoch_to_timestamp(entry.first_observed), epoch_to_timestamp(entry.last_observed), i64::from(entry.observation_count), entry.expiry.map(epoch_to_timestamp), entry.cleared_at.map(epoch_to_timestamp), entry.clear_reason, entry.last_status_code.map(i64::from), entry.last_error_class])?;
-            }
-            Ok(())
-        }).await.map_err(Into::into)
+        let write = QuarantineWrite {
+            key: entry.key,
+            state: entry.state,
+            evidence_provenance: entry.evidence_provenance,
+            reason: entry.reason,
+            first_observed: epoch_to_timestamp(entry.first_observed),
+            last_observed: epoch_to_timestamp(entry.last_observed),
+            observation_count: entry.observation_count,
+            expiry: entry.expiry.map(epoch_to_timestamp),
+            cleared_at: entry.cleared_at.map(epoch_to_timestamp),
+            clear_reason: entry.clear_reason,
+            last_status_code: entry.last_status_code,
+            last_error_class: entry.last_error_class,
+        };
+        health_db::upsert_quarantine(&self.database, write).await?;
+        notify_health_visibility(self.coordination.as_ref()).await;
+        Ok(())
     }
 
     pub async fn mark_cleared(
@@ -417,13 +440,49 @@ impl ModelQuarantineRepository {
         reason: &str,
         now: f64,
     ) -> Result<usize, ModelQuarantineRepositoryError> {
-        let key = key.clone();
-        let reason = reason.to_owned();
-        self.database.with_transaction(move |connection| connection.execute("UPDATE model_quarantine SET state='healthy',expiry=NULL,cleared_at=?1,clear_reason=?2,updated_at=CURRENT_TIMESTAMP WHERE provider_id=?3 AND account_id=?4 AND canonical_model_id=?5 AND upstream_model_id IS ?6 AND upstream_protocol=?7", params![epoch_to_timestamp(now), reason, key.provider_id, key.account_id, key.canonical_model_id, key.upstream_model_id, key.upstream_protocol])).await.map_err(Into::into)
+        let cleared = health_db::clear_quarantine(
+            &self.database,
+            key.clone(),
+            reason.to_owned(),
+            epoch_to_timestamp(now),
+        )
+        .await?;
+        notify_health_visibility(self.coordination.as_ref()).await;
+        Ok(cleared)
+    }
+
+    /// Lift the terminal withdrawals a model success authorizes.
+    pub async fn clear_authoritative_reappearance(
+        &self,
+        account_id: &str,
+        canonical_model_id: &str,
+        now: f64,
+    ) -> Result<usize, ModelQuarantineRepositoryError> {
+        let cleared = health_db::clear_terminal_quarantine_for(
+            &self.database,
+            account_id.to_owned(),
+            canonical_model_id.to_owned(),
+            epoch_to_timestamp(now),
+        )
+        .await?;
+        notify_health_visibility(self.coordination.as_ref()).await;
+        Ok(cleared)
     }
 
     pub async fn expire_old(&self, now: f64) -> Result<usize, ModelQuarantineRepositoryError> {
-        self.database.with_transaction(move |connection| connection.execute("DELETE FROM model_quarantine WHERE expiry IS NOT NULL AND expiry <= ?1 AND state IN ('suspected','quarantined')", [epoch_to_timestamp(now)])).await.map_err(Into::into)
+        let expired =
+            health_db::expire_quarantines(&self.database, epoch_to_timestamp(now)).await?;
+        notify_health_visibility(self.coordination.as_ref()).await;
+        Ok(expired)
+    }
+}
+
+/// Bump the shared health namespace after a durable health write commits.
+async fn notify_health_visibility(coordination: Option<&Arc<SharedCoordination>>) {
+    if let Some(coordination) = coordination
+        && let Err(error) = coordination.mark_visibility_changed("health").await
+    {
+        tracing::warn!(%error, "health visibility notification failed");
     }
 }
 
@@ -477,30 +536,6 @@ fn parse_backoff(raw: RawBackoff) -> Result<AccountBackoffRecord, AccountBackoff
         backoff_until_epoch,
         last_failure_epoch,
         updated_epoch,
-    })
-}
-
-fn raw_quarantine_from_row(
-    row: &tokio_rusqlite::rusqlite::Row<'_>,
-) -> tokio_rusqlite::rusqlite::Result<RawQuarantine> {
-    Ok(RawQuarantine {
-        id: row.get(0)?,
-        provider_id: row.get(1)?,
-        account_id: row.get(2)?,
-        canonical_model_id: row.get(3)?,
-        upstream_model_id: row.get(4)?,
-        upstream_protocol: row.get(5)?,
-        state: row.get(6)?,
-        evidence_provenance: row.get(7)?,
-        reason: row.get(8)?,
-        first_observed: row.get(9)?,
-        last_observed: row.get(10)?,
-        observation_count: row.get(11)?,
-        expiry: row.get(12)?,
-        cleared_at: row.get(13)?,
-        clear_reason: row.get(14)?,
-        last_status_code: row.get(15)?,
-        last_error_class: row.get(16)?,
     })
 }
 

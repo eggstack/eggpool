@@ -97,7 +97,6 @@ async fn runtime_fixture_with_metering_identity(
         accounts: vec![AccountConfig {
             name: "m025-fixture-account".to_owned(),
             api_key: Some("m025-fixture-key".into()),
-            redistribution_approved: profile.is_operator_public(),
             ..AccountConfig::default()
         }],
         ..ProviderConfig::default()

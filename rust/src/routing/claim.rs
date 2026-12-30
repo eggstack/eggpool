@@ -35,6 +35,8 @@ pub enum ClaimError {
     NotPending { claim_id: u64 },
     #[error("claim quota ownership failed: {0}")]
     Quota(#[from] QuotaInvariantError),
+    #[error("shared coordination storage is unavailable for routing claims")]
+    CoordinationUnavailable,
     #[error("claim account {account_name:?} is not registered in local ownership")]
     UnknownAccount { account_name: String },
     #[error("active ownership for claim account {account_name:?} would underflow")]
@@ -43,6 +45,8 @@ pub enum ClaimError {
     Poisoned,
     #[error("claim book is at its retention cap and no retained record was releasable")]
     CapacityExhausted,
+    #[error("capacity wait is required before a claim can be published")]
+    CapacityQueued,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +197,9 @@ pub struct SelectionClaim {
     book: Arc<Mutex<ClaimBook>>,
     estimator: QuotaEstimator,
     health: Option<HealthManager>,
+    shared_quota: Option<Arc<crate::coordination::SharedQuotaReservation>>,
+    capacity: Option<Arc<super::capacity::CapacityLease>>,
+    shared_capacity: Option<Arc<crate::coordination::SharedCapacityPermits>>,
 }
 
 impl SelectionClaim {
@@ -213,6 +220,7 @@ impl SelectionClaim {
         book: Arc<Mutex<ClaimBook>>,
         estimator: QuotaEstimator,
         health: Option<HealthManager>,
+        shared_quota: Option<Arc<crate::coordination::SharedQuotaReservation>>,
     ) -> Self {
         Self {
             id: 0,
@@ -231,6 +239,50 @@ impl SelectionClaim {
             book,
             estimator,
             health,
+            shared_quota,
+            capacity: None,
+            shared_capacity: None,
+        }
+    }
+
+    pub(crate) fn with_capacity(
+        mut self,
+        capacity: Option<Arc<super::capacity::CapacityLease>>,
+    ) -> Self {
+        self.capacity = capacity;
+        self
+    }
+
+    pub(crate) fn with_shared_capacity(
+        mut self,
+        shared_capacity: Option<Arc<crate::coordination::SharedCapacityPermits>>,
+    ) -> Self {
+        self.shared_capacity = shared_capacity;
+        self
+    }
+
+    /// Whether a failed shared permit renewal fenced this claim.
+    ///
+    /// A lease-lost guard never admits another upstream attempt; the claim is
+    /// rolled back through the ordinary terminal path.
+    pub(crate) fn capacity_lease_lost(&self) -> bool {
+        self.shared_capacity
+            .as_ref()
+            .is_some_and(|shared| shared.lease_lost())
+    }
+
+    fn release_capacity(&self) {
+        if let Some(capacity) = self.capacity.as_ref() {
+            capacity.release();
+        }
+        if let Some(shared_capacity) = self.shared_capacity.as_ref() {
+            shared_capacity.release();
+        }
+    }
+
+    fn release_shared_quota(&self) {
+        if let Some(shared) = self.shared_quota.as_ref() {
+            shared.release_in_background();
         }
     }
 
@@ -293,6 +345,8 @@ impl SelectionClaim {
         if state != ClaimState::Pending {
             return Ok(ClaimTransition::AlreadyTransitioned);
         }
+        self.release_capacity();
+        self.release_shared_quota();
         ensure_active_ownership(&book, &self.account_name)?;
         self.estimator.release_pending_claim(
             &self.account_name,
@@ -351,6 +405,8 @@ impl SelectionClaim {
         if matches!(claim.state, ClaimState::Released | ClaimState::RolledBack) {
             return Ok(ClaimTransition::AlreadyTransitioned);
         }
+        self.release_capacity();
+        self.release_shared_quota();
         if claim.state == ClaimState::Pending {
             ensure_active_ownership(&book, &self.account_name)?;
             self.estimator.release_pending_claim(
@@ -375,6 +431,7 @@ impl SelectionClaim {
     /// ownership.  C006 calls this after durable terminal convergence; the
     /// separate bit keeps duplicate finalization from subtracting twice.
     pub fn release_quota_reservation(&self) -> Result<ClaimTransition, ClaimError> {
+        self.release_shared_quota();
         let mut book = lock_book(&self.book);
         let claim = book
             .claims
@@ -659,6 +716,7 @@ mod tests {
             }),
             book,
             crate::quota::QuotaEstimator::default(),
+            None,
             None,
         )
     }

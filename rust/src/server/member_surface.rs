@@ -1164,7 +1164,11 @@ async fn member_authorized_models(
         .snapshot(&session.user_id)
         .await
         .map_err(|_| unavailable.clone())?;
-    Ok(inference.authorized_discovery_model_ids(&snapshot))
+    let routing_policy = inference
+        .routing_policy_snapshot()
+        .await
+        .map_err(|_| unavailable.clone())?;
+    Ok(inference.authorized_discovery_model_ids_with(&routing_policy, &snapshot))
 }
 
 /// The member's own client-snippet context, or the reason it has none.
@@ -1923,7 +1927,12 @@ pub(in crate::server) async fn member_request_log_page(
         };
         return public_session_html_response(StatusCode::OK, member_document(&state, &page).await);
     }
-    html_response(console_request_log_body(&state, &session.role, &rows))
+    html_response(console_request_log_body(
+        &state,
+        &session.role,
+        &rows,
+        next.as_deref(),
+    ))
 }
 
 /// The console's own view of the request log.
@@ -1931,6 +1940,7 @@ fn console_request_log_body(
     state: &AppState,
     role: &str,
     rows: &[crate::identity::UserRequestSummary],
+    next: Option<&str>,
 ) -> String {
     let body = rows
         .iter()
@@ -1948,13 +1958,20 @@ fn console_request_log_body(
             )
         })
         .collect::<String>();
+    let next_link = next.map_or_else(String::new, |next| {
+        format!(
+            r#"<p><a href="{next}">Older requests</a></p>"#,
+            next = html_escape(next)
+        )
+    });
     console_page(
         state,
         role,
         "Request log",
         "my-account",
         &format!(
-            r#"<div class="table-scroll" tabindex="0" role="region" aria-label="Your requests"><table class="data"><thead><tr><th>Started (UTC)</th><th>Model</th><th>Credential</th><th>Status</th><th>Code</th><th>Error class</th><th>Cost</th><th>Request id</th></tr></thead><tbody>{body}</tbody></table></div>"#,
+            r#"{next_link}<div class="table-scroll" tabindex="0" role="region" aria-label="Your requests"><table class="data"><thead><tr><th>Started (UTC)</th><th>Model</th><th>Credential</th><th>Status</th><th>Code</th><th>Error class</th><th>Cost</th><th>Request id</th></tr></thead><tbody>{body}</tbody></table></div>{next_link}"#,
+            next_link = next_link,
             body = body
         ),
     )

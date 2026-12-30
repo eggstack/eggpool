@@ -53,6 +53,10 @@ pub enum BackupError {
     Timeout,
     #[error("restore failed and the original state was retained")]
     RestoreRollback,
+    #[error(
+        "SQLite-only backup is unavailable under the PostgreSQL backend; use PostgreSQL backup/PITR"
+    )]
+    SqliteOnlyBackend,
 }
 
 impl From<io::Error> for BackupError {
@@ -129,6 +133,9 @@ impl BackupService {
     /// The 60-second create budget covers preflight, snapshot validation, and
     /// archive assembly; backup_to retains its own existing 60-second bound.
     pub async fn create(&self, database: &Database) -> Result<BackupResult, BackupError> {
+        if database.backend() != crate::db::BackendKind::Sqlite {
+            return Err(BackupError::SqliteOnlyBackend);
+        }
         let started = Instant::now();
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut cancellation = CancellationGuard::new(Arc::clone(&cancelled));
@@ -947,53 +954,33 @@ fn validate_staged_database(bytes: &[u8], path: &Path) -> Result<(), BackupError
 }
 
 fn futures_lite_block_on_validate(path: &Path) -> Result<(), BackupError> {
-    // Recovery runs on the Tokio CLI runtime. This helper is replaced by the
-    // synchronous SQLite integrity check below so validation never touches a
-    // final target or opens the live database.
-    let conn = tokio_rusqlite::rusqlite::Connection::open(path).map_err(|error| {
-        BackupError::InvalidArchive(format!("database could not be opened: {error}"))
-    })?;
-    let status: String = conn
-        .query_row("PRAGMA quick_check", [], |row| row.get(0))
-        .map_err(|error| {
+    use crate::db::domains::backup::{StagedDatabaseInspectionError, inspect_staged_database};
+
+    let inspection = inspect_staged_database(path).map_err(|error| match error {
+        StagedDatabaseInspectionError::Open(error) => {
+            BackupError::InvalidArchive(format!("database could not be opened: {error}"))
+        }
+        StagedDatabaseInspectionError::IntegrityCheck(error) => {
             BackupError::InvalidArchive(format!("database integrity check failed: {error}"))
-        })?;
-    if !status.eq_ignore_ascii_case("ok") {
+        }
+        StagedDatabaseInspectionError::MigrationLedgerCheck(error) => {
+            BackupError::InvalidArchive(format!("migration ledger is missing: {error}"))
+        }
+        StagedDatabaseInspectionError::MigrationLedgerRead(error) => {
+            BackupError::InvalidArchive(format!("migration ledger is unreadable: {error}"))
+        }
+    })?;
+    if !inspection.integrity_status.eq_ignore_ascii_case("ok") {
         return Err(BackupError::InvalidArchive(
             "database integrity check failed".to_owned(),
         ));
     }
-    let has_ledger: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_migrations')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|error| {
-            BackupError::InvalidArchive(format!("migration ledger is missing: {error}"))
-        })?;
-    if !has_ledger {
+    if !inspection.has_migration_ledger {
         return Err(BackupError::InvalidArchive(
             "migration ledger is missing".to_owned(),
         ));
     }
-    let mut statement = conn
-        .prepare("SELECT version, name FROM _migrations ORDER BY version")
-        .map_err(|error| {
-            BackupError::InvalidArchive(format!("migration ledger is unreadable: {error}"))
-        })?;
-    let applied = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(|error| {
-            BackupError::InvalidArchive(format!("migration ledger is unreadable: {error}"))
-        })?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| {
-            BackupError::InvalidArchive(format!("migration ledger is unreadable: {error}"))
-        })?;
-    for (version, name) in applied {
+    for (version, name) in inspection.applied_migrations {
         let Some(migration) = MigrationRunner::migrations()
             .iter()
             .find(|migration| migration.version as i64 == version)

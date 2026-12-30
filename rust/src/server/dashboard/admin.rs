@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::{
     Extension, Form,
@@ -201,6 +201,15 @@ pub(in crate::server) struct UpstreamRemoveForm {
 }
 
 #[derive(Deserialize)]
+pub(in crate::server) struct UpstreamAddForm {
+    user_id: String,
+    provider: String,
+    name: String,
+    secret: String,
+    csrf: String,
+}
+
+#[derive(Deserialize)]
 pub(in crate::server) struct MemberUpstreamForm {
     provider: String,
     name: String,
@@ -251,6 +260,28 @@ pub(in crate::server) struct RoutingMetadataForm {
 pub(in crate::server) struct RoutingMetadataRemoveForm {
     model: String,
     provider: Option<String>,
+    csrf: String,
+}
+
+#[derive(Deserialize)]
+pub(in crate::server) struct RoutingCapacityForm {
+    key_kind: String,
+    provider: Option<String>,
+    model: Option<String>,
+    account: Option<String>,
+    max_concurrent: String,
+    queue_depth: String,
+    wait_budget_ms: String,
+    enabled: Option<String>,
+    csrf: String,
+}
+
+#[derive(Deserialize)]
+pub(in crate::server) struct RoutingCapacityRemoveForm {
+    key_kind: String,
+    provider: Option<String>,
+    model: Option<String>,
+    account: Option<String>,
     csrf: String,
 }
 
@@ -338,85 +369,101 @@ pub(in crate::server) fn account_page_for_role(
     }
 }
 
-pub(in crate::server) async fn users_page(
-    State(state): State<AppState>,
-    Extension(session): Extension<crate::web_session::Principal>,
-    headers: HeaderMap,
-) -> Response {
-    let csrf = crate::web_session::csrf_cookie_value(&headers)
-        .filter(|token| crate::web_session::verify_csrf(&session, token))
-        .unwrap_or_default();
-    let users = match crate::identity::list_users(&state.database).await {
-        Ok(users) => users,
-        Err(_) => return degraded("user administration unavailable"),
-    };
-    let policy = crate::model_policy::ModelPolicyService::new(state.database.clone());
-    let profiles = match policy.list_profiles().await {
-        Ok(profiles) => profiles,
-        Err(_) => return degraded("user administration unavailable"),
-    };
-    let instance_rules =
-        match crate::instance_budget::InstanceBudgetService::new(state.database.clone())
-            .rules()
-            .await
-        {
-            Ok(rules) => rules,
-            Err(_) => return degraded("user administration unavailable"),
-        };
-    let assignments = match policy.list_profile_assignments().await {
-        Ok(assignments) => assignments,
-        Err(_) => return degraded("user administration unavailable"),
-    };
-    let overrides = match policy.list_user_overrides().await {
-        Ok(overrides) => overrides,
-        Err(_) => return degraded("user administration unavailable"),
-    };
-    let budgets = crate::user_budget::UserBudgetService::new(state.database.clone());
-    let billing = crate::billing::ledger::BillingService::new(state.database.clone());
-    let mut facts = std::collections::BTreeMap::new();
+pub(in crate::server::dashboard) struct UsersAdminData {
+    pub users: Vec<crate::identity::UserSummary>,
+    pub profiles: Vec<crate::model_policy::PolicyProfileSummary>,
+    pub instance_rules: Vec<crate::instance_budget::InstanceBudgetRule>,
+    pub facts: BTreeMap<String, UserAdminFacts>,
+    pub instance_grant: String,
+}
+
+/// Load the bounded user roster and every per-user admin fact with a
+/// constant number of database operations independent of the row count.
+pub(in crate::server::dashboard) async fn load_users_admin_data(
+    database: &crate::db::Database,
+) -> Result<UsersAdminData, ()> {
+    let users = crate::identity::list_users(database)
+        .await
+        .map_err(|_| ())?;
+    let policy = crate::model_policy::ModelPolicyService::new(database.clone());
+    let profiles = policy.list_profiles().await.map_err(|_| ())?;
+    let instance_rules = crate::instance_budget::InstanceBudgetService::new(database.clone())
+        .rules()
+        .await
+        .map_err(|_| ())?;
+    let assignments = policy.list_profile_assignments().await.map_err(|_| ())?;
+    let overrides = policy.list_user_overrides().await.map_err(|_| ())?;
+    let budgets = crate::user_budget::UserBudgetService::new(database.clone());
+    let billing = crate::billing::ledger::BillingService::new(database.clone());
+    let spend_preferences = billing.admin_spend_preferences().await.map_err(|_| ())?;
+    let rules_by_user = budgets.admin_rules().await.map_err(|_| ())?;
+    let credentials_by_user = crate::identity::admin_user_credentials(database)
+        .await
+        .map_err(|_| ())?;
+    let upstream_grants = crate::personal_upstream::admin_stored_user_grants(database)
+        .await
+        .map_err(|_| ())?;
+    let bindings_by_user = crate::personal_upstream::admin_bindings(database)
+        .await
+        .map_err(|_| ())?;
+    let instance_grant = crate::personal_upstream::instance_grant(database)
+        .await
+        .map_err(|_| ())?;
+    let assignment_map: BTreeMap<&str, &str> = assignments
+        .iter()
+        .map(|(user_id, profile_id)| (user_id.as_str(), profile_id.as_str()))
+        .collect();
+    let mut overrides_map: BTreeMap<&str, Vec<(String, String)>> = BTreeMap::new();
+    for (user_id, model_id, effect) in &overrides {
+        overrides_map
+            .entry(user_id.as_str())
+            .or_default()
+            .push((model_id.clone(), effect.clone()));
+    }
+    let mut facts = BTreeMap::new();
     for user in &users {
         let spend_preference = if user.role == "member" {
-            match billing.spend_preference(&user.id).await {
-                Ok(preference) => Some(preference),
-                Err(_) => return degraded("user administration unavailable"),
+            match spend_preferences.get(&user.id) {
+                Some(preference) => Some(preference.clone()),
+                None => return Err(()),
             }
         } else {
             None
         };
-        let rules = match budgets.rules(&user.id).await {
-            Ok(rules) => rules,
-            Err(_) => return degraded("user administration unavailable"),
-        };
-        let credentials =
-            match crate::identity::list_user_credentials(&state.database, &user.id).await {
-                Ok(credentials) => credentials,
-                Err(_) => return degraded("user administration unavailable"),
-            };
-        let upstream_grant =
-            match crate::personal_upstream::stored_user_grant(&state.database, &user.id).await {
-                Ok(effect) => effect.as_str().to_owned(),
-                Err(_) => return degraded("user administration unavailable"),
-            };
-        let upstreams =
-            match crate::personal_upstream::list_bindings(&state.database, Some(&user.id)).await {
-                Ok(bindings) => bindings
-                    .into_iter()
-                    .map(|binding| (binding.provider_id, binding.account_name, binding.state))
-                    .collect(),
-                Err(_) => return degraded("user administration unavailable"),
-            };
+        let rules = rules_by_user.get(&user.id).cloned().unwrap_or_default();
+        let credentials = credentials_by_user
+            .get(&user.id)
+            .cloned()
+            .unwrap_or_default();
+        let upstream_grant = upstream_grants
+            .get(&user.id)
+            .map_or("inherit", |effect| effect.as_str())
+            .to_owned();
+        let upstreams = bindings_by_user
+            .get(&user.id)
+            .map(|bindings| {
+                bindings
+                    .iter()
+                    .map(|binding| {
+                        (
+                            binding.provider_id.clone(),
+                            binding.account_name.clone(),
+                            binding.state.clone(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         facts.insert(
             user.id.clone(),
             UserAdminFacts {
-                profile_id: assignments
-                    .iter()
-                    .find(|(user_id, _)| user_id == &user.id)
-                    .map(|(_, profile_id)| profile_id.clone()),
-                overrides: overrides
-                    .iter()
-                    .filter(|(user_id, _, _)| user_id == &user.id)
-                    .map(|(_, model_id, effect)| (model_id.clone(), effect.clone()))
-                    .collect(),
+                profile_id: assignment_map
+                    .get(user.id.as_str())
+                    .map(|profile_id| (*profile_id).to_owned()),
+                overrides: overrides_map
+                    .get(user.id.as_str())
+                    .cloned()
+                    .unwrap_or_default(),
                 rules,
                 credentials,
                 upstream_grant,
@@ -425,17 +472,38 @@ pub(in crate::server) async fn users_page(
             },
         );
     }
-    let instance_grant = match crate::personal_upstream::instance_grant(&state.database).await {
-        Ok(effect) => effect.as_str().to_owned(),
-        Err(_) => return degraded("user administration unavailable"),
+    Ok(UsersAdminData {
+        users,
+        profiles,
+        instance_rules,
+        facts,
+        instance_grant: instance_grant.as_str().to_owned(),
+    })
+}
+
+pub(in crate::server) async fn users_page(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+) -> Response {
+    let csrf = crate::web_session::csrf_cookie_value(&headers)
+        .filter(|token| crate::web_session::verify_csrf(&session, token))
+        .unwrap_or_default();
+    let data = match load_users_admin_data(&state.database).await {
+        Ok(data) => data,
+        Err(()) => return degraded("user administration unavailable"),
     };
+    let providers = crate::provider_profile::bundled_profiles()
+        .map(|registry| registry.ids().map(str::to_owned).collect::<Vec<_>>())
+        .unwrap_or_default();
     let body = render_users_admin(
-        &users,
-        &profiles,
-        &instance_rules,
-        &facts,
+        &data.users,
+        &data.profiles,
+        &data.instance_rules,
+        &data.facts,
+        &providers,
         &csrf,
-        &instance_grant,
+        &data.instance_grant,
     );
     dashboard_page_with_body(
         &state.server.dashboard_theme,
@@ -479,6 +547,20 @@ pub(in crate::server) async fn routing_policy_page(
     catalog_pairs.dedup();
     let model_policy_rows = snapshot.model_policy_rows();
     let metadata_rows = snapshot.metadata_rows();
+    let capacity_rows = snapshot.capacity_rows();
+    let identities = router.all_account_identities();
+    let accounts = identities
+        .iter()
+        .map(|identity| identity.account_name.clone())
+        .collect::<Vec<_>>();
+    let mut known_providers = catalog_pairs
+        .iter()
+        .map(|(_, provider_id)| provider_id.clone())
+        .collect::<BTreeSet<_>>();
+    for identity in &identities {
+        known_providers.insert(identity.provider_id.clone());
+    }
+    let known_providers = known_providers.into_iter().collect::<Vec<_>>();
     // Stored rows render beside the effective upstream fact they depart from.
     // A row whose pair is not in the catalog has no entry here and renders as
     // orphaned rather than as an invented value.
@@ -494,7 +576,10 @@ pub(in crate::server) async fn routing_policy_page(
         snapshot.exposure_mode(),
         &model_policy_rows,
         &metadata_rows,
+        &capacity_rows,
         &catalog_pairs,
+        &accounts,
+        &known_providers,
         &effective_limits,
         &audit,
         &csrf,
@@ -653,6 +738,89 @@ pub(in crate::server) async fn remove_routing_metadata(
         Ok(_) => mutation_redirect("/routing/policy"),
         Err(error) => mutation_error(error, "Could not revert the model metadata."),
     }
+}
+
+pub(in crate::server) async fn set_routing_capacity(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Form(form): Form<RoutingCapacityForm>,
+) -> Response {
+    if !csrf_valid(&state, &session, &headers, &form.csrf) {
+        return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if !admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let Some(key_kind) = crate::db::routing_policy::CapacityKeyKind::parse(&form.key_kind) else {
+        return bad_request("Invalid capacity key kind.");
+    };
+    let max_concurrent =
+        match parse_capacity_integer(&form.max_concurrent, "Max concurrency must be an integer.") {
+            Ok(value) => value,
+            Err(message) => return bad_request(message),
+        };
+    let queue_depth =
+        match parse_capacity_integer(&form.queue_depth, "Queue depth must be an integer.") {
+            Ok(value) => value,
+            Err(message) => return bad_request(message),
+        };
+    let wait_budget_ms =
+        match parse_capacity_integer(&form.wait_budget_ms, "Wait budget must be an integer.") {
+            Ok(value) => value,
+            Err(message) => return bad_request(message),
+        };
+    let input = crate::routing_policy::CapacityPolicyInput {
+        key_kind,
+        provider_id: form.provider,
+        model_id: form.model,
+        account_name: form.account,
+        max_concurrent,
+        queue_depth,
+        wait_budget_ms,
+        enabled: form.enabled.as_deref() == Some("1"),
+    };
+    match crate::routing_policy::RoutingPolicyService::new(state.database.clone())
+        .set_capacity_policy(&input, &session.user_id)
+        .await
+    {
+        Ok(()) => mutation_redirect("/routing/policy"),
+        Err(error) => mutation_error(error, "Could not save the capacity override."),
+    }
+}
+
+pub(in crate::server) async fn remove_routing_capacity(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Form(form): Form<RoutingCapacityRemoveForm>,
+) -> Response {
+    if !csrf_valid(&state, &session, &headers, &form.csrf) {
+        return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if !admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let Some(key_kind) = crate::db::routing_policy::CapacityKeyKind::parse(&form.key_kind) else {
+        return bad_request("Invalid capacity key kind.");
+    };
+    match crate::routing_policy::RoutingPolicyService::new(state.database.clone())
+        .remove_capacity_policy(
+            key_kind,
+            form.provider.as_deref(),
+            form.model.as_deref(),
+            form.account.as_deref(),
+            &session.user_id,
+        )
+        .await
+    {
+        Ok(_) => mutation_redirect("/routing/policy"),
+        Err(error) => mutation_error(error, "Could not revert the capacity override."),
+    }
+}
+
+fn parse_capacity_integer(value: &str, message: &'static str) -> Result<i64, &'static str> {
+    value.trim().parse::<i64>().map_err(|_| message)
 }
 
 fn parse_optional_token_limit(value: Option<&str>) -> Result<Option<u64>, &'static str> {
@@ -985,15 +1153,19 @@ pub(in crate::server) async fn my_account_page(
         render_member_upstream(allowed, &upstreams, &providers, &csrf)
     };
     // The balance section renders nothing when accounting is off, so an
-    // instance without a ledger shows no control it cannot honour. The
-    // section is scoped to the session's own account by construction.
-    let billing =
+    // instance without a ledger shows no control it cannot honour. It is
+    // member self-service only: the spend-preference read filters the member
+    // role, so an administrator keeps the console and skips the panel.
+    let billing = if session.role == "member" {
         match super::billing::member_billing_panel(&state, &session.user_id, &csrf, vocabulary)
             .await
         {
             Ok(section) => section,
             Err(reason) => return degraded(reason),
-        };
+        }
+    } else {
+        String::new()
+    };
     if public {
         let body = crate::server::member_surface::account_body(
             &session.username,
@@ -1047,9 +1219,17 @@ pub(in crate::server) async fn my_models_page(
         Ok(snapshot) => snapshot,
         Err(_) => return degraded("model list unavailable"),
     };
-    let available_models = inference.authorized_discovery_model_ids(&snapshot);
+    let routing_policy = match inference.routing_policy_snapshot().await {
+        Ok(policy) => policy,
+        Err(_) => return degraded("model list unavailable"),
+    };
+    let available_models =
+        inference.authorized_discovery_model_ids_with(&routing_policy, &snapshot);
     let explanation = if available_models.is_empty() {
-        if inference.discovery_model_ids().is_empty() {
+        if inference
+            .discovery_model_ids_with(&routing_policy)
+            .is_empty()
+        {
             "No models are currently available on this instance; contact the admin about provider setup."
         } else if !snapshot.has_profile() {
             "You have no member model profile; ask an admin to assign a profile."
@@ -1529,6 +1709,39 @@ fn parse_optional_limit(value: &str) -> Result<Option<i64>, ()> {
     }
 }
 
+pub(in crate::server::dashboard) struct PlansAdminData {
+    pub details: Vec<crate::commercial_plan::CommercialPlanDetail>,
+    pub assignments: Vec<crate::commercial_plan::PlanAssignment>,
+    pub names: BTreeMap<String, String>,
+    pub listing_flags: Option<BTreeMap<String, bool>>,
+}
+
+/// Load every plan detail, assignment, user name, and listing flag with a
+/// constant number of database operations independent of the plan count.
+pub(in crate::server::dashboard) async fn load_plans_admin_data(
+    database: &crate::db::Database,
+) -> Result<PlansAdminData, ()> {
+    let service = crate::commercial_plan::CommercialPlanService::new(database.clone());
+    let details = service.details().await.map_err(|_| ())?;
+    let assignments = service.assignments().await.map_err(|_| ())?;
+    let users = crate::identity::list_users(database)
+        .await
+        .map_err(|_| ())?;
+    let names: BTreeMap<String, String> = users
+        .into_iter()
+        .map(|user| (user.id, user.username))
+        .collect();
+    let listing_flags = crate::public_site_content::plan_listing_flags(database)
+        .await
+        .ok();
+    Ok(PlansAdminData {
+        details,
+        assignments,
+        names,
+        listing_flags,
+    })
+}
+
 pub(in crate::server) async fn plans_page(
     State(state): State<AppState>,
     Extension(session): Extension<crate::web_session::Principal>,
@@ -1540,39 +1753,16 @@ pub(in crate::server) async fn plans_page(
     let csrf = crate::web_session::csrf_cookie_value(&headers)
         .filter(|token| crate::web_session::verify_csrf(&session, token))
         .unwrap_or_default();
-    let service = crate::commercial_plan::CommercialPlanService::new(state.database.clone());
-    let plans = match service.list().await {
-        Ok(plans) => plans,
-        Err(_) => return degraded("plan administration unavailable"),
+    let data = match load_plans_admin_data(&state.database).await {
+        Ok(data) => data,
+        Err(()) => return degraded("plan administration unavailable"),
     };
-    let mut details = Vec::new();
-    for plan in plans {
-        match service.show(&plan.id).await {
-            Ok(detail) => details.push(detail),
-            Err(_) => return degraded("plan administration unavailable"),
-        }
-    }
-    let assignments = match service.assignments().await {
-        Ok(assignments) => assignments,
-        Err(_) => return degraded("plan administration unavailable"),
-    };
-    let users = match crate::identity::list_users(&state.database).await {
-        Ok(users) => users,
-        Err(_) => return degraded("plan administration unavailable"),
-    };
-    let names: BTreeMap<String, String> = users
-        .into_iter()
-        .map(|user| (user.id, user.username))
-        .collect();
-    let listing_flags = crate::public_site_content::plan_listing_flags(&state.database)
-        .await
-        .ok();
     let body = render_plans_admin(
-        &details,
-        &assignments,
-        &names,
+        &data.details,
+        &data.assignments,
+        &data.names,
         &csrf,
-        listing_flags.as_ref(),
+        data.listing_flags.as_ref(),
     );
     dashboard_page_with_body(
         &state.server.dashboard_theme,
@@ -1963,6 +2153,46 @@ pub(in crate::server) async fn set_upstream_grant(
     }
 }
 
+pub(in crate::server) async fn add_upstream_account(
+    State(state): State<AppState>,
+    Extension(session): Extension<crate::web_session::Principal>,
+    headers: HeaderMap,
+    Form(form): Form<UpstreamAddForm>,
+) -> Response {
+    if !csrf_valid(&state, &session, &headers, &form.csrf) {
+        return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if !admin_only(&session) {
+        return (StatusCode::FORBIDDEN, "Administrator access required.").into_response();
+    }
+    let Ok((config_path, env_path)) = upstream_paths(&state) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Server configuration path is unavailable.",
+        )
+            .into_response();
+    };
+    match crate::personal_upstream::add_personal_account(
+        &state.database,
+        crate::personal_upstream::PersonalAccountWrite {
+            actor_id: &session.user_id,
+            user_id: &form.user_id,
+            provider_id: &form.provider,
+            account_name: &form.name,
+            secret: &form.secret,
+            config_path: &config_path,
+            env_path: &env_path,
+            cluster_mode: state.server.cluster_mode(),
+            require_self_service: false,
+        },
+    )
+    .await
+    {
+        Ok(()) => mutation_redirect("/users"),
+        Err(error) => upstream_failure(error),
+    }
+}
+
 pub(in crate::server) async fn remove_upstream_account(
     State(state): State<AppState>,
     Extension(session): Extension<crate::web_session::Principal>,
@@ -1992,6 +2222,7 @@ pub(in crate::server) async fn remove_upstream_account(
             secret: "",
             config_path: &config_path,
             env_path: &env_path,
+            cluster_mode: state.server.cluster_mode(),
             require_self_service: false,
         },
     )
@@ -2028,6 +2259,7 @@ pub(in crate::server) async fn add_member_upstream(
             secret: &form.secret,
             config_path: &config_path,
             env_path: &env_path,
+            cluster_mode: state.server.cluster_mode(),
             require_self_service: true,
         },
     )
@@ -2064,6 +2296,7 @@ pub(in crate::server) async fn remove_member_upstream(
             secret: "",
             config_path: &config_path,
             env_path: &env_path,
+            cluster_mode: state.server.cluster_mode(),
             require_self_service: true,
         },
     )
@@ -2094,6 +2327,10 @@ fn upstream_paths(state: &AppState) -> Result<(std::path::PathBuf, std::path::Pa
 fn upstream_failure(error: crate::personal_upstream::PersonalUpstreamError) -> Response {
     use crate::personal_upstream::PersonalUpstreamError as Upstream;
     let (status, message) = match &error {
+        Upstream::MultiInstanceMutationUnavailable => (
+            StatusCode::CONFLICT,
+            "Personal upstream mutation is unavailable in multi-instance mode; configuration is operator-owned.",
+        ),
         Upstream::GrantDenied | Upstream::AdministratorRequired => (
             StatusCode::FORBIDDEN,
             "Personal upstream self-service is not granted.",
@@ -2177,12 +2414,12 @@ pub(in crate::server) async fn registration_page(
          <p>Registration is mounted because the deployment profile is operator-public and \
          <code>[registration].enabled</code> is true. Links are built from \
          <code>{base}</code>, never from the request's Host header.</p>\
-         <table class=\"data\"><tbody>\
+         <div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Self-service registration\">{DASHBOARD_TABLE_OPEN}<tbody>\
          <tr><th>Effective verification</th><td>{effective}</td></tr>\
          <tr><th>Configured baseline</th><td>{baseline}</td></tr>\
          <tr><th>Email</th><td>{mail}</td></tr>\
          <tr><th>Pending registrations</th><td>{pending}</td></tr>\
-         </tbody></table>\
+         </tbody></table></div>\
          <h3>Verification policy</h3>\
          <p>The stored override wins. Inherit uses the configured baseline \
          (<code>[registration].verification_required</code>). Turning verification on requires \

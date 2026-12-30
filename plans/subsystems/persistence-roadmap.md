@@ -483,7 +483,7 @@ Exit conditions:
 
 ## 8. Cross-cutting requirements
 
-Storage and migration: this roadmap authorizes no table or column change; the schema chain v1–v87 includes the additive index-only migration recorded by deployment-capacity M011. WAL/NORMAL and the current schema remain authoritative.
+Storage and migration: this roadmap authorizes no table or column change; the schema chain v1–v91 includes the additive index-only migration recorded by deployment-capacity M011, the security-event vocabulary rebuild recorded by public-deployment M063, the payment-replay account-scope migration recorded by public-production M015, the capacity-policy table recorded by routing-policy-capacity M003, and the billing diagnostic read-model tables recorded by public-production M035. WAL/NORMAL and the current schema remain authoritative.
 
 Protocol and compatibility: no HTTP, wire, CLI, config, or public Rust API change.
 

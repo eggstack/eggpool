@@ -311,8 +311,21 @@ impl ModelCatalogCache {
         let accounts = crate::db::AccountRepository::new(database)
             .list_all()
             .await?;
+        self.hydrate_from_db_with_accounts(database, &accounts)
+            .await
+    }
+
+    /// Rehydrate from durable catalog rows using the caller's already-known
+    /// account snapshot. Generation construction supplies its durable account
+    /// projection so hydration does not read a second, possibly stale, account
+    /// snapshot.
+    pub async fn hydrate_from_db_with_accounts(
+        &mut self,
+        database: &Database,
+        accounts: &[crate::db::Account],
+    ) -> Result<usize, CatalogCacheError> {
         let catalog = CatalogRepository::new(database);
-        let model_rows = catalog.list_models().await?;
+        let model_rows = super::read_catalog_models(database).await?;
         let provider_rows = catalog.list_provider_models().await?;
         let support_rows = catalog.list_account_model_support().await?;
         let refresh_rows = catalog.list_refresh_state().await?;
@@ -322,11 +335,17 @@ impl ModelCatalogCache {
                 || account.name.trim().is_empty()
                 || account.provider_id.trim().is_empty()
             {
-                return Err(CatalogCacheError::InvalidProviderId(account.provider_id));
+                return Err(CatalogCacheError::InvalidProviderId(
+                    account.provider_id.clone(),
+                ));
             }
             account_by_id.insert(
                 account.id,
-                (account.name, account.provider_id, account.enabled),
+                (
+                    account.name.clone(),
+                    account.provider_id.clone(),
+                    account.enabled,
+                ),
             );
         }
         for row in model_rows {
@@ -773,7 +792,8 @@ impl ModelCatalogCache {
     }
     pub fn account_model_is_fresh(&self, account_name: &str, ttl_seconds: i64, now: i64) -> bool {
         self.freshness.get(account_name).is_some_and(|freshness| {
-            now.saturating_sub(freshness.last_successful_refresh_at) <= ttl_seconds.max(0)
+            now >= freshness.last_successful_refresh_at
+                && now.saturating_sub(freshness.last_successful_refresh_at) <= ttl_seconds.max(0)
         })
     }
 
@@ -953,6 +973,36 @@ impl ModelCatalogCache {
             support,
             ..CatalogPersistenceBatch::default()
         }
+    }
+
+    /// Narrow the full catalog projection to the models the operator
+    /// configured statically. A multi-instance generation seeds those models
+    /// in memory without a refresh, so the shared `models` table has no row
+    /// for them and a request insert would violate `requests_fk_2`. This
+    /// projection is additive: the seed never withdraws a model another
+    /// node's refresh persisted.
+    pub(crate) fn static_persistence_projection(
+        &self,
+        config: &Config,
+        account_ids: &BTreeMap<String, i64>,
+    ) -> CatalogPersistenceBatch {
+        let static_ids: BTreeSet<String> = config
+            .providers
+            .values()
+            .flat_map(|provider| provider.static_models.iter())
+            .map(|model| model.id.clone())
+            .collect();
+        let mut batch = self.persistence_projection(account_ids);
+        batch
+            .models
+            .retain(|row| static_ids.contains(&row.model_id));
+        batch
+            .provider_models
+            .retain(|row| static_ids.contains(&row.model_id));
+        batch
+            .support
+            .retain(|(_, model_id)| static_ids.contains(model_id));
+        batch
     }
     pub fn exposed_model_ids(&self) -> Vec<String> {
         self.models

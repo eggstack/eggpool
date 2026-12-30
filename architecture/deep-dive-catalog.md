@@ -8,7 +8,8 @@ See also the review index in [overview.md](overview.md) (§8).
 
 `rust/src/catalog/` owns provider model discovery, normalization, capability metadata,
 limits, withdrawal, and refresh scheduling. Authority files are `mod.rs`, `cache.rs`, and
-`refresh.rs`; durability goes through `db::CatalogRepository` (`list_models`,
+`refresh.rs`; durability goes through `db::domains::catalog::CatalogRepository`
+(re-exported by the `db` facade) (`list_models`,
 `list_provider_models`, `list_account_model_support`, `list_refresh_state`,
 `apply_persistence_batch`). `cache.rs` is the in-memory read authority: routing reads never
 query SQLite. `refresh.rs::CatalogService` fetches, normalizes, applies operator overrides,
@@ -29,8 +30,10 @@ Reads used by routing and surfaces: `account_supports_model`, `account_model_is_
 `get_effective_capabilities`, `exposed_model_ids`, and `snapshot` (`CacheSnapshot`).
 Collapsed views are conservative: `get_effective_capabilities` reports `Mixed`/`Unknown`
 on disagreement and min/max intersections on budgets, while provider-exact accessors keep
-the host contract. `parse_model_provider` implements final-slash provider qualification
-against known providers.
+the host contract. `resolve_model_reference` gives an exact catalog id
+precedence over provider qualification; `parse_model_provider` implements the
+final-slash qualifier rule against known providers for references that are not
+exact catalog ids.
 
 ## Refresh lifecycle
 

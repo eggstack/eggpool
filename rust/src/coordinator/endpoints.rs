@@ -35,7 +35,8 @@ use crate::{
     accounts::{AccountRegistry, CredentialStore},
     catalog::{CatalogService, ModelCatalogCache, ModelInput, ProtocolResolutionStatus},
     config::{Config, ProviderConfig},
-    db::{Account, Database},
+    coordination::SharedCoordination,
+    db::{Account, Database, domains::usage::UsageWindowRepository},
     health::{AccountBackoffRepository, HealthManager, ModelQuarantine, ModelQuarantineRepository},
     model_router::{
         AffinitySelection, CompiledModelRouter, ModelRouterAffinity, ModelRouterRegistry,
@@ -47,7 +48,9 @@ use crate::{
         admit_parsed_request, canonical_request_from_object, parse_request_body_off_thread,
         validate_responses_stateless_policy,
     },
-    routing::{DurableHealth, EligibilityPolicy, RoutingRequestFacts, RoutingRouter},
+    routing::{
+        DurableHealth, EligibilityPolicy, RoutingRequestFacts, RoutingRouter, SharedVisibility,
+    },
     wire::{
         ConfiguredWireProfile, WireCodecId, WireProfileDefinition, WireProfileRegistry,
         WireRuntime, WireSurface, configured_profiles, ir::ClientSurface,
@@ -55,9 +58,9 @@ use crate::{
 };
 
 use super::{
-    AttemptBuilder, DurableFinalizer, FinalizationSupervisor, FiniteCoordinator, FiniteExecution,
-    FiniteRequest, PublicationService, RetryPolicy, StreamRequest, StreamingCoordinator,
-    StreamingExecution, WireResolver,
+    AttemptBuilder, DurableFinalizer, FinalizationError, FinalizationSupervisor, FiniteCoordinator,
+    FiniteExecution, FiniteRequest, PublicationService, RetryPolicy, StreamRequest,
+    StreamingCoordinator, StreamingExecution, WireResolver,
     semantic::{SelectionSource, SemanticSelector},
 };
 
@@ -148,6 +151,8 @@ pub enum EndpointError {
     Attempt,
     #[error("Finalization failed")]
     Finalization,
+    #[error("Service temporarily busy")]
+    BackendBusy,
     #[error("Internal effect application failed")]
     Internal,
     #[error("Routing policy is unavailable")]
@@ -214,9 +219,10 @@ impl EndpointError {
             // Funded accounting is a payment condition, not a rate limit: the
             // client can resolve it by adding balance and retrying.
             Self::InsufficientFunds { .. } => StatusCode::PAYMENT_REQUIRED,
-            Self::NoEligibleRoute | Self::Attempt | Self::RoutingPolicyUnavailable => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            Self::NoEligibleRoute
+            | Self::Attempt
+            | Self::RoutingPolicyUnavailable
+            | Self::BackendBusy => StatusCode::SERVICE_UNAVAILABLE,
             // The endpoint exists and is implemented, but no eligible provider
             // surface advertises the capability it needs. That is a missing
             // capability, not a temporarily unavailable route, so it carries
@@ -228,6 +234,15 @@ impl EndpointError {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
             Self::PublicationConflict | Self::ModelNotPriced => StatusCode::CONFLICT,
+        }
+    }
+
+    /// Bounded client retry hint for an endpoint error, if the error reports
+    /// one. Only the PostgreSQL overload boundary reports a hint today.
+    pub fn retry_after_seconds(&self) -> Option<u64> {
+        match self {
+            Self::BackendBusy => Some(5),
+            _ => None,
         }
     }
 }
@@ -314,6 +329,7 @@ pub fn endpoint_error_body_for(surface: ClientSurface, error: &EndpointError) ->
             "model_not_priced",
             "This model is not priced by the operator",
         )),
+        EndpointError::BackendBusy => Some(("service_busy", "Service temporarily busy")),
         _ => None,
     };
     let Some((code, message)) = stable_code else {
@@ -369,29 +385,14 @@ pub fn validate_responses_stateless(payload: &Map<String, Value>) -> Option<Stri
 
 /// Parse `model/provider` into `(model_id, provider_id)`.
 ///
-/// Splits on the final `/`. The suffix is a provider only when it matches a
-/// known provider; otherwise the input is returned unchanged so routing can
-/// produce a proper no-eligible outcome with the original model string.
+/// Legacy qualifier-only helper retained for callers and tests. Production
+/// request resolution uses `RoutingRouter::resolve_model_reference`, which
+/// gives an exact catalog id precedence over this final-slash qualifier rule.
 pub fn parse_provider_qualified_model(
     model: &str,
     known_providers: &BTreeSet<String>,
 ) -> (String, Option<String>) {
-    let normalized = model.trim().to_owned();
-    if !normalized.contains('/') {
-        return (normalized, None);
-    }
-    let Some((base, candidate)) = normalized.rsplit_once('/') else {
-        return (normalized, None);
-    };
-    let base = base.trim();
-    let candidate = candidate.trim();
-    if base.is_empty() || candidate.is_empty() {
-        return (normalized, None);
-    }
-    if !known_providers.contains(candidate) {
-        return (normalized, None);
-    }
-    (base.to_owned(), Some(candidate.to_owned()))
+    ModelCatalogCache::parse_model_provider(model, known_providers)
 }
 
 /// Shared inference dependencies for one immutable generation.
@@ -529,6 +530,21 @@ impl InferenceState {
         }
     }
 
+    /// Evaluate a policy snapshot against a model reference exactly as
+    /// admission resolves it: an exact catalog id wins over the
+    /// `model/provider` qualifier, and a final segment naming a configured
+    /// provider never re-splits an exact catalog id.
+    pub fn policy_allows_reference(
+        &self,
+        policy: &crate::model_policy::ModelPolicySnapshot,
+        reference: &str,
+    ) -> bool {
+        let (model_id, provider_id) = self
+            .router
+            .resolve_model_reference(reference, &self.known_providers);
+        policy.allows(&model_id, provider_id.as_deref())
+    }
+
     pub fn registry(&self) -> &ModelRouterRegistry {
         &self.registry
     }
@@ -588,7 +604,7 @@ impl InferenceState {
         let mut models = self
             .catalog_model_ids()
             .into_iter()
-            .filter(|model_id| policy.allows_catalog_id(model_id))
+            .filter(|model_id| self.policy_allows_reference(policy, model_id))
             .collect::<Vec<_>>();
         models.extend(self.authorized_virtual_model_ids(policy));
         models.sort();
@@ -607,14 +623,11 @@ impl InferenceState {
                     return false;
                 };
                 policy.allows(model_id, None)
-                    && policy_allows_model_reference(
-                        policy,
-                        &router.selector_model,
-                        &self.known_providers,
-                    )
-                    && router.routes.iter().any(|route| {
-                        policy_allows_model_reference(policy, &route.model, &self.known_providers)
-                    })
+                    && self.policy_allows_reference(policy, &router.selector_model)
+                    && router
+                        .routes
+                        .iter()
+                        .any(|route| self.policy_allows_reference(policy, &route.model))
             })
             .map(str::to_owned)
             .collect()
@@ -747,7 +760,7 @@ pub struct ResolvedInference {
 #[derive(Clone, Default)]
 pub(crate) struct AdmissionContext {
     pub(crate) policy: Option<std::sync::Arc<crate::model_policy::ModelPolicySnapshot>>,
-    pub(crate) token_rate: Option<crate::request::TokenRateLimiter>,
+    pub(crate) token_rate: Option<crate::request::TokenRateAdmission>,
     pub(crate) predicted_source: Option<crate::model_policy::RateFundingSource>,
     /// The routing policy snapshot, when the fused admission read found
     /// one that carries the revision it probed.
@@ -761,7 +774,7 @@ pub(crate) struct AdmissionContext {
 pub(crate) struct AdmissionBudget {
     pub(crate) plan_rate_tier: crate::model_policy::ProfileRateTier,
     pub(crate) prepaid_rate_tier: crate::model_policy::ProfileRateTier,
-    pub(crate) token_rate: Option<crate::request::TokenRateLimiter>,
+    pub(crate) token_rate: Option<crate::request::TokenRateAdmission>,
     pub(crate) predicted_source: Option<crate::model_policy::RateFundingSource>,
 }
 
@@ -782,7 +795,7 @@ pub struct InferenceOutcome {
 }
 
 /// Map a finite coordinator error to a thin endpoint error.
-fn map_finite_error(error: super::FiniteCoordinatorError) -> EndpointError {
+pub(crate) fn map_finite_error(error: super::FiniteCoordinatorError) -> EndpointError {
     use super::FiniteCoordinatorError as Finite;
     match error {
         Finite::Admission(_) | Finite::InvalidFacts => EndpointError::Admission,
@@ -796,12 +809,16 @@ fn map_finite_error(error: super::FiniteCoordinatorError) -> EndpointError {
         Finite::Publication(error) => map_publication_error(error),
         Finite::Claim(_) => EndpointError::Claim,
         Finite::Attempt(_) => EndpointError::Attempt,
+        Finite::Finalization(FinalizationError::BackendBusy)
+        | Finite::Finalization(FinalizationError::Database(
+            crate::db::DatabaseError::BackendBusy { .. },
+        )) => EndpointError::BackendBusy,
         Finite::Finalization(_) => EndpointError::Finalization,
         Finite::Effects(_) => EndpointError::Internal,
     }
 }
 
-fn map_stream_error(error: super::StreamingCoordinatorError) -> EndpointError {
+pub(crate) fn map_stream_error(error: super::StreamingCoordinatorError) -> EndpointError {
     use super::StreamingCoordinatorError as Stream;
     match error {
         Stream::Admission(_) | Stream::InvalidFacts => EndpointError::Admission,
@@ -813,6 +830,10 @@ fn map_stream_error(error: super::StreamingCoordinatorError) -> EndpointError {
         Stream::Publication(error) => map_publication_error(error),
         Stream::Claim(_) => EndpointError::Claim,
         Stream::Attempt(_) => EndpointError::Attempt,
+        Stream::Finalization(FinalizationError::BackendBusy)
+        | Stream::Finalization(FinalizationError::Database(
+            crate::db::DatabaseError::BackendBusy { .. },
+        )) => EndpointError::BackendBusy,
         Stream::Finalization(_) => EndpointError::Finalization,
         Stream::Effects(_) => EndpointError::Internal,
     }
@@ -834,6 +855,9 @@ fn map_publication_error(error: super::PublicationError) -> EndpointError {
         super::PublicationError::ClaimIdentity(_)
         | super::PublicationError::Claim(_)
         | super::PublicationError::Compensation { .. } => EndpointError::Claim,
+        super::PublicationError::Database(crate::db::DatabaseError::BackendBusy { .. }) => {
+            EndpointError::BackendBusy
+        }
         super::PublicationError::Database(_)
         | super::PublicationError::PostCommit { .. }
         | super::PublicationError::Injected { .. }
@@ -962,20 +986,17 @@ async fn resolve_concrete(
             None => None,
         },
     };
-    // An exact catalog id wins over the `model/provider` qualifier, so a model
-    // whose own id ends in a configured provider id is not silently
-    // reinterpreted as a different model on that provider.
-    let (requested_model, requested_provider) = state
-        .router
-        .resolve_model_reference(&model_value, &state.known_providers);
-    ensure_model_allowed(
-        policy.as_deref(),
-        &requested_model,
-        requested_provider.as_deref(),
-    )?;
-    // Exact virtual-alias match comes before concrete provider parsing.
+    // Exact virtual-alias match comes before concrete provider parsing. A
+    // virtual alias is not provider-owned, so its rule is the exact alias,
+    // matching discovery's `authorized_virtual_model_ids`.
     let Some(router) = state.registry.get(model_value.trim()) else {
-        let (model_id, provider_id) = (requested_model, requested_provider);
+        // An exact catalog id wins over the `model/provider` qualifier, so a
+        // model whose own id ends in a configured provider id is not silently
+        // reinterpreted as a different model on that provider.
+        let (model_id, provider_id) = state
+            .router
+            .resolve_model_reference(&model_value, &state.known_providers);
+        ensure_model_allowed(policy.as_deref(), &model_id, provider_id.as_deref())?;
         // Strip any provider qualifier for the dispatched body: the upstream
         // does not understand EggPool's namespace. The qualifier survives as
         // a routing pin, matching the Python `provider_id` context field.
@@ -1011,6 +1032,7 @@ async fn resolve_concrete(
                 .unwrap_or_default(),
         });
     };
+    ensure_model_allowed(policy.as_deref(), model_value.trim(), None)?;
     let mut resolved = resolve_virtual(
         state,
         surface,
@@ -1046,22 +1068,15 @@ fn ensure_model_allowed(
     Ok(())
 }
 
-fn ensure_concrete_model_allowed(
+fn ensure_policy_reference(
+    state: &InferenceState,
     policy: Option<&crate::model_policy::ModelPolicySnapshot>,
-    model_name: &str,
-    known_providers: &BTreeSet<String>,
+    reference: &str,
 ) -> Result<(), EndpointError> {
-    let (model_id, provider_id) = parse_provider_qualified_model(model_name, known_providers);
-    ensure_model_allowed(policy, &model_id, provider_id.as_deref())
-}
-
-fn policy_allows_model_reference(
-    policy: &crate::model_policy::ModelPolicySnapshot,
-    model_name: &str,
-    known_providers: &BTreeSet<String>,
-) -> bool {
-    let (model_id, provider_id) = parse_provider_qualified_model(model_name, known_providers);
-    policy.allows(&model_id, provider_id.as_deref())
+    if policy.is_some_and(|policy| !state.policy_allows_reference(policy, reference)) {
+        return Err(EndpointError::ModelForbidden);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)] // Keeps immutable request, identity, and policy facts explicit.
@@ -1096,7 +1111,7 @@ async fn resolve_virtual(
             context.for_user_id(attribution.and_then(|principal| principal.user_id.as_deref()))
         }))
         .with_routing_policy(Arc::clone(routing_policy));
-    ensure_concrete_model_allowed(policy, &router.selector_model, &state.known_providers)?;
+    ensure_policy_reference(state, policy, &router.selector_model)?;
     if router.sticky
         && let Some(identity) = identity
     {
@@ -1128,7 +1143,11 @@ async fn resolve_virtual(
             resolution.cache_hit,
             resolution.decision.selector_attempts_for_metrics(),
         )?;
-        ensure_concrete_model_allowed(policy, &resolved.concrete_model, &state.known_providers)?;
+        ensure_model_allowed(
+            policy,
+            &resolved.concrete_model,
+            resolved.provider_id.as_deref(),
+        )?;
         return Ok(resolved);
     }
     // Non-sticky, no session identity, or sticky=false bypass: direct select.
@@ -1145,7 +1164,11 @@ async fn resolve_virtual(
         false,
         selection.selector_attempts,
     )?;
-    ensure_concrete_model_allowed(policy, &resolved.concrete_model, &state.known_providers)?;
+    ensure_model_allowed(
+        policy,
+        &resolved.concrete_model,
+        resolved.provider_id.as_deref(),
+    )?;
     let mut resolved = resolved;
     resolved.selector_latency_ms = selection.selector_latency_ms;
     Ok(resolved)
@@ -1194,11 +1217,13 @@ fn finish_virtual_resolution(
     if route.label != route_label || route.model != concrete_model {
         return Err(EndpointError::Admission);
     }
-    let (_, provider_id) = parse_provider_qualified_model(&concrete_model, &state.known_providers);
-    // Strip any provider qualifier from the dispatched model: the upstream
-    // does not understand EggPool's namespace.
-    let (dispatch_model, _) =
-        parse_provider_qualified_model(&concrete_model, &state.known_providers);
+    // Resolve the route target with the same exact-catalog precedence as
+    // admission: an exact catalog id ending in a configured provider name is
+    // never re-split. The provider pin survives on `provider_id`; the upstream
+    // does not understand EggPool's namespace, so dispatch uses the model id.
+    let (dispatch_model, provider_id) = state
+        .router
+        .resolve_model_reference(&concrete_model, &state.known_providers);
     parsed
         .object_mut()?
         .insert("model".into(), Value::String(dispatch_model.clone()));
@@ -1674,12 +1699,105 @@ pub async fn execute_stream(
     }
 }
 
+/// Build the generation catalog from the exact durable catalog state using
+/// the durable account snapshot already resolved for this generation, then
+/// seed configured static models additively. Hydration preserves per-account
+/// support, provider metadata, resolution status, and freshness; durable rows
+/// are never fanned out across every account of a provider.
+async fn build_generation_catalog(
+    config: &Config,
+    database: &Database,
+    durable_accounts: &[Account],
+) -> Result<ModelCatalogCache, String> {
+    let mut catalog = ModelCatalogCache::default();
+    catalog.set_config(config);
+    catalog
+        .hydrate_from_db_with_accounts(database, durable_accounts)
+        .await
+        .map_err(|error| format!("inference catalog hydration failed: {error}"))?;
+    let _ = catalog.seed_static_models(config).unwrap_or(0);
+    for (provider_id, provider) in &config.providers {
+        for account in &provider.accounts {
+            catalog.set_account_provider(&account.name, provider_id);
+        }
+    }
+    // Legacy directories can retain durable `models` rows written before
+    // provider metadata existed. Keep those rows routable by the accounts of
+    // their recorded provider, while exact provider/account support rows, when
+    // present, remain authoritative and are never fanned out.
+    let durable_models = crate::db::domains::coordinator_endpoints::durable_models(database)
+        .await
+        .map_err(|error| format!("inference durable model load failed: {error}"))?;
+    let legacy_models: Vec<(String, String, String)> = durable_models
+        .into_iter()
+        .filter(|(model_id, _, provider_id)| {
+            catalog
+                .get_provider_model_entry(model_id, provider_id)
+                .is_none()
+        })
+        .collect();
+    if !legacy_models.is_empty() {
+        let support_rows = crate::db::CatalogRepository::new(database)
+            .list_account_model_support()
+            .await
+            .map_err(|error| format!("inference catalog support load failed: {error}"))?;
+        let account_facts: BTreeMap<i64, (String, String, bool)> = durable_accounts
+            .iter()
+            .map(|account| {
+                (
+                    account.id,
+                    (
+                        account.name.clone(),
+                        account.provider_id.clone(),
+                        account.enabled,
+                    ),
+                )
+            })
+            .collect();
+        let models_with_support: BTreeSet<String> = support_rows
+            .iter()
+            .map(|row| row.model_id.clone())
+            .collect();
+        for (model_id, protocol, provider_id) in &legacy_models {
+            let Some(provider) = config.providers.get(provider_id) else {
+                continue;
+            };
+            let exact_support: BTreeSet<String> = support_rows
+                .iter()
+                .filter(|row| row.enabled && row.model_id == *model_id)
+                .filter_map(|row| {
+                    let (name, provider, enabled) = account_facts.get(&row.account_id)?;
+                    (*enabled && provider == provider_id).then(|| name.clone())
+                })
+                .collect();
+            if exact_support.is_empty() && models_with_support.contains(model_id) {
+                continue;
+            }
+            let mut input = ModelInput::new(model_id.clone());
+            input.protocol = Some(protocol.clone());
+            input.protocol_source = Some("durable".into());
+            input.resolution_status = ProtocolResolutionStatus::Resolved;
+            for account in &provider.accounts {
+                if !exact_support.is_empty() && !exact_support.contains(&account.name) {
+                    continue;
+                }
+                let _ = catalog.seed_from_account(
+                    &account.name,
+                    provider_id,
+                    std::slice::from_ref(&input),
+                );
+            }
+        }
+    }
+    Ok(catalog)
+}
+
 /// Build a production [`InferenceState`] from validated config and open DB.
 ///
-/// Seeds the catalog from static models plus durable model rows, builds the
-/// account registry from durable accounts, and wires the finite/streaming
-/// coordinators with the configured retry budget. Failures to resolve
-/// provider wire profiles are fail-closed.
+/// Hydrates the catalog from durable rows, seeds static models additively,
+/// builds the account registry from durable accounts, and wires the
+/// finite/streaming coordinators with the configured retry budget. Failures to
+/// resolve provider wire profiles are fail-closed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn build_inference_state_with_shared(
     config: &Config,
@@ -1690,6 +1808,8 @@ pub(crate) async fn build_inference_state_with_shared(
     model_registry: ModelRouterRegistry,
     provider_profiles: BTreeMap<String, Vec<ConfiguredWireProfile>>,
     config_path: Option<&std::path::Path>,
+    coordination: Option<Arc<SharedCoordination>>,
+    capacity_registry: crate::routing::CapacityRegistry,
 ) -> Result<InferenceState, String> {
     build_inference_state_with_shared_and_accounts(
         config,
@@ -1701,6 +1821,8 @@ pub(crate) async fn build_inference_state_with_shared(
         provider_profiles,
         None,
         config_path,
+        coordination,
+        capacity_registry,
     )
     .await
 }
@@ -1720,108 +1842,20 @@ pub(crate) async fn build_inference_state_with_shared_and_accounts(
     provider_profiles: BTreeMap<String, Vec<ConfiguredWireProfile>>,
     durable_accounts_override: Option<Vec<Account>>,
     config_path: Option<&std::path::Path>,
+    coordination: Option<Arc<SharedCoordination>>,
+    capacity_registry: crate::routing::CapacityRegistry,
 ) -> Result<InferenceState, String> {
+    let effective_config = config.with_resolved_static_headers_near(config_path);
     let credentials = CredentialStore::from_config_near(config, config_path);
     let durable_accounts: Vec<Account> = match durable_accounts_override {
         Some(accounts) => accounts,
-        None => database
-            .call(|connection| {
-                let mut statement = connection
-                    .prepare(
-                        "SELECT id, name, api_key_env, enabled, weight, provider_id FROM accounts",
-                    )
-                    .map_err(|error| {
-                        tokio_rusqlite::rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                    })?;
-                let rows = statement
-                    .query_map([], |row| {
-                        Ok(Account {
-                            id: row.get(0)?,
-                            name: row.get(1)?,
-                            api_key_env: row.get(2)?,
-                            enabled: row.get(3)?,
-                            weight: row.get(4)?,
-                            provider_id: row.get(5)?,
-                        })
-                    })
-                    .map_err(|error| {
-                        tokio_rusqlite::rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                    })?;
-                let mut accounts = Vec::new();
-                for row in rows {
-                    accounts.push(row.map_err(|error| {
-                        tokio_rusqlite::rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                    })?);
-                }
-                Ok(accounts)
-            })
+        None => crate::db::domains::coordinator_endpoints::durable_accounts(database)
             .await
             .map_err(|error| format!("inference account load failed: {error}"))?,
     };
     let registry = AccountRegistry::from_config(config, &durable_accounts, &credentials)
         .map_err(|error| format!("inference registry failed: {error}"))?;
-    let mut catalog = ModelCatalogCache::default();
-    catalog.set_config(config);
-    let seeded = catalog.seed_static_models(config).unwrap_or(0);
-    let _ = seeded;
-    // Hydrate provider mapping plus any static models for routing.
-    for (provider_id, provider) in &config.providers {
-        for account in &provider.accounts {
-            catalog.set_account_provider(&account.name, provider_id);
-        }
-    }
-    // Seed durable model rows so routing has candidates without refresh.
-    let durable_models: Vec<(String, String, String)> = database
-        .call(|connection| {
-            let mut statement = connection
-                .prepare("SELECT model_id, protocol, provider_id FROM models")
-                .map_err(|error| {
-                    tokio_rusqlite::rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                })?;
-            let rows = statement
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })
-                .map_err(|error| {
-                    tokio_rusqlite::rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                })?;
-            let mut models = Vec::new();
-            for row in rows {
-                models.push(row.map_err(|error| {
-                    tokio_rusqlite::rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                })?);
-            }
-            Ok(models)
-        })
-        .await
-        .unwrap_or_default();
-    // Seed non-destructively: a durable row is stored knowledge, not a live
-    // authoritative observation, so it must not withdraw the account's other
-    // models. An authoritative single-model update would compute
-    // `destructive = true`, drop every other support key, and the next
-    // `persist()` tick would delete those models from SQLite — rewriting
-    // historical usage rows to `__deprecated__` — on every start and reload.
-    // `seed_from_account` unions support instead and records no refresh.
-    for (model_id, protocol, provider_id) in &durable_models {
-        let mut input = ModelInput::new(model_id.clone());
-        input.protocol = Some(protocol.clone());
-        input.protocol_source = Some("durable".into());
-        input.resolution_status = ProtocolResolutionStatus::Resolved;
-        // Attach to every account of the recorded provider.
-        if let Some(provider) = config.providers.get(provider_id) {
-            for account in &provider.accounts {
-                let _ = catalog.seed_from_account(
-                    &account.name,
-                    provider_id,
-                    std::slice::from_ref(&input),
-                );
-            }
-        }
-    }
+    let catalog = build_generation_catalog(config, database, &durable_accounts).await?;
     let mut quotas = Vec::new();
     // The health gate resolves accounts by name and treats an unregistered
     // account as unhealthy, so every routable account is registered here. The
@@ -1829,9 +1863,11 @@ pub(crate) async fn build_inference_state_with_shared_and_accounts(
     // transitions, and model withdrawal do run in production.
     let health = HealthManager::new();
     let mut account_names = BTreeMap::new();
+    let mut account_ids = BTreeMap::new();
     for account in registry.all() {
         health.register_account(account.account_id, &account.account_name);
         account_names.insert(account.account_id, account.account_name.clone());
+        account_ids.insert(account.account_name.clone(), account.account_id);
         let mut quota = AccountQuota::new(account.account_name.clone());
         // The operator-configured weight and window offsets are routing state,
         // not decoration: without them `utilization` cannot scale capacity by
@@ -1844,23 +1880,59 @@ pub(crate) async fn build_inference_state_with_shared_and_accounts(
         quotas.push(quota);
     }
     let estimator = QuotaEstimator::new(quotas);
+    // Hydrate the rolling usage windows at the generation boundary so a
+    // restart or reload scores accounts from durable usage instead of an
+    // empty window. Database time computes the window boundaries, and a read
+    // failure fails the generation closed.
+    // Single mode keeps its existing generation-local snapshot; the shared
+    // durable projection is part of multi-instance coordination only.
+    let usage_windows = UsageWindowRepository::new(database);
+    if coordination.is_some() {
+        let quota_snapshots = usage_windows
+            .get_all_usage_windows_now()
+            .await
+            .map_err(|error| format!("durable quota hydration failed: {error}"))?;
+        let quota_loaded_at = crate::routing::epoch_seconds() as f64;
+        estimator.hydrate_usage_windows(&quota_snapshots, &account_ids, quota_loaded_at);
+    }
     let shared_catalog = Arc::new(std::sync::Mutex::new(catalog));
     let catalog_service = Arc::new(CatalogService::with_shared_cache(
-        config.clone(),
+        effective_config.clone(),
         registry.clone(),
         database.clone(),
         client_pool.clone(),
         credentials.clone(),
         Arc::clone(&shared_catalog),
     ));
+    // A multi-instance generation seeds its configured static models in
+    // memory without a refresh; persist them additively so a request admitted
+    // by this generation references a durable `models` row. A database
+    // failure fails the generation closed instead of publishing a catalog
+    // that cannot record a request.
+    if coordination.is_some() {
+        catalog_service
+            .persist_static_models()
+            .await
+            .map_err(|error| format!("static model catalog persistence failed: {error}"))?;
+    }
     // Durable health state is hydrated before the generation is published, so
     // a restart observes the backoffs and quarantines the previous process
     // decided instead of routing as if nothing had happened. Hydration is
     // bounded and skips a row that names an account this generation does not
     // know; a repository failure that cannot be bounded fails the generation
     // closed rather than publishing partially hydrated health.
-    let backoff_repository = AccountBackoffRepository::new(database);
-    let quarantine_repository = ModelQuarantineRepository::new(database);
+    let backoff_repository = match coordination.as_ref() {
+        Some(coordination) => {
+            AccountBackoffRepository::new(database).with_coordination(Arc::clone(coordination))
+        }
+        None => AccountBackoffRepository::new(database),
+    };
+    let quarantine_repository = match coordination.as_ref() {
+        Some(coordination) => {
+            ModelQuarantineRepository::new(database).with_coordination(Arc::clone(coordination))
+        }
+        None => ModelQuarantineRepository::new(database),
+    };
     let quarantine = ModelQuarantine::default();
     let wall_now = crate::routing::epoch_seconds() as f64;
     crate::health::hydrate_generation_health(
@@ -1888,9 +1960,22 @@ pub(crate) async fn build_inference_state_with_shared_and_accounts(
     .with_durable_health(DurableHealth::new(
         backoff_repository,
         quarantine_repository,
-    ));
+    ))
+    .with_capacity_registry(capacity_registry);
+    let router = match coordination {
+        Some(coordination) => {
+            let visibility =
+                SharedVisibility::new(Arc::clone(&coordination), account_ids, account_names);
+            router
+                .with_shared_visibility(visibility)
+                .with_shared_quota(coordination)
+        }
+        None => router,
+    };
     let wire = WireRuntime::embedded().map_err(|error| format!("wire runtime failed: {error}"))?;
-    let attempts = AttemptBuilder::new(client_pool, wire.clone());
+    let attempts = AttemptBuilder::new(client_pool, wire.clone()).with_request_body_limit(
+        crate::request::limits::provider_request_body_limit(config.server.max_request_body_bytes),
+    );
     let paid_profile =
         config.deployment_profile() == crate::deployment::DeploymentProfile::PublicPaid;
     let accounting_enabled = config.billing.allowance_accounting;
@@ -1915,7 +2000,7 @@ pub(crate) async fn build_inference_state_with_shared_and_accounts(
             .with_accounting(accounting_enabled, topup_defaults),
     );
     let mut providers: BTreeMap<String, ProviderConfig> = BTreeMap::new();
-    for (provider_id, provider) in &config.providers {
+    for (provider_id, provider) in &effective_config.providers {
         providers.insert(provider_id.clone(), provider.clone());
     }
     let retry_policy = RetryPolicy {
@@ -2113,7 +2198,7 @@ pub fn build_stream_response_headers(
 ) -> HeaderMap {
     let mut outgoing = HeaderMap::new();
     for (name, value) in headers {
-        outgoing.insert(name.clone(), value.clone());
+        outgoing.append(name.clone(), value.clone());
     }
     if let Ok(value) = HeaderValue::try_from(proxy_request_id) {
         outgoing.insert("x-proxy-request-id", value);
@@ -2171,6 +2256,7 @@ mod routing_policy_projection_tests {
             exposure_mode: ExposureMode::Separate,
             model_policy,
             metadata: BTreeMap::new(),
+            capacity: BTreeMap::new(),
         }
     }
 
@@ -2269,6 +2355,28 @@ mod routing_policy_projection_tests {
             "the helper is projection-only; mode selection happens in the caller"
         );
     }
+
+    #[test]
+    fn stream_response_headers_preserve_repeated_upstream_values() {
+        let headers = vec![
+            (
+                http::HeaderName::from_static("anthropic-beta"),
+                http::HeaderValue::from_static("first"),
+            ),
+            (
+                http::HeaderName::from_static("anthropic-beta"),
+                http::HeaderValue::from_static("second"),
+            ),
+        ];
+        let outgoing = build_stream_response_headers(http::StatusCode::OK, &headers, "req-1", 1);
+        let values: Vec<&str> = outgoing
+            .get_all("anthropic-beta")
+            .iter()
+            .map(|value| value.to_str().expect("header text"))
+            .collect();
+        assert_eq!(values, vec!["first", "second"]);
+        assert_eq!(outgoing.get("x-proxy-request-id").expect("id"), "req-1");
+    }
 }
 
 #[cfg(test)]
@@ -2334,5 +2442,313 @@ mod insufficient_funds_refusal_tests {
             assert!(!text.contains("credential"));
             assert!(!text.contains("microdollars"));
         }
+    }
+}
+
+#[cfg(test)]
+mod backend_busy_mapping_tests {
+    use super::{
+        ClientSurface, EndpointError, endpoint_error_body_for, map_finite_error,
+        map_publication_error, map_stream_error,
+    };
+    use crate::coordinator::{
+        FinalizationError, FiniteCoordinatorError, PublicationError, StreamingCoordinatorError,
+    };
+    use crate::db::DatabaseError;
+    use crate::routing::ClaimError;
+    use axum::http::StatusCode;
+    use serde_json::Value;
+
+    fn busy_database(operation: &str) -> DatabaseError {
+        DatabaseError::BackendBusy {
+            operation: operation.to_owned(),
+            busy_timeout_ms: 5_000,
+            detail: "PostgreSQL connection pool is saturated".to_owned(),
+        }
+    }
+
+    fn body(surface: ClientSurface, error: &EndpointError) -> (String, Value) {
+        let encoded = endpoint_error_body_for(surface, error);
+        let text = String::from_utf8(encoded.clone()).expect("error body is UTF-8");
+        let value: Value = serde_json::from_slice(&encoded).expect("error body is JSON");
+        (text, value)
+    }
+
+    #[test]
+    fn direct_busy_publication_and_finalization_are_the_overload_error() {
+        let publication =
+            map_publication_error(PublicationError::Database(busy_database("publication")));
+        assert!(matches!(publication, EndpointError::BackendBusy));
+        assert_eq!(publication.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(publication.retry_after_seconds(), Some(5));
+        assert_eq!(publication.to_string(), "Service temporarily busy");
+
+        let finite = map_finite_error(FiniteCoordinatorError::Finalization(
+            FinalizationError::BackendBusy,
+        ));
+        assert!(matches!(finite, EndpointError::BackendBusy));
+        assert_eq!(finite.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(finite.retry_after_seconds(), Some(5));
+
+        let stream = map_stream_error(StreamingCoordinatorError::Finalization(
+            FinalizationError::BackendBusy,
+        ));
+        assert!(matches!(stream, EndpointError::BackendBusy));
+        assert_eq!(stream.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(stream.retry_after_seconds(), Some(5));
+    }
+
+    #[test]
+    fn wrapped_finalization_database_busy_is_the_overload_error() {
+        let finite = map_finite_error(FiniteCoordinatorError::Finalization(
+            FinalizationError::Database(busy_database("finalization")),
+        ));
+        assert!(matches!(finite, EndpointError::BackendBusy));
+        assert_eq!(finite.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(finite.retry_after_seconds(), Some(5));
+        let (finite_text, finite_body) = body(ClientSurface::ChatCompletions, &finite);
+        assert_eq!(finite_body["error"]["code"], "service_busy");
+        assert!(!finite_text.contains("PostgreSQL"));
+
+        let stream = map_stream_error(StreamingCoordinatorError::Finalization(
+            FinalizationError::Database(busy_database("finalization")),
+        ));
+        assert!(matches!(stream, EndpointError::BackendBusy));
+        assert_eq!(stream.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(stream.retry_after_seconds(), Some(5));
+        let (stream_text, stream_body) = body(ClientSurface::Messages, &stream);
+        assert_eq!(stream_body["error"]["code"], "service_busy");
+        assert!(!stream_text.contains("PostgreSQL"));
+
+        let generic_query = || DatabaseError::Query {
+            operation: "finalization".to_owned(),
+            source: Box::new(crate::db::sql::Error::Backend {
+                detail: "server unreachable".to_owned(),
+            }),
+        };
+        let generic_finite = map_finite_error(FiniteCoordinatorError::Finalization(
+            FinalizationError::Database(generic_query()),
+        ));
+        assert!(matches!(generic_finite, EndpointError::Finalization));
+        assert_eq!(generic_finite.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(generic_finite.retry_after_seconds(), None);
+
+        let generic_stream = map_stream_error(StreamingCoordinatorError::Finalization(
+            FinalizationError::Database(generic_query()),
+        ));
+        assert!(matches!(generic_stream, EndpointError::Finalization));
+        assert_eq!(generic_stream.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(generic_stream.retry_after_seconds(), None);
+    }
+
+    #[test]
+    fn generic_database_internal_and_sqlite_busy_failures_stay_non_overload() {
+        let unavailable =
+            map_publication_error(PublicationError::Database(DatabaseError::Unavailable {
+                operation: "publication".to_owned(),
+                detail: "server unreachable".to_owned(),
+            }));
+        assert!(matches!(unavailable, EndpointError::Internal));
+        assert_eq!(unavailable.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(unavailable.retry_after_seconds(), None);
+
+        let sqlite_busy = map_publication_error(PublicationError::Database(DatabaseError::Busy {
+            operation: "publication".to_owned(),
+            busy_timeout_ms: 5_000,
+            source: Box::new(tokio_rusqlite::rusqlite::Error::QueryReturnedNoRows),
+        }));
+        assert!(matches!(sqlite_busy, EndpointError::Internal));
+        assert_eq!(sqlite_busy.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(sqlite_busy.retry_after_seconds(), None);
+
+        let finalization_database = FinalizationError::Database(DatabaseError::Unavailable {
+            operation: "finalization".to_owned(),
+            detail: "server unreachable".to_owned(),
+        });
+        let finite = map_finite_error(FiniteCoordinatorError::Finalization(finalization_database));
+        assert!(matches!(finite, EndpointError::Finalization));
+        assert_eq!(finite.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(finite.retry_after_seconds(), None);
+
+        let stream = map_stream_error(StreamingCoordinatorError::Finalization(
+            FinalizationError::RetryExhausted("sanitized failure".to_owned()),
+        ));
+        assert!(matches!(stream, EndpointError::Finalization));
+        assert_eq!(stream.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(stream.retry_after_seconds(), None);
+    }
+
+    #[test]
+    fn compensation_failure_keeps_its_claim_mapping_even_with_a_busy_primary() {
+        let error = map_publication_error(PublicationError::Compensation {
+            primary: Box::new(PublicationError::Database(busy_database("publication"))),
+            compensation: ClaimError::CapacityExhausted,
+        });
+        assert!(matches!(error, EndpointError::Claim));
+        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.retry_after_seconds(), None);
+    }
+
+    #[test]
+    fn busy_body_is_stable_and_carries_no_database_detail() {
+        let error = EndpointError::BackendBusy;
+        for surface in [ClientSurface::ChatCompletions, ClientSurface::Messages] {
+            let (text, value) = body(surface, &error);
+            if surface == ClientSurface::Messages {
+                assert_eq!(value["type"], "error");
+                assert_eq!(value["error"]["type"], "api_error");
+                assert_eq!(value["error"]["code"], "service_busy");
+                assert_eq!(value["error"]["message"], "Service temporarily busy");
+            } else {
+                assert_eq!(value["error"]["code"], "service_busy");
+                assert_eq!(value["error"]["message"], "Service temporarily busy");
+            }
+            for forbidden in [
+                "PostgreSQL",
+                "connection pool",
+                "saturated",
+                "busy_timeout",
+                "publication",
+                "finalization",
+                "SELECT",
+                "INSERT",
+                "operation",
+                "detail",
+            ] {
+                assert!(
+                    !text.contains(forbidden),
+                    "client body leaked {forbidden:?}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_busy_errors_never_report_a_retry_hint() {
+        for error in [
+            EndpointError::Internal,
+            EndpointError::Claim,
+            EndpointError::Finalization,
+            EndpointError::Admission,
+            EndpointError::ModelNotPriced,
+        ] {
+            assert_eq!(error.retry_after_seconds(), None, "{error:?}");
+        }
+        let (text, value) = body(ClientSurface::ChatCompletions, &EndpointError::Internal);
+        assert!(value["error"].get("code").is_none());
+        assert!(!text.contains("service_busy"));
+    }
+}
+
+#[cfg(test)]
+mod catalog_hydration_tests {
+    use super::build_generation_catalog;
+    use crate::config::{AccountConfig, Config, ProviderConfig};
+    use crate::db::sql::params;
+    use crate::db::{Database, DatabaseConfig, MigrationRunner};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn generation_catalog_hydrates_exact_support_metadata_and_freshness() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let database = Database::open(DatabaseConfig {
+            path: directory
+                .path()
+                .join("catalog.sqlite3")
+                .to_string_lossy()
+                .into_owned(),
+            ..DatabaseConfig::default()
+        })
+        .await
+        .expect("database opens");
+        MigrationRunner::new(&database)
+            .run()
+            .await
+            .expect("schema migrates");
+        database
+            .sql_call(|connection| {
+                connection.execute(
+                    "INSERT INTO accounts (id, name, api_key_env, enabled, weight, provider_id) VALUES (1, 'account-a', 'KEY_A', 1, 1.0, 'provider-p')",
+                    params![],
+                )?;
+                connection.execute(
+                    "INSERT INTO accounts (id, name, api_key_env, enabled, weight, provider_id) VALUES (2, 'account-b', 'KEY_B', 1, 1.0, 'provider-p')",
+                    params![],
+                )?;
+                connection.execute(
+                    "INSERT INTO models (model_id, display_name, protocol, capabilities, source_metadata, protocol_source, first_seen_at, last_seen_at, resolution_status, provider_id) VALUES ('durable-model', 'Durable Model', 'openai', '{\"supports_tools\":true}', '{}', 'refresh', datetime('now'), datetime('now'), 'resolved', 'provider-p')",
+                    params![],
+                )?;
+                connection.execute(
+                    "INSERT INTO provider_model_metadata (model_id, provider_id, display_name, protocol, capabilities, source_metadata, protocol_source, first_seen_at, last_seen_at, resolution_status) VALUES ('durable-model', 'provider-p', 'Provider Model', 'openai', '{\"supports_tools\":true,\"supports_vision\":true}', '{}', 'refresh', datetime('now'), datetime('now'), 'resolved')",
+                    params![],
+                )?;
+                connection.execute(
+                    "INSERT INTO account_models (account_id, model_id, enabled) VALUES (1, 'durable-model', 1)",
+                    params![],
+                )?;
+                connection.execute(
+                    "INSERT INTO catalog_refresh_state (account_id, provider_id, last_successful_refresh_at, last_outcome, model_count) VALUES (1, 'provider-p', datetime('now'), 'success_authoritative', 1)",
+                    params![],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("catalog fixture inserts");
+
+        let mut config = Config::default();
+        let accounts = ["account-a", "account-b"]
+            .into_iter()
+            .map(|name| AccountConfig {
+                name: name.to_owned(),
+                api_key_env: "FIXTURE_KEY".to_owned(),
+                ..AccountConfig::default()
+            })
+            .collect();
+        config.providers.insert(
+            "provider-p".to_owned(),
+            ProviderConfig {
+                id: "provider-p".to_owned(),
+                base_url: "http://127.0.0.1:9000".to_owned(),
+                accounts,
+                ..ProviderConfig::default()
+            },
+        );
+
+        let durable_accounts =
+            crate::db::domains::coordinator_endpoints::durable_accounts(&database)
+                .await
+                .expect("durable accounts read");
+        let catalog = build_generation_catalog(&config, &database, &durable_accounts)
+            .await
+            .expect("generation catalog hydrates");
+
+        assert_eq!(
+            catalog.supporting_accounts("durable-model"),
+            vec!["account-a"],
+            "only the account with durable support may route the model"
+        );
+        assert!(catalog.account_supports_model("account-a", "durable-model"));
+        assert!(!catalog.account_supports_model("account-b", "durable-model"));
+        let provider_model = catalog
+            .get_provider_model_entry("durable-model", "provider-p")
+            .expect("provider metadata is hydrated");
+        assert_eq!(provider_model.protocol.as_deref(), Some("openai"));
+        assert_eq!(provider_model.capabilities.supports_tools, Some(true));
+        assert_eq!(provider_model.capabilities.supports_vision, Some(true));
+        assert_eq!(
+            provider_model.resolution_status,
+            crate::catalog::ProtocolResolutionStatus::Resolved
+        );
+        let model = catalog
+            .get_model("durable-model")
+            .expect("model is hydrated");
+        assert_eq!(model.capabilities.supports_tools, Some(true));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs() as i64;
+        assert!(catalog.account_model_is_fresh("account-a", 86_400, now));
+        assert!(!catalog.account_model_is_fresh("account-b", 86_400, now));
+        let _ = database.close().await;
     }
 }

@@ -5,7 +5,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PUBLIC_STATS = ROOT / "rust" / "src" / "public_stats.rs"
-REPOSITORIES = ROOT / "rust" / "src" / "db" / "repositories.rs"
+USAGE_REPOSITORY = ROOT / "rust" / "src" / "db" / "domains" / "usage.rs"
 CONFIG = ROOT / "rust" / "src" / "config.rs"
 
 EXPECTED_PERIODS = ("1h", "6h", "12h", "24h", "2d", "7d", "14d", "30d")
@@ -66,7 +66,7 @@ def test_period_vocabulary_and_parser_refuse_every_unlisted_token() -> None:
 def test_span_selects_store_and_granularity_and_binds_the_sql_window() -> None:
     """ADR-0031 makes the validated span, not a caller value, choose reads."""
     stats = PUBLIC_STATS.read_text(encoding="utf-8")
-    repository = REPOSITORIES.read_text(encoding="utf-8")
+    repository = USAGE_REPOSITORY.read_text(encoding="utf-8")
     span = _between(
         stats,
         "pub fn span(self)",
@@ -102,11 +102,11 @@ def test_span_selects_store_and_granularity_and_binds_the_sql_window() -> None:
     function_start = repository.index("pub async fn public_stats_for_period(")
     function_end = repository.index("let member_count =", function_start)
     query_branch = repository[function_start:function_end]
-    assert re.search(
-        r'let window_modifier = format!\("-\{\} seconds", '
-        r"period\.span\(\)\.as_secs\(\)\);",
-        query_branch,
+    assert (
+        "let window = utc_window_ending_at(now, period.span().as_secs());"
+        in query_branch
     ), "SQL bounds must derive from the validated period span"
+    assert "let (window_start, window_end) = utc_window_bounds(window);" in query_branch
     branch_start = query_branch.find("if period.is_request_backed() {")
     assert branch_start >= 0, (
         "the selected store must depend on period.is_request_backed()"
@@ -151,12 +151,17 @@ def test_span_selects_store_and_granularity_and_binds_the_sql_window() -> None:
             repository,
             re.DOTALL,
         )
-        assert sql is not None, f"{REPOSITORIES.relative_to(ROOT)} must define {name}"
-        assert "datetime('now', ?1)" in sql.group("sql"), (
-            f"{name} must bind the validated code-owned window modifier"
+        assert sql is not None, (
+            f"{USAGE_REPOSITORY.relative_to(ROOT)} must define {name}"
         )
-        assert not re.search(r"\?[2-9]", sql.group("sql")), (
-            f"{name} must not add caller-controlled query parameters"
+        assert "datetime(?1, 'unixepoch')" in sql.group("sql"), (
+            f"{name} must bind the validated start timestamp"
+        )
+        assert "datetime(?2, 'unixepoch')" in sql.group("sql"), (
+            f"{name} must bind the validated end timestamp"
+        )
+        assert set(re.findall(r"\?[1-9][0-9]*", sql.group("sql"))) == {"?1", "?2"}, (
+            f"{name} must use only the internally generated window bounds"
         )
 
     assert re.search(

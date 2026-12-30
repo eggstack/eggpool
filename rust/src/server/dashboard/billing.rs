@@ -119,6 +119,7 @@ fn payments_facts(config: &crate::config::PaymentsConfig) -> render::PaymentsAdm
         topup: config.topup_configured(),
         default_amount_microdollars: config.default_amount_microdollars,
         max_amount_microdollars: config.max_amount_microdollars,
+        auto_topup_threshold_microdollars: config.auto_topup_threshold_microdollars,
         checkout_host: endpoint_host(&config.checkout_base_url),
         topup_host: endpoint_host(&config.topup_url),
     }
@@ -132,6 +133,20 @@ fn payments_facts(config: &crate::config::PaymentsConfig) -> render::PaymentsAdm
 fn parse_dollars(value: &str) -> Option<i64> {
     let dollars = value.trim().parse::<i64>().ok()?;
     crate::billing::ledger::dollars_to_microdollars(dollars).ok()
+}
+
+/// Parse one non-negative whole-dollar threshold typed by a member.
+///
+/// Zero is accepted because the account setting and configuration allow it.
+fn parse_threshold_dollars(value: &str) -> Option<i64> {
+    let dollars = value.trim().parse::<i64>().ok()?;
+    crate::billing::ledger::threshold_dollars_to_microdollars(dollars).ok()
+}
+
+/// Parse one signed whole-dollar adjustment typed by an operator.
+fn parse_adjustment_dollars(value: &str) -> Option<i64> {
+    let dollars = value.trim().parse::<i64>().ok()?;
+    crate::billing::ledger::adjustment_dollars_to_microdollars(dollars).ok()
 }
 
 fn bad_form(message: &'static str) -> Response {
@@ -202,20 +217,10 @@ pub(in crate::server) async fn billing_page(
         Ok(value) => value,
         Err(_) => return degraded("billing administration unavailable"),
     };
-    let counts = match crate::billing::delivery::delivery_counts(&state.database).await {
-        Ok(value) => value,
-        Err(_) => return degraded("billing administration unavailable"),
-    };
-    let unbillable = match crate::billing::delivery::unbillable_request_count(&state.database).await
-    {
-        Ok(value) => value,
-        Err(_) => return degraded("billing administration unavailable"),
-    };
+    let summary = crate::billing::summary::load_summary(&state.database)
+        .await
+        .ok();
     let balances = match crate::billing::ledger::balances(&state.database, 200).await {
-        Ok(value) => value,
-        Err(_) => return degraded("billing administration unavailable"),
-    };
-    let reconciliation = match crate::billing::ledger::reconciliation(&state.database).await {
         Ok(value) => value,
         Err(_) => return degraded("billing administration unavailable"),
     };
@@ -228,10 +233,8 @@ pub(in crate::server) async fn billing_page(
         revision,
         tariffs: &tariffs,
         settlements: &settlements,
-        counts,
-        unbillable,
+        summary: summary.as_ref(),
         balances: &balances,
-        reconciliation: &reconciliation,
         topups: &topups,
         accounting_enabled: state.server.accounting_enabled(),
         payments: &facts,
@@ -360,6 +363,7 @@ pub(in crate::server) async fn grant_account_allowance(
             period_start: &period_start,
             period_end: &period_end,
             rail_reference: None,
+            rail_amount_microdollars: None,
         },
     )
     .await
@@ -388,12 +392,9 @@ pub(in crate::server) async fn adjust_account_balance(
         "plan_allowance" => crate::billing::ledger::Bucket::PlanAllowance,
         _ => return bad_form("Unknown bucket."),
     };
-    let Some(amount) = parse_dollars(&form.amount_dollars) else {
-        return bad_form("The amount must be a whole dollar figure.");
+    let Some(amount) = parse_adjustment_dollars(&form.amount_dollars) else {
+        return bad_form("The amount must be a nonzero whole dollar figure.");
     };
-    if amount == 0 {
-        return bad_form("The amount must not be zero.");
-    }
     let reason = form.reason.as_deref().unwrap_or_default();
     match crate::billing::ledger::apply_adjustment(
         &state.database,
@@ -508,6 +509,9 @@ pub(in crate::server) async fn set_member_overflow(
     if !admin::csrf_valid(&state, &session, &headers, &form.csrf) {
         return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
     }
+    if session.role != "member" {
+        return (StatusCode::FORBIDDEN, "Member access required.").into_response();
+    }
     let enabled = checkbox(form.enabled.as_deref());
     match crate::billing::ledger::set_overflow(
         &state.database,
@@ -605,19 +609,23 @@ pub(in crate::server) async fn member_topup_checkout(
     if !admin::csrf_valid(&state, &session, &headers, &form.csrf) {
         return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
     }
+    if session.role != "member" {
+        return (StatusCode::FORBIDDEN, "Member access required.").into_response();
+    }
     let Some(amount) = form.amount_dollars.as_deref().and_then(parse_dollars) else {
         return bad_form("The amount must be a whole dollar figure.");
     };
     if amount <= 0 {
         return bad_form("The amount must be a whole dollar figure.");
     }
-    match crate::billing::payments::checkout_url(
+    match crate::billing::payments::checkout_url_near(
         state.server.payments(),
         &session.user_id,
         crate::billing::payments::CheckoutPurpose::Topup,
         "",
         amount,
         unix_now(),
+        state.config_path(),
     ) {
         Ok(url) => Redirect::to(url.as_str()).into_response(),
         Err(error) => refusal(error, "Could not start a checkout."),
@@ -636,6 +644,9 @@ pub(in crate::server) async fn member_plan_checkout(
 ) -> Response {
     if !admin::csrf_valid(&state, &session, &headers, &form.csrf) {
         return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if session.role != "member" {
+        return (StatusCode::FORBIDDEN, "Member access required.").into_response();
     }
     let Some(plan_id) = form
         .plan_id
@@ -658,13 +669,14 @@ pub(in crate::server) async fn member_plan_checkout(
     if plan.price_microdollars <= 0 {
         return bad_form("That plan has no price to purchase.");
     }
-    match crate::billing::payments::checkout_url(
+    match crate::billing::payments::checkout_url_near(
         state.server.payments(),
         &session.user_id,
         crate::billing::payments::CheckoutPurpose::Plan,
         &plan.id,
         plan.price_microdollars,
         unix_now(),
+        state.config_path(),
     ) {
         Ok(url) => Redirect::to(url.as_str()).into_response(),
         Err(error) => refusal(error, "Could not start a checkout."),
@@ -680,6 +692,9 @@ pub(in crate::server) async fn member_consent_submit(
 ) -> Response {
     if !admin::csrf_valid(&state, &session, &headers, &form.csrf) {
         return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
+    }
+    if session.role != "member" {
+        return (StatusCode::FORBIDDEN, "Member access required.").into_response();
     }
     if !checkbox(form.accepted.as_deref()) {
         return bad_form("Accept the terms to record consent.");
@@ -712,6 +727,9 @@ pub(in crate::server) async fn member_auto_topup(
     if !admin::csrf_valid(&state, &session, &headers, &form.csrf) {
         return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
     }
+    if session.role != "member" {
+        return (StatusCode::FORBIDDEN, "Member access required.").into_response();
+    }
     let amount = match form
         .amount_dollars
         .as_deref()
@@ -730,7 +748,7 @@ pub(in crate::server) async fn member_auto_topup(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        Some(value) => match parse_dollars(value) {
+        Some(value) => match parse_threshold_dollars(value) {
             Some(microdollars) => Some(microdollars),
             None => return bad_form("The threshold must be a whole dollar figure."),
         },

@@ -341,10 +341,23 @@ impl ClientAdapter for OpencodeAdapter {
     }
 
     fn inspect(&self, document: &str, profile: &AgentIntegrationProfileV1) -> ClientInspection {
-        if document.trim().is_empty() {
+        let trivia_only = match crate::jsonc::is_trivia_only(document) {
+            Ok(value) => value,
+            Err(error) => {
+                return ClientInspection {
+                    up_to_date: false,
+                    issues: vec![error.detail()],
+                };
+            }
+        };
+        if trivia_only {
             return ClientInspection {
                 up_to_date: false,
-                issues: vec!["OpenCode config is missing".to_owned()],
+                issues: vec![if document.trim().is_empty() {
+                    "OpenCode config is missing".to_owned()
+                } else {
+                    "OpenCode config has no JSON object".to_owned()
+                }],
             };
         }
         let variant = match crate::opencode::select_opencode_variant(document, None) {
@@ -512,5 +525,31 @@ mod tests {
         assert!(ClientVersion::parse("1.18.30").is_ok());
         assert!(ClientVersion::parse("bad\nversion").is_err());
         assert!(ClientVersion::parse(&"x".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn opencode_inspect_and_plan_handle_comment_only_configs() {
+        let profile = crate::integration_profile::AgentIntegrationProfileV1::new(
+            "https://pool.example/v1",
+            Vec::new(),
+            crate::integration_profile::IntegrationCapabilities::default(),
+        )
+        .expect("profile");
+        let inspection = OpencodeAdapter.inspect("// header\n", &profile);
+        assert!(!inspection.up_to_date);
+        assert_eq!(
+            inspection.issues,
+            vec!["OpenCode config has no JSON object".to_owned()]
+        );
+        let plan = OpencodeAdapter
+            .plan_mutation("// header\n", &profile, &PlanOptions::default())
+            .expect("comment-only plan");
+        assert!(plan.proposed_document.starts_with("// header\n"));
+        assert!(plan.proposed_document.contains("\"provider\""));
+        let converged = OpencodeAdapter.inspect(&plan.proposed_document, &profile);
+        assert!(converged.up_to_date, "{:?}", converged.issues);
+        OpencodeAdapter
+            .verify_document(&plan.proposed_document, &profile)
+            .expect("converged comment-only document verifies");
     }
 }

@@ -22,6 +22,8 @@ RUST_SRC = ROOT / "rust" / "src"
 SERVER = RUST_SRC / "server"
 SURFACE = SERVER / "public_site.rs"
 CONTENT = RUST_SRC / "public_site_content.rs"
+PUBLIC_READ_MODELS = RUST_SRC / "db" / "domains" / "public_read_models.rs"
+PUBLIC_SITE_CONTENT = RUST_SRC / "db" / "domains" / "public_site_content.rs"
 OFFERING = RUST_SRC / "public_offering.rs"
 MEMBER_SURFACE = SERVER / "member_surface.rs"
 REGISTRATION = SERVER / "registration.rs"
@@ -93,6 +95,55 @@ def test_the_public_presentation_revision_tracks_its_renderers() -> None:
     )
 
 
+def test_public_page_validators_fold_provenance_and_hidden_benchmark_state() -> None:
+    """Model provenance and benchmark visibility changes invalidate validators."""
+    surface = SURFACE.read_text(encoding="utf-8")
+    model = _function_body(surface, "stamp_model", SURFACE)
+    assert '"fact.class"' in model and "fact.class.label()" in model, (
+        "the model validator must fold the rendered fact class"
+    )
+    comparison = _function_body(surface, "stamp_comparison", SURFACE)
+    assert '"fact.label"' in comparison, (
+        "the comparison validator must fold the rendered fact label"
+    )
+    benchmarks = _function_body(surface, "stamp_benchmarks", SURFACE)
+    assert (
+        '"benchmark.sources_hidden"' in benchmarks and "sources_hidden" in benchmarks
+    ), "the benchmark validator must fold hidden-source state even without rows"
+
+
+def test_the_comparison_validator_folds_the_published_option_vocabulary() -> None:
+    """Adding, removing, or reordering a published model invalidates compare."""
+    surface = SURFACE.read_text(encoding="utf-8")
+    comparison = _function_body(surface, "stamp_comparison", SURFACE)
+    assert "self.published_model_ids" in comparison, (
+        "the comparison validator must fold the complete published vocabulary"
+    )
+    assert (
+        '"comparison.option"' in comparison
+        and '"comparison.option_value"' in comparison
+    ), "the comparison validator must fold each rendered option id and value"
+    assert "percent_encode(" in comparison, (
+        "the comparison validator must fold the option value the select renders"
+    )
+
+
+def test_public_page_validators_fold_every_rendered_directory_field_and_asset() -> None:
+    """Directory facts and operator assets stay folded into their validators."""
+    surface = SURFACE.read_text(encoding="utf-8")
+    directory = _function_body(surface, "stamp_directory", SURFACE)
+    for field in ("model_id", "display_name", "author", "context", "output", "price"):
+        assert f'"directory.{field}"' in directory and f"&line.{field}" in directory, (
+            f"the directory validator must fold the rendered field {field}"
+        )
+    shell = _function_body(surface, "stamp_shell", SURFACE)
+    for slot in ("logo", "favicon"):
+        for field in ("present", "digest", "media_type"):
+            assert f'"snapshot.{slot}.{field}"' in shell, (
+                f"the shell validator must fold snapshot {slot} {field}"
+            )
+
+
 def _matching_brace(source: str, opening: int) -> int | None:
     depth = 0
     in_string = False
@@ -136,10 +187,15 @@ def test_the_pricing_page_reads_both_projections_on_every_request() -> None:
         "the pricing page resolves labels inside its published-set read"
     )
     published = _function_body(surface, "published_models", SURFACE)
-    assert "read_public_rates_on_connection(connection)" in published, (
+    assert (
+        "crate::db::domains::public_read_models::published_page_inputs(" in published
+    ), "the page must read its projections on every request"
+    read_models = PUBLIC_READ_MODELS.read_text(encoding="utf-8")
+    read = _function_body(read_models, "published_page_inputs", PUBLIC_READ_MODELS)
+    assert "read_public_rates_on_connection(connection)" in read, (
         "the active rate projection is composed into the per-request read"
     )
-    assert published.count(".call(") == 1, (
+    assert read.count(".sql_call(") == 1, (
         "the pricing page reads its published set and rates in one acquisition"
     )
     assert "conditional_public_html_response(" not in body, (
@@ -176,23 +232,27 @@ def test_no_process_local_cache_holds_a_pricing_projection() -> None:
 
 def test_the_published_set_is_read_inside_one_acquisition() -> None:
     surface = SURFACE.read_text(encoding="utf-8")
+    repository = PUBLIC_READ_MODELS.read_text(encoding="utf-8")
+    body = _function_body(repository, "published_page_inputs", PUBLIC_READ_MODELS)
     for name in (
         "read_declared_on_connection",
-        "read_catalog_models",
+        "read_models_on_connection",
         "read_public_rates_on_connection",
     ):
-        assert name in surface, (
-            f"the published set must compose {name} in one acquisition"
-        )
-    body = _function_body(surface, "published_models", SURFACE)
-    assert body.count(".call(") == 1, "the published set must take one gate acquisition"
-    assert "list_models(" not in body and "read_published(" not in body, (
-        "the published set must not take a second acquisition"
+        assert name in body, f"the published set must compose {name} in one acquisition"
+    assert body.count(".sql_call(") == 1, (
+        "the published set must take one gate acquisition"
     )
-    assert "parse_published_facts(&rows, &parse_ids)" in body, (
+    assert "crate::db::domains::public_read_models::published_page_inputs(" in surface
+    page = _function_body(surface, "published_models", SURFACE)
+    assert "list_models(" not in page and "read_published(" not in page, (
+        "the public surface must not take a second acquisition"
+    )
+    page = _function_body(surface, "published_models", SURFACE)
+    assert "parse_published_facts(&rows, &parse_ids)" in page, (
         "catalog JSON is parsed only for the rows the page reads"
     )
-    assert "parse_published_facts(&rows, &offering.published_model_ids)" not in body, (
+    assert "parse_published_facts(&rows, &offering.published_model_ids)" not in page, (
         "catalog JSON must not be parsed for the whole published set"
     )
     scope = _function_body(surface, "catalog_rows_to_parse", SURFACE)
@@ -204,7 +264,12 @@ def test_the_published_set_is_read_inside_one_acquisition() -> None:
     ):
         assert marker in scope, f"the parse scope must cover {marker}"
     shell = _function_body(surface, "site_content", SURFACE)
-    assert shell.count(".call(") == 1, (
+    assert (
+        "crate::db::domains::public_site_content::read_shell(&state.database)" in shell
+    ), "the public shell must use its typed persistence operation"
+    repository = PUBLIC_SITE_CONTENT.read_text(encoding="utf-8")
+    read_shell = _function_body(repository, "read_shell", PUBLIC_SITE_CONTENT)
+    assert read_shell.count(".sql_call(") == 1, (
         "the stored site content must take one gate acquisition"
     )
 

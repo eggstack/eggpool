@@ -140,7 +140,7 @@ pub(super) async fn integration_profile(
             if virtual_ids.contains(&model.public_id) {
                 snapshot.allows(&model.public_id, None)
             } else {
-                snapshot.allows_catalog_id(&model.public_id)
+                inference.policy_allows_reference(&snapshot, &model.public_id)
             }
         });
         profile = match eggpool_client_config::AgentIntegrationProfileV1::new(
@@ -179,27 +179,27 @@ pub(super) async fn integration_profile(
         .map(|revision| format!("{}-p{revision}", profile.revision))
         .unwrap_or_else(|| profile.revision.clone());
     let etag = format!("\"{etag_revision}\"");
-    if let Some(if_none) = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-    {
-        let matched = if_none.split(',').any(|candidate| {
-            let candidate = candidate.trim().trim_start_matches("W/").trim_matches('"');
-            candidate == etag_revision
-        });
-        if matched {
-            return (
-                StatusCode::NOT_MODIFIED,
-                [
-                    (header::ETAG, etag.clone()),
-                    (
-                        header::CACHE_CONTROL,
-                        "private, max-age=0, must-revalidate".to_owned(),
-                    ),
-                ],
-            )
-                .into_response();
-        }
+    let Ok(etag_header) = HeaderValue::from_str(&etag) else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"detail": "integration profile unavailable"}),
+        );
+    };
+    // Reuse the public conditional semantics: one quoted tag (optional W/) or
+    // `*`, every comma-separated item and header line examined, and malformed
+    // input ignored rather than producing a stale 304.
+    if super::public_site::if_none_match_matches(&headers, &etag_header) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag.clone()),
+                (
+                    header::CACHE_CONTROL,
+                    "private, max-age=0, must-revalidate".to_owned(),
+                ),
+            ],
+        )
+            .into_response();
     }
     (
         StatusCode::OK,
@@ -267,6 +267,15 @@ pub(super) async fn runtime_status_value(state: &AppState) -> Value {
     let runtime_manager = diagnostics
         .as_ref()
         .and_then(|snapshot| serde_json::to_value(snapshot).ok());
+    let finalization_supervisor = diagnostics
+        .as_ref()
+        .map(|snapshot| {
+            serde_json::to_value(&snapshot.finalization_supervisor)
+                .unwrap_or(serde_json::Value::Null)
+        })
+        .unwrap_or(serde_json::Value::Null);
+    let database_pool = serde_json::to_value(state.database.postgres_pool_diagnostics())
+        .unwrap_or(serde_json::Value::Null);
     let degraded = state.process.is_none();
     let body = json!({
         "status": if degraded { "degraded" } else { "ok" },
@@ -318,6 +327,8 @@ pub(super) async fn runtime_status_value(state: &AppState) -> Value {
             "providers": {},
         },
         "runtime_manager": runtime_manager,
+        "finalization_supervisor": finalization_supervisor,
+        "database_pool": database_pool,
         "probe_errors": [],
     });
     #[cfg(feature = "qualification-db-diagnostics")]
@@ -463,12 +474,10 @@ async fn readiness_snapshot(state: &AppState) -> status_service::ReadinessSnapsh
             );
         }
     };
-    let has_credentials = has_loaded_credentials(generation_config);
-    let active_catalog_models = lease
-        .generation()
-        .inference()
-        .router_handle()
-        .catalog_model_count();
+    let router = lease.generation().inference().router_handle();
+    let identities = router.all_account_identities();
+    let has_credentials = has_loaded_credentials(&identities, generation_config);
+    let active_catalog_models = router.catalog_model_count();
     let persisted_models = match db::ModelRepository::new(&state.database).list(None).await {
         Ok(models) => models.len(),
         Err(_) => {
@@ -496,14 +505,14 @@ async fn readiness_snapshot(state: &AppState) -> status_service::ReadinessSnapsh
 
 pub(super) async fn status_api(State(state): State<AppState>) -> Response {
     let snapshot = build_status_snapshot(&state).await;
-    let configured = state
-        .runtime
-        .acquire()
-        .await
-        .is_ok_and(|lease| lease.generation().config().billing.is_deliverable());
-    let counts = crate::billing::delivery::delivery_counts(&state.database)
-        .await
-        .ok();
+    let configured = state.runtime.acquire().await.is_ok_and(|lease| {
+        let generation = lease.generation();
+        generation
+            .config()
+            .billing
+            .is_deliverable_near(generation.config_path())
+    });
+    let counts = crate::billing::summary::status_billing_counts(&state.database).await;
     match serde_json::to_value(&snapshot) {
         Ok(mut value) => {
             if let Some(object) = value.as_object_mut() {
@@ -512,7 +521,7 @@ pub(super) async fn status_api(State(state): State<AppState>) -> Response {
                     json!({
                         "configured": configured,
                         "pending": counts.map(|counts| counts.0),
-                        "failed": counts.map(|counts| counts.2),
+                        "failed": counts.map(|counts| counts.1),
                     }),
                 );
             }
@@ -520,6 +529,12 @@ pub(super) async fn status_api(State(state): State<AppState>) -> Response {
         }
         Err(_) => degraded("status snapshot failed"),
     }
+}
+
+/// Format the status snapshot's HTTP base URL for a configured listener
+/// host (IPv6 literals bracketed exactly once).
+fn status_base_url(host: &str, port: u16) -> String {
+    format!("http://{}:{port}", crate::config::http_authority_host(host))
 }
 
 pub(super) async fn build_status_snapshot(state: &AppState) -> status_service::ProxyStatusSnapshot {
@@ -558,13 +573,14 @@ pub(super) async fn build_status_snapshot(state: &AppState) -> status_service::P
                     db: "unknown".to_owned(),
                     retiring: 0,
                 },
+                capacity: Vec::new(),
             };
         }
     };
     let generation = lease.generation();
     let config = generation.config();
     let router = generation.inference().router_handle();
-    let base_url = format!("http://{}:{}", config.server.host, config.server.port);
+    let base_url = status_base_url(&config.server.host, config.server.port);
     let stale_after = status_service::stale_after_secs(config.models.stale_after_s);
 
     let health_manager = router.health_manager();
@@ -615,12 +631,13 @@ pub(super) async fn build_status_snapshot(state: &AppState) -> status_service::P
     // Active-generation identity: every configured provider appears exactly
     // once, even when all of its accounts are disabled.
     let mut provider_ids: BTreeSet<String> = config.providers.keys().cloned().collect();
-    for identity in router.all_account_identities() {
+    let identity_list = router.all_account_identities();
+    for identity in &identity_list {
         provider_ids.insert(identity.provider_id.clone());
     }
-    let identities: BTreeMap<String, crate::accounts::AccountIdentity> = router
-        .all_account_identities()
-        .into_iter()
+    let identities: BTreeMap<String, crate::accounts::AccountIdentity> = identity_list
+        .iter()
+        .cloned()
         .map(|identity| (identity.account_name.clone(), identity))
         .collect();
 
@@ -704,7 +721,7 @@ pub(super) async fn build_status_snapshot(state: &AppState) -> status_service::P
     let readiness = status_service::evaluate_readiness(
         config.all_accounts().len(),
         enabled_db_accounts,
-        has_loaded_credentials(config),
+        has_loaded_credentials(&identity_list, config),
         total_models,
         persisted_models,
         database_ok,
@@ -788,10 +805,42 @@ pub(super) async fn build_status_snapshot(state: &AppState) -> status_service::P
             },
             retiring: retiring_count,
         },
+        capacity: router
+            .capacity_registry()
+            .map(|registry| {
+                registry
+                    .metrics()
+                    .into_iter()
+                    .take(256)
+                    .map(|metrics| status_service::CapacityStatusSummary {
+                        key_kind: metrics.key.kind().as_str().to_owned(),
+                        key: metrics.key.canonical_id(),
+                        active: metrics.active,
+                        max_observed: metrics.max_observed,
+                        queued: metrics.queued,
+                        wait_samples: metrics.wait_samples,
+                        overflow_count: metrics.overflow_count,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 
-pub(super) fn has_loaded_credentials(config: &Config) -> bool {
+pub(super) fn has_loaded_credentials(
+    identities: &[crate::accounts::AccountIdentity],
+    config: &Config,
+) -> bool {
+    if identities
+        .iter()
+        .any(|identity| identity.enabled && identity.has_usable_credentials)
+    {
+        return true;
+    }
+    has_config_or_process_credentials(config)
+}
+
+fn has_config_or_process_credentials(config: &Config) -> bool {
     config.providers.values().any(|provider| {
         let provider_is_anonymous = provider.auth.mode == "none"
             && provider
@@ -808,4 +857,76 @@ pub(super) fn has_loaded_credentials(config: &Config) -> bool {
                     || std::env::var(&account.api_key_env).is_ok_and(|key| !key.is_empty()))
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use crate::{
+        Config,
+        accounts::{AccountRegistry, CredentialStore},
+        config::{AccountConfig, ProviderAuthConfig, ProviderConfig},
+        db::Account,
+    };
+
+    #[test]
+    fn status_base_url_brackets_ipv6_hosts() {
+        assert_eq!(super::status_base_url("::", 11300), "http://[::]:11300");
+        assert_eq!(super::status_base_url("[::1]", 11300), "http://[::1]:11300");
+        assert_eq!(
+            super::status_base_url("127.0.0.1", 11300),
+            "http://127.0.0.1:11300"
+        );
+    }
+
+    #[test]
+    fn readiness_accepts_credentials_loaded_from_the_adjacent_env_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let config_path = directory.path().join("config.toml");
+        let env_var = format!("EGGPOOL_READINESS_ENV_FILE_{}", std::process::id());
+        fs::write(
+            directory.path().join(".env"),
+            format!("{env_var}=file-secret-value\n"),
+        )
+        .expect("env file writes");
+
+        let mut config = Config::default();
+        config.providers.insert(
+            "provider-a".to_owned(),
+            ProviderConfig {
+                id: "provider-a".to_owned(),
+                base_url: "https://provider-a.invalid/v1".to_owned(),
+                protocols: vec!["openai".to_owned()],
+                auth: ProviderAuthConfig {
+                    mode: "bearer".to_owned(),
+                    ..ProviderAuthConfig::default()
+                },
+                accounts: vec![AccountConfig {
+                    name: "account-a".to_owned(),
+                    enabled: true,
+                    api_key_env: env_var.clone(),
+                    ..AccountConfig::default()
+                }],
+                ..ProviderConfig::default()
+            },
+        );
+        let rows = [Account {
+            id: 1,
+            name: "account-a".to_owned(),
+            api_key_env: env_var,
+            enabled: true,
+            weight: 1.0,
+            provider_id: "provider-a".to_owned(),
+        }];
+        let credentials = CredentialStore::from_config_near(&config, Some(&config_path));
+        let registry = AccountRegistry::from_config(&config, &rows, &credentials)
+            .expect("registry builds from the env-file credential");
+        let identities: Vec<_> = registry.all().cloned().collect();
+        assert!(
+            !super::has_config_or_process_credentials(&config),
+            "the process environment does not hold the credential"
+        );
+        assert!(super::has_loaded_credentials(&identities, &config));
+    }
 }

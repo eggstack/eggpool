@@ -86,6 +86,14 @@ impl TryFrom<&str> for QuarantineState {
     }
 }
 
+impl std::str::FromStr for QuarantineState {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceProvenance {
@@ -134,6 +142,14 @@ impl TryFrom<&str> for EvidenceProvenance {
             "migration_legacy" => Self::MigrationLegacy,
             _ => return Err(()),
         })
+    }
+}
+
+impl std::str::FromStr for EvidenceProvenance {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
     }
 }
 
@@ -568,6 +584,37 @@ impl ModelQuarantine {
         }
         entries.insert(entry.key.clone(), entry);
         prune_to_cap(&mut entries, now);
+    }
+
+    /// Replace the in-memory map with the shared durable truth.
+    ///
+    /// Unlike startup hydration this also removes an entry another node
+    /// cleared or expired, so the routing gate observes a recovery within
+    /// the refresh bound. Healthy rows are audit rows, not gates, and are
+    /// not retained in memory.
+    pub fn replace_entries(
+        &self,
+        durable: BTreeMap<QuarantineKey, QuarantineEntry>,
+        now: f64,
+    ) -> usize {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        entries.clear();
+        for (key, entry) in durable {
+            if entry.state == QuarantineState::Healthy {
+                continue;
+            }
+            if entry.state != QuarantineState::TerminalWithdrawn
+                && entry.expiry.is_some_and(|expiry| now >= expiry)
+            {
+                continue;
+            }
+            entries.insert(key, entry);
+        }
+        prune_to_cap(&mut entries, now);
+        entries.len()
     }
 
     fn clear_key(&self, key: &QuarantineKey, reason: &str, now: f64, allow_terminal: bool) -> bool {

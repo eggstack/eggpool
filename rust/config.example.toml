@@ -1,3 +1,12 @@
+[cluster]
+# "single" (default) keeps process-local coordination and in-memory limits.
+# "multi" serves several operator-public nodes behind an operator-owned load
+# balancer over one PostgreSQL database. Multi requires an operator-public
+# deployment profile, `[database].backend = "postgres"`, the compiled
+# `postgres` feature, and the new PostgreSQL-only v88 coordination migration.
+# Changing this value requires a restart.
+mode = "single"
+
 [deployment]
 # Deployment profile. `local` is canonical and the default: an
 # operator-hosted instance with no public surface, no member intake, and no
@@ -200,10 +209,19 @@ keepalive_timeout_s = 30
 # read guardrail is raised to the largest configured interval.
 
 [database]
+# "sqlite" (local/on-prem default) or "postgres" (single-node public
+# deployment, requires the compiled `postgres` feature). Changing the backend
+# requires a restart.
+backend = "sqlite"
 path = "usage.sqlite3"
 busy_timeout_ms = 5000
 wal = true
 synchronous = "NORMAL"
+# Bounded PostgreSQL pool capacity (1..=64; used only by the postgres backend).
+pool_max_connections = 8
+# The environment variable NAME holding the PostgreSQL connection URL.
+# The URL itself is never stored, logged, or printed by check-config.
+# url_env = "EGGPOOL_DATABASE_URL"
 # The runtime owns one read/write SQLite connection behind one serialized
 # gate, with one worker. The console's runtime page reports that as the
 # "Stats DB" card.
@@ -697,11 +715,9 @@ enabled = false
 # name = "personal"
 # api_key = "sk-your-opencode-go-key"
 # weight = 1.0  # relative request/token capacity hint; 2.0 is ~double
-# Operator attestation that this upstream's terms permit redistributing the
-# account's traffic to people you did not create offline. Required only by an
-# operator-public deployment profile and inert under `local`. Absent means not
-# approved: the closed posture is the default.
-# redistribution_approved = true
+# Upstream terms compliance is your responsibility: confirm and maintain the
+# right to use this account for the selected deployment. EggPool does not
+# verify upstream terms or grant redistribution permission.
 # # Optional per-key proxy. Omit this field for the default direct connection.
 # # proxy = "residential-us"
 # # proxy_url = "ss://chacha20:password@proxy.example.com:8388"

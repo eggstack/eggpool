@@ -26,6 +26,21 @@ pub(crate) struct TokenRateLimiter {
     max_tracked_principals: usize,
 }
 
+/// The token-rate implementation selected by the published cluster mode.
+///
+/// Single mode keeps the existing process-local bucket. Multi mode consumes
+/// the same logical bucket inside the publication transaction through the
+/// backend-neutral SQL connection, so a refusal rolls back with the money
+/// and reservation rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TokenRateAdmission {
+    Local(TokenRateLimiter),
+    Shared {
+        max_tracked_principals: usize,
+        node_id: String,
+    },
+}
+
 impl Default for TokenRateLimiter {
     fn default() -> Self {
         Self {

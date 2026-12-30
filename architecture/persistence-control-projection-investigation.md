@@ -9,7 +9,7 @@ This is a bounded architecture record, not a runtime design decision. Production
 - `rust/assets/db/migrations/0001_initial.sql` through `0054_model_quarantine_null_identity.sql` define the current schema; `checksums.json` pins the immutable migration corpus.
 - `rust/src/coordinator/publication.rs` atomically creates/updates the request, active reservation, attempt, and `routing_decisions` row. `rust/src/coordinator/finalization.rs` terminalizes request/attempt and releases reservation in one transaction.
 - `rust/src/coordinator/reconciliation.rs` treats pending requests, open attempts, and active reservations as crash-recovery evidence.
-- `rust/src/db/repositories.rs` owns request, attempt, dashboard, usage-rollup, ping, event, catalog, quarantine, pricing, and retention queries. `rust/src/operations/backup.rs` owns version-1 single-database snapshots and restore staging.
+- At the schema-54 investigation baseline, persistence queries were concentrated in one repository module; the completed M005 port now assigns catalog, model, ping, dashboard, usage, health, metrics, public-statistics, and retention persistence to typed owners under `rust/src/db/domains/`, with shared DTOs in `rust/src/db/types.rs`. `rust/src/operations/backup.rs` owns version-1 single-database snapshots and restore staging.
 - `plans/closure/persistence/007-pi5-qualification.md` rejects the dedicated PASSIVE writer because it failed WAL progress/convergence. `plans/closure/persistence/008-status.md` rejects PERSIST/EXTRA on request-p95 and worker-write-proxy gates. Those measurements do not identify table/index costs or physical NAND amplification.
 
 ## 2. Current critical-path write graph

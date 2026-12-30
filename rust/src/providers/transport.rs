@@ -46,7 +46,7 @@ use rustls::{RootCertStore, pki_types::CertificateDer};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 10 * 1024 * 1024;
+use crate::request::limits::{DEFAULT_MAX_REQUEST_BODY_BYTES, MAX_PROVIDER_REQUEST_BODY_BYTES};
 
 /// Stable transport categories exposed to later request classification.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -874,7 +874,7 @@ fn validate_config(config: &ProviderHttpConfig) -> Result<(), TransportError> {
         || config.max_keepalive == 0
         || config.max_keepalive > config.max_connections
         || config.max_request_body_bytes == 0
-        || config.max_request_body_bytes > 32 * 1024 * 1024
+        || config.max_request_body_bytes > MAX_PROVIDER_REQUEST_BODY_BYTES
         || config.connect_timeout.is_zero()
         || config.read_timeout.is_zero()
         || config.write_timeout.is_zero()

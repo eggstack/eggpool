@@ -581,6 +581,133 @@ impl HealthManager {
         Ok((applied, skipped_legacy))
     }
 
+    /// Replace durable-backed health effects with the shared durable truth.
+    ///
+    /// Startup hydration only applies rows and never demotes local state.
+    /// Visibility refresh must also clear an effect another node cleared or
+    /// expired, otherwise a recovery committed elsewhere never re-admits the
+    /// account or model on this node. Circuit-breaker statistics and the
+    /// account failure counter stay node-local and are not replaced.
+    pub fn sync_backoffs(
+        &self,
+        records: &[AccountBackoffRecord],
+        account_names: &BTreeMap<i64, String>,
+        wall_now: f64,
+    ) -> Result<usize, HealthManagerError> {
+        struct Active {
+            auth_failure: bool,
+            cooldown: Option<(BackoffReason, f64)>,
+            models: BTreeMap<String, Option<f64>>,
+            model_rungs: BTreeMap<String, u32>,
+        }
+        let mut active: BTreeMap<i64, Active> = BTreeMap::new();
+        for record in records {
+            if record.reason == BackoffReason::ModelUnavailable && record.model_id.is_none() {
+                continue;
+            }
+            if !account_names.contains_key(&record.account_id) {
+                continue;
+            }
+            let entry = active.entry(record.account_id).or_insert_with(|| Active {
+                auth_failure: false,
+                cooldown: None,
+                models: BTreeMap::new(),
+                model_rungs: BTreeMap::new(),
+            });
+            if record.reason == BackoffReason::AuthenticationFailed {
+                entry.auth_failure = true;
+                continue;
+            }
+            let Some(deadline) = record.backoff_until_epoch else {
+                return Err(HealthManagerError::MissingExpiry {
+                    reason: record.reason,
+                });
+            };
+            let remaining = deadline - wall_now;
+            if remaining <= 0.0 {
+                continue;
+            }
+            let remaining = remaining.min(MAX_NONTERMINAL_BACKOFF_SECONDS);
+            match record.model_id.as_deref() {
+                Some(model_id) => {
+                    entry.models.insert(model_id.to_owned(), Some(remaining));
+                    entry
+                        .model_rungs
+                        .insert(model_id.to_owned(), record.consecutive_failures.max(1));
+                }
+                None => {
+                    entry.cooldown = Some((record.reason, remaining));
+                }
+            }
+        }
+        let now = self.now();
+        let mut accounts = self
+            .accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut applied = 0usize;
+        for (account_id, account_name) in account_names {
+            let Some(account) = accounts.get_mut(account_name) else {
+                continue;
+            };
+            let durable = active.remove(account_id);
+            account.disabled_models = durable
+                .as_ref()
+                .map(|active| {
+                    active
+                        .models
+                        .iter()
+                        .map(|(model_id, remaining)| {
+                            (model_id.clone(), remaining.map(|value| now + value))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            account.model_failures = durable
+                .as_ref()
+                .map(|active| active.model_rungs.clone())
+                .unwrap_or_default();
+            let auth_failure = durable.as_ref().is_some_and(|active| active.auth_failure);
+            let cooldown = durable.as_ref().and_then(|active| active.cooldown);
+            if auth_failure {
+                account.is_healthy = false;
+                account.health_state = BackoffReason::AuthenticationFailed.to_string();
+                account.disabled_reason = BackoffReason::AuthenticationFailed.to_string();
+                account.disabled_until = None;
+                account.cooldown_until = cooldown
+                    .map(|(_, remaining)| now + remaining)
+                    .unwrap_or(0.0);
+                applied += 1;
+                continue;
+            }
+            if account.disabled_reason == BackoffReason::AuthenticationFailed.as_str() {
+                account.disabled_reason.clear();
+                account.disabled_until = None;
+            }
+            if let Some((reason, remaining)) = cooldown {
+                account.is_healthy = true;
+                account.health_state = reason.to_string();
+                account.cooldown_until = now + remaining;
+                account.consecutive_cooldowns = account.consecutive_cooldowns.max(1);
+                applied += 1;
+                continue;
+            }
+            // No durable account effect remains: clear only states the
+            // durable writer owns. A state outside the backoff vocabulary
+            // (such as an operator state) is left untouched.
+            if account.health_state == "healthy"
+                || account.health_state == BackoffReason::AuthenticationFailed.as_str()
+                || BackoffReason::try_from(account.health_state.as_str()).is_ok()
+            {
+                account.health_state = "healthy".to_owned();
+                account.is_healthy = true;
+                account.cooldown_until = 0.0;
+                account.consecutive_cooldowns = 0;
+            }
+        }
+        Ok(applied)
+    }
+
     fn seed_model_failure(&self, account_name: &str, model_id: &str, consecutive_failures: u32) {
         if let Some(account) = self
             .accounts

@@ -8,6 +8,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
+    path::Path,
     pin::Pin,
     sync::{
         Arc, Mutex,
@@ -29,6 +30,161 @@ use crate::{
 
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_TASK_NAME_BYTES: usize = 128;
+
+/// Total code-owned wall-clock allocation for the billing delivery tick.
+///
+/// The duties run as named sequential phases inside the single fenced
+/// callback. Each phase owns a bounded share, so one duty's backlog cannot
+/// starve the others and no second scheduler is introduced.
+pub(crate) const BILLING_CALLBACK_DUTY_BUDGET: Duration = Duration::from_secs(60);
+const BILLING_PERIOD_EXPIRY_SHARE: Duration = Duration::from_secs(5);
+const BILLING_SETTLEMENT_DELIVERY_SHARE: Duration = Duration::from_secs(25);
+const BILLING_TOPUP_DELIVERY_SHARE: Duration = Duration::from_secs(20);
+const BILLING_DIAGNOSTIC_SUMMARY_SHARE: Duration = Duration::from_secs(10);
+
+const _: () = assert!(
+    BILLING_PERIOD_EXPIRY_SHARE.as_secs()
+        + BILLING_SETTLEMENT_DELIVERY_SHARE.as_secs()
+        + BILLING_TOPUP_DELIVERY_SHARE.as_secs()
+        + BILLING_DIAGNOSTIC_SUMMARY_SHARE.as_secs()
+        <= BILLING_CALLBACK_DUTY_BUDGET.as_secs()
+);
+
+/// Named phases of the single fenced billing delivery callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BillingDuty {
+    PeriodExpiry,
+    SettlementDelivery,
+    TopupDelivery,
+    DiagnosticSummary,
+}
+
+impl BillingDuty {
+    /// The bounded turn this duty receives inside one callback tick.
+    pub(crate) const fn share(self) -> Duration {
+        match self {
+            Self::PeriodExpiry => BILLING_PERIOD_EXPIRY_SHARE,
+            Self::SettlementDelivery => BILLING_SETTLEMENT_DELIVERY_SHARE,
+            Self::TopupDelivery => BILLING_TOPUP_DELIVERY_SHARE,
+            Self::DiagnosticSummary => BILLING_DIAGNOSTIC_SUMMARY_SHARE,
+        }
+    }
+}
+
+/// Per-duty deadline shares used by one billing delivery tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BillingDutyBudgets {
+    pub(crate) period_expiry: Duration,
+    pub(crate) settlement_delivery: Duration,
+    pub(crate) topup_delivery: Duration,
+    pub(crate) diagnostic_summary: Duration,
+}
+
+impl BillingDutyBudgets {
+    pub(crate) const PRODUCTION: Self = Self {
+        period_expiry: BillingDuty::PeriodExpiry.share(),
+        settlement_delivery: BillingDuty::SettlementDelivery.share(),
+        topup_delivery: BillingDuty::TopupDelivery.share(),
+        diagnostic_summary: BillingDuty::DiagnosticSummary.share(),
+    };
+}
+
+/// Execute the named billing duties sequentially under their bounded shares.
+///
+/// Returns whether any enabled duty failed. A slow or failing duty cannot
+/// prevent a later enabled duty from receiving its turn, and the leader fence
+/// around the callback still aborts the whole tick on lease loss or
+/// cancellation.
+async fn run_billing_delivery_duties(
+    database: &Database,
+    accounting: bool,
+    deliver_settlements: bool,
+    billing: Option<&crate::billing::delivery::BillingDeliveryClient>,
+    topup_payments: Option<&crate::config::PaymentsConfig>,
+    budgets: BillingDutyBudgets,
+    config_path: Option<&Path>,
+) -> bool {
+    let mut failed = false;
+    if accounting {
+        // The bounded 256-row expiry batch is the duty's work share and the
+        // timeout keeps a stalled database call from consuming later duties.
+        let expiry = crate::billing::ledger::expire_due_periods(database, 256);
+        if tokio::time::timeout(budgets.period_expiry, expiry)
+            .await
+            .map_or(true, |result| result.is_err())
+        {
+            failed = true;
+        }
+    }
+    if deliver_settlements {
+        match billing {
+            Some(client) => {
+                let pass = crate::billing::delivery::run_pass_within(
+                    database,
+                    client,
+                    budgets.settlement_delivery,
+                );
+                let bound = budgets.settlement_delivery + crate::billing::drain::RECORD_DRAIN_GRACE;
+                if tokio::time::timeout(bound, pass)
+                    .await
+                    .map_or(true, |result| result.is_err())
+                {
+                    failed = true;
+                }
+            }
+            None => failed = true,
+        }
+    }
+    if let Some(payments) = topup_payments {
+        match crate::billing::payments::TopupDeliveryClient::new_near(payments, config_path) {
+            Ok(client) => {
+                let pass = crate::billing::payments::run_topup_pass_within(
+                    database,
+                    &client,
+                    budgets.topup_delivery,
+                );
+                let bound = budgets.topup_delivery + crate::billing::drain::RECORD_DRAIN_GRACE;
+                if tokio::time::timeout(bound, pass)
+                    .await
+                    .map_or(true, |result| result.is_err())
+                {
+                    failed = true;
+                }
+            }
+            Err(_) => failed = true,
+        }
+    }
+    let summary = crate::billing::summary::refresh_bounded(database, budgets.diagnostic_summary);
+    if tokio::time::timeout(budgets.diagnostic_summary, summary)
+        .await
+        .map_or(true, |result| result.is_err())
+    {
+        failed = true;
+    }
+    failed
+}
+
+/// Deployment-wide task kinds: at most one node may execute a tick.
+pub const GLOBAL_TASK_NAMES: [&str; 4] = [
+    "catalog_refresh",
+    "retention_cleanup",
+    "update_checker",
+    "billing_delivery",
+];
+
+/// Node-local task kinds: every node runs its own loop.
+pub const NODE_LOCAL_TASK_NAMES: [&str; 4] = [
+    "checkpoint",
+    "metrics_flush",
+    "security_events",
+    "automatic_backup",
+];
+
+/// Whether a task kind is deployment-wide and requires a leader lease in
+/// multi mode.
+pub fn task_is_global(name: &str) -> bool {
+    GLOBAL_TASK_NAMES.contains(&name)
+}
 const MAX_CALLBACK_KIND_BYTES: usize = 128;
 
 /// Process-owned checkpoint cadence. Idle ticks inspect a transaction counter
@@ -326,12 +482,49 @@ pub fn runtime_task_inventory() -> Vec<RuntimeTaskSpec> {
     ]
 }
 
+/// The billing duties one generation's leased delivery loop owns.
+///
+/// The schedule gate and the callback both derive from this one plan, so a
+/// configured duty is never scheduled with its delivery input withheld.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BillingDutyPlan {
+    pub(crate) expire_periods: bool,
+    pub(crate) deliver_settlements: bool,
+    pub(crate) deliver_topups: bool,
+}
+
+impl BillingDutyPlan {
+    pub(crate) fn from_config_near(config: &crate::Config, config_path: Option<&Path>) -> Self {
+        let paid = config.deployment_profile() == crate::deployment::DeploymentProfile::PublicPaid;
+        Self {
+            expire_periods: config.billing.allowance_accounting,
+            deliver_settlements: paid && config.billing.is_deliverable_near(config_path),
+            deliver_topups: config.payments.topup_configured(),
+        }
+    }
+
+    pub(crate) const fn enabled(self) -> bool {
+        self.expire_periods || self.deliver_settlements || self.deliver_topups
+    }
+}
+
 /// Resolve the inventory against the config values that R001 identifies as
 /// task schedule gates.  Disabled rows remain in the inventory so a staged
 /// diff can report the transition deterministically, but own no loop.
 pub fn runtime_task_specs_for_config(
     config: &crate::Config,
     include_update_checker: bool,
+) -> Vec<RuntimeTaskSpec> {
+    runtime_task_specs_for_config_near(config, include_update_checker, None)
+}
+
+/// Resolve the task inventory against the config values that R001 identifies as
+/// schedule gates, resolving environment-backed secret references from the
+/// process environment and the config-adjacent env file.
+pub fn runtime_task_specs_for_config_near(
+    config: &crate::Config,
+    include_update_checker: bool,
+    config_path: Option<&Path>,
 ) -> Vec<RuntimeTaskSpec> {
     let mut specs = runtime_task_inventory();
     for task in &mut specs {
@@ -350,20 +543,23 @@ pub fn runtime_task_specs_for_config(
             "update_checker" => {
                 task.enabled = include_update_checker && config.update_checker.enabled;
             }
+            "checkpoint" => {
+                // SQLite WAL checkpoint maintenance has no PostgreSQL
+                // equivalent; the row stays in the inventory but is disabled.
+                task.enabled = config.database.backend != crate::config::DatabaseBackend::Postgres;
+            }
             "automatic_backup" => {
                 task.interval_s = config.backup.interval_s as f64;
                 task.initial_delay_s = Some(config.backup.startup_delay_s as f64);
-                task.enabled = config.backup.enabled && task.interval_s > 0.0;
+                task.enabled = config.database.backend != crate::config::DatabaseBackend::Postgres
+                    && config.backup.enabled
+                    && task.interval_s > 0.0;
             }
             "billing_delivery" => {
                 // The same leased loop expires plan periods and delivers
                 // top-up requests, so it is enabled by any of the three
                 // duties rather than by the paid profile alone.
-                let paid =
-                    config.deployment_profile() == crate::deployment::DeploymentProfile::PublicPaid;
-                task.enabled = (paid && config.billing.is_deliverable())
-                    || config.billing.allowance_accounting
-                    || config.payments.topup_configured();
+                task.enabled = BillingDutyPlan::from_config_near(config, config_path).enabled();
             }
             _ => {}
         }
@@ -405,13 +601,57 @@ fn spec(
     }
 }
 
-/// The context supplied to one callback invocation.  A generation callback
+/// The context supplied to one callback invocation. A generation callback
 /// owns the lease for the duration of that invocation and drops it before the
-/// next sleep; process callbacks receive no generation authority.
+/// next sleep; a global callback also carries the leader fence its durable
+/// effects must prove.
 #[derive(Debug)]
-pub enum TaskTickContext {
-    Process,
-    Generation(GenerationLease),
+pub struct TaskTickContext {
+    generation: Option<GenerationLease>,
+    leader: Option<crate::db::domains::coordination::LeaderFence>,
+}
+
+impl TaskTickContext {
+    fn process(leader: Option<crate::db::domains::coordination::LeaderFence>) -> Self {
+        Self {
+            generation: None,
+            leader,
+        }
+    }
+
+    fn generation(
+        lease: GenerationLease,
+        leader: Option<crate::db::domains::coordination::LeaderFence>,
+    ) -> Self {
+        Self {
+            generation: Some(lease),
+            leader,
+        }
+    }
+
+    /// Whether this tick receives process state rather than generation state.
+    pub fn is_process(&self) -> bool {
+        self.generation.is_none()
+    }
+
+    /// Consume the generation lease in this tick, when one was supplied.
+    pub fn into_generation(self) -> Option<GenerationLease> {
+        self.generation
+    }
+
+    /// The leader epoch fencing this tick's durable effects, when global.
+    pub fn leader_epoch(&self) -> Option<i64> {
+        self.leader.as_ref().map(|fence| fence.epoch())
+    }
+
+    /// The global task kind whose leader epoch fences this tick.
+    pub fn leader_task_kind(&self) -> Option<&str> {
+        self.leader.as_ref().map(|fence| fence.task_kind())
+    }
+
+    pub(crate) fn leader_fence(&self) -> Option<&crate::db::domains::coordination::LeaderFence> {
+        self.leader.as_ref()
+    }
 }
 
 pub type TaskCallbackFuture = Pin<Box<dyn Future<Output = Result<(), TaskCallbackError>> + Send>>;
@@ -436,7 +676,7 @@ pub enum TaskCallbackError {
 }
 
 /// Callback capabilities are prepared before publication.  Missing entries
-/// are a typed error, making deferred M9 business callbacks visible instead
+/// are a typed error, making deferred business callbacks visible instead
 /// of silently registering a no-op.
 #[derive(Clone, Default)]
 pub struct TaskCallbackRegistry {
@@ -468,8 +708,7 @@ pub async fn run_retention_cleanup(
     policy: crate::db::RetentionCleanupPolicy,
     status: &crate::runtime_lifecycle::RetentionStatusStore,
 ) -> Result<(), TaskCallbackError> {
-    let report = database
-        .cleanup_retention(policy)
+    let report = crate::db::domains::retention::cleanup_retention(database, policy)
         .await
         .map_err(|error| TaskCallbackError::FailedWithDetail(error.to_string()))?;
     // Expired durable health rows are retired on the same bounded maintenance
@@ -539,6 +778,12 @@ impl TaskCallbackRegistry {
     /// foreground work owns the database gate. Diagnostics retain only
     /// scalar outcome categories.
     pub fn with_checkpoint(database: Database) -> Self {
+        if database.backend() == crate::db::BackendKind::PostgreSql {
+            tracing::warn!(
+                "SQLite checkpoint maintenance is disabled under the PostgreSQL backend"
+            );
+            return Self::new();
+        }
         let observed = Arc::new(AtomicU64::new(database.transaction_count()));
         let policy = crate::db::CheckpointMaintenancePolicy::effective();
         #[cfg(feature = "qualification-dedicated-checkpointer")]
@@ -592,54 +837,36 @@ impl TaskCallbackRegistry {
                 move |context| {
                     let database = database.clone();
                     async move {
-                        let TaskTickContext::Generation(lease) = context else {
+                        let Some(lease) = context.into_generation() else {
                             return Err(TaskCallbackError::Failed);
                         };
                         // One leased loop, three duties. Settlement delivery is
                         // still paid-profile-only; plan-period expiry follows
                         // accounting; top-up requests follow the payment
-                        // boundary. No second scheduler exists for money.
-                        let paid = lease.generation().deployment_profile()
-                            == crate::deployment::DeploymentProfile::PublicPaid;
+                        // boundary independently of accounting. The plan is
+                        // shared with the schedule gate above. No second
+                        // scheduler exists for money.
                         let config = lease.generation().config();
-                        let accounting = config.billing.allowance_accounting;
+                        let config_path = lease.generation().config_path();
                         let payments = config.payments.clone();
-                        let deliver_settlements = paid && config.billing.is_deliverable();
-                        let mut failed = false;
-                        if accounting
-                            && crate::billing::ledger::expire_due_periods(&database, 256)
-                                .await
-                                .is_err()
+                        let plan = BillingDutyPlan::from_config_near(config, config_path);
+                        let billing = if plan.deliver_settlements {
+                            lease.generation().billing_delivery_client()
+                        } else {
+                            None
+                        };
+                        let topup_payments = plan.deliver_topups.then_some(&payments);
+                        if run_billing_delivery_duties(
+                            &database,
+                            plan.expire_periods,
+                            plan.deliver_settlements,
+                            billing,
+                            topup_payments,
+                            BillingDutyBudgets::PRODUCTION,
+                            config_path,
+                        )
+                        .await
                         {
-                            failed = true;
-                        }
-                        if deliver_settlements {
-                            match lease.generation().billing_delivery_client() {
-                                Some(billing) => {
-                                    if crate::billing::delivery::run_pass(&database, billing)
-                                        .await
-                                        .is_err()
-                                    {
-                                        failed = true;
-                                    }
-                                }
-                                None => failed = true,
-                            }
-                        }
-                        if accounting && payments.topup_configured() {
-                            match crate::billing::payments::TopupDeliveryClient::new(&payments) {
-                                Ok(client) => {
-                                    if crate::billing::payments::run_topup_pass(&database, &client)
-                                        .await
-                                        .is_err()
-                                    {
-                                        failed = true;
-                                    }
-                                }
-                                Err(_) => failed = true,
-                            }
-                        }
-                        if failed {
                             Err(TaskCallbackError::Failed)
                         } else {
                             Ok(())
@@ -651,7 +878,7 @@ impl TaskCallbackRegistry {
         registry.register(
             "catalog_refresh",
             task_callback(|context| async move {
-                let TaskTickContext::Generation(lease) = context else {
+                let Some(lease) = context.into_generation() else {
                     return Err(TaskCallbackError::Failed);
                 };
                 let Some(service) = lease.generation().inference().catalog_service() else {
@@ -670,7 +897,7 @@ impl TaskCallbackRegistry {
                 let database = database.clone();
                 let retention_status = std::sync::Arc::clone(&retention_status);
                 async move {
-                    let TaskTickContext::Generation(lease) = context else {
+                    let Some(lease) = context.into_generation() else {
                         return Err(TaskCallbackError::Failed);
                     };
                     let config = lease.generation().config();
@@ -718,7 +945,7 @@ impl TaskCallbackRegistry {
             task_callback(move |context| {
                 let writer = std::sync::Arc::clone(&writer);
                 async move {
-                    if !matches!(context, TaskTickContext::Process) {
+                    if !context.is_process() {
                         return Err(TaskCallbackError::Failed);
                     }
                     writer
@@ -745,7 +972,7 @@ impl TaskCallbackRegistry {
             task_callback(move |context| {
                 let checker = std::sync::Arc::clone(&checker);
                 async move {
-                    if !matches!(context, TaskTickContext::Process) {
+                    if !context.is_process() {
                         return Err(TaskCallbackError::Failed);
                     }
                     checker.check_once().await;
@@ -763,13 +990,19 @@ impl TaskCallbackRegistry {
         database: Database,
         config_path: std::path::PathBuf,
     ) {
+        if database.backend() == crate::db::BackendKind::PostgreSql {
+            tracing::warn!(
+                "automatic SQLite backup is disabled under the PostgreSQL backend; use PostgreSQL backup/PITR"
+            );
+            return;
+        }
         self.register(
             "automatic_backup",
             task_callback(move |context| {
                 let database = database.clone();
                 let config_path = config_path.clone();
                 async move {
-                    if !matches!(context, TaskTickContext::Process) {
+                    if !context.is_process() {
                         return Err(TaskCallbackError::Failed);
                     }
                     let config = crate::Config::from_toml(&config_path)
@@ -804,11 +1037,13 @@ impl TaskCallbackRegistry {
                     (None, None)
                 } else {
                     let owner = match spec.name.as_str() {
-                        "metrics_flush" => "M9 metrics/background integration",
-                        "security_events" => "M003 authentication event audit",
-                        "update_checker" => "M9 operational update capability",
-                        "automatic_backup" => "M9 backup/recovery capability",
-                        "billing_delivery" => "M007 billing settlement delivery, M009 ledger expiry, M010 top-up delivery",
+                        "metrics_flush" => "metrics/background integration",
+                        "security_events" => "authentication event audit",
+                        "update_checker" => "operational update capability",
+                        "automatic_backup" => "backup/recovery capability",
+                        "billing_delivery" => {
+                            "billing settlement delivery, ledger expiry, and top-up delivery"
+                        }
                         _ => "future runtime maintenance plan",
                     };
                     (
@@ -960,6 +1195,7 @@ pub enum TaskOutcome {
     TimedOut,
     Panicked,
     GenerationUnavailable,
+    LeaderUnavailable,
     Cancelled,
 }
 
@@ -971,6 +1207,7 @@ impl TaskOutcome {
             Self::TimedOut => "timeout",
             Self::Panicked => "panic_or_join_failure",
             Self::GenerationUnavailable => "generation_unavailable",
+            Self::LeaderUnavailable => "leader_unavailable",
             Self::Cancelled => "cancelled",
         }
     }
@@ -1003,6 +1240,7 @@ struct TaskState {
     running: AtomicBool,
     in_tick: AtomicBool,
     tick_count: AtomicU64,
+    flush_sequence: AtomicU64,
     reschedule_count: AtomicU64,
     last_outcome: Mutex<Option<TaskOutcome>>,
     last_elapsed_ms: Mutex<Option<u64>>,
@@ -1026,6 +1264,7 @@ impl TaskState {
             running: AtomicBool::new(false),
             in_tick: AtomicBool::new(false),
             tick_count: AtomicU64::new(0),
+            flush_sequence: AtomicU64::new(0),
             reschedule_count: AtomicU64::new(0),
             last_outcome: Mutex::new(None),
             last_elapsed_ms: Mutex::new(None),
@@ -1091,6 +1330,7 @@ struct SupervisorInner {
     tasks: Mutex<BTreeMap<String, Arc<TaskState>>>,
     callbacks: Mutex<TaskCallbackRegistry>,
     generation_manager: Mutex<Option<RuntimeManager>>,
+    coordination: Mutex<Option<Arc<crate::coordination::SharedCoordination>>>,
     shutting_down: AtomicBool,
     transition_count: AtomicUsize,
 }
@@ -1125,6 +1365,7 @@ impl RuntimeTaskSupervisor {
                 tasks: Mutex::new(BTreeMap::new()),
                 callbacks: Mutex::new(TaskCallbackRegistry::new()),
                 generation_manager: Mutex::new(None),
+                coordination: Mutex::new(None),
                 shutting_down: AtomicBool::new(false),
                 transition_count: AtomicUsize::new(0),
             }),
@@ -1149,6 +1390,19 @@ impl RuntimeTaskSupervisor {
             .generation_manager
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(manager);
+    }
+
+    /// Attach shared coordination for multi-mode leader leases. `None` keeps
+    /// single mode unchanged.
+    pub(crate) fn set_coordination(
+        &self,
+        coordination: Option<Arc<crate::coordination::SharedCoordination>>,
+    ) {
+        *self
+            .inner
+            .coordination
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = coordination;
     }
 
     pub fn register_callback(&self, callback_kind: impl Into<String>, callback: TaskCallback) {
@@ -1182,7 +1436,7 @@ impl RuntimeTaskSupervisor {
                 task_callback(move |context| {
                     let coalescer = std::sync::Arc::clone(&coalescer);
                     async move {
-                        if !matches!(context, TaskTickContext::Process) {
+                        if !context.is_process() {
                             return Err(TaskCallbackError::Failed);
                         }
                         coalescer
@@ -1196,8 +1450,8 @@ impl RuntimeTaskSupervisor {
     }
 
     /// Return callback capabilities available to the current process. Reload
-    /// preflight uses this to keep deferred R008/M9 business callbacks
-    /// explicit rather than silently installing no-op loops.
+    /// preflight uses this to keep deferred business callbacks explicit
+    /// rather than silently installing no-op loops.
     pub fn available_callback_kinds(&self) -> Vec<String> {
         self.inner
             .callbacks
@@ -1310,11 +1564,23 @@ impl RuntimeTaskSupervisor {
         config: &crate::Config,
         include_update_checker: bool,
     ) -> Vec<RuntimeTaskSpec> {
+        self.available_specs_for_config_near(config, include_update_checker, None)
+    }
+
+    /// Resolve the runnable task inventory, resolving environment-backed
+    /// secret references from the process environment and the config-adjacent
+    /// env file.
+    pub fn available_specs_for_config_near(
+        &self,
+        config: &crate::Config,
+        include_update_checker: bool,
+        config_path: Option<&Path>,
+    ) -> Vec<RuntimeTaskSpec> {
         let available = self
             .available_callback_kinds()
             .into_iter()
             .collect::<BTreeSet<_>>();
-        runtime_task_specs_for_config(config, include_update_checker)
+        runtime_task_specs_for_config_near(config, include_update_checker, config_path)
             .into_iter()
             .filter(|spec| available.contains(&spec.callback_kind))
             .collect()
@@ -1633,46 +1899,131 @@ async fn run_task(state: Arc<TaskState>, supervisor: Arc<SupervisorInner>) {
         }
         state.in_tick.store(true, Ordering::Release);
         let started = Instant::now();
-        let outcome = match state.spec.ownership {
-            TaskOwnership::Process => run_callback(&state, TaskTickContext::Process).await,
-            TaskOwnership::ActiveGenerationLeased => {
-                let manager = supervisor
-                    .generation_manager
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                match manager.as_ref() {
-                    None => TaskOutcome::GenerationUnavailable,
-                    Some(manager) => {
-                        let lease = tokio::select! {
-                            result = manager.acquire() => result,
-                            _ = state.cancel_notify.notified() => {
-                                state.in_tick.store(false, Ordering::Release);
-                                state.running.store(false, Ordering::Release);
-                                return;
-                            }
-                        };
-                        match lease {
-                            Ok(lease) => {
-                                run_callback(&state, TaskTickContext::Generation(lease)).await
-                            }
-                            Err(GenerationAcquireError::ShuttingDown) => {
-                                state.in_tick.store(false, Ordering::Release);
-                                state.running.store(false, Ordering::Release);
-                                return;
-                            }
-                            Err(GenerationAcquireError::AdmissionClosed) => {
-                                TaskOutcome::GenerationUnavailable
-                            }
+        let coordination = supervisor
+            .coordination
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(coordination) = coordination.as_ref() {
+            // Every task tick keeps the node lease alive, so a serving node
+            // needs no separate heartbeat kind. A stopped node stops ticking
+            // and its lease, permits, and raw-body reservations expire in
+            // database time. Expired coordination rows are cleaned on the
+            // same bounded maintenance cadence.
+            if let Err(error) = coordination.renew_node_lease_if_due().await {
+                tracing::warn!(%error, "shared coordination node lease renewal failed");
+            }
+            if let Err(error) = coordination.prune_expired_if_due().await {
+                tracing::warn!(%error, "shared coordination cleanup failed");
+            }
+        }
+        let leader = if let Some(coordination) = coordination {
+            if task_is_global(&state.spec.name) {
+                let acquired = tokio::select! {
+                    result = coordination.acquire_leader(
+                        &state.spec.name,
+                        crate::coordination::LEADER_LEASE_TTL_SECONDS,
+                    ) => result,
+                    _ = state.cancel_notify.notified() => {
+                        state.in_tick.store(false, Ordering::Release);
+                        state.running.store(false, Ordering::Release);
+                        return;
+                    }
+                };
+                match acquired {
+                    Ok(Some(lease)) => {
+                        tracing::debug!(
+                            task = state.spec.name.as_str(),
+                            epoch = lease.epoch(),
+                            "shared task leadership acquired"
+                        );
+                        Some(lease)
+                    }
+                    Ok(None) => {
+                        tracing::debug!(
+                            task = state.spec.name.as_str(),
+                            "shared task leadership is held by another node"
+                        );
+                        state.in_tick.store(false, Ordering::Release);
+                        let outcome = TaskOutcome::LeaderUnavailable;
+                        state.record(outcome, started.elapsed());
+                        if state.cancelled.load(Ordering::Acquire)
+                            || !wait_for_next_tick(
+                                &state,
+                                duration_from_secs_f64_saturating(state.spec.interval_s),
+                            )
+                            .await
+                        {
+                            state.running.store(false, Ordering::Release);
+                            return;
                         }
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            task = state.spec.name.as_str(),
+                            "shared task leadership acquisition failed"
+                        );
+                        state.in_tick.store(false, Ordering::Release);
+                        let outcome = TaskOutcome::LeaderUnavailable;
+                        state.record(outcome, started.elapsed());
+                        if state.cancelled.load(Ordering::Acquire)
+                            || !wait_for_next_tick(
+                                &state,
+                                duration_from_secs_f64_saturating(state.spec.interval_s),
+                            )
+                            .await
+                        {
+                            state.running.store(false, Ordering::Release);
+                            return;
+                        }
+                        continue;
                     }
                 }
+            } else {
+                None
             }
-            TaskOwnership::Unsupported => TaskOutcome::Error,
+        } else {
+            None
         };
+        let outcome = run_owned_callback(&state, &supervisor, leader).await;
         state.in_tick.store(false, Ordering::Release);
         state.record(outcome, started.elapsed());
-        if outcome == TaskOutcome::Cancelled || state.cancelled.load(Ordering::Acquire) {
+        // A node-local buffer flush records a unique per-node event
+        // identity after its batch commits. The node id is part of the
+        // durable key, so two nodes never collide on the same batch, and
+        // the sequence makes a repeated flush distinct instead of silently
+        // collapsing the second batch. A record failure is reported and
+        // never marks the flush itself failed.
+        if matches!(outcome, TaskOutcome::Success)
+            && !task_is_global(&state.spec.name)
+            && matches!(
+                state.spec.name.as_str(),
+                "metrics_flush" | "security_events"
+            )
+        {
+            let coordination = supervisor
+                .coordination
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(coordination) = coordination {
+                let sequence = state.flush_sequence.fetch_add(1, Ordering::Relaxed);
+                let event_key = format!("{}-{sequence}", state.spec.name);
+                if let Err(error) = coordination
+                    .record_flush_event(&state.spec.name, &event_key)
+                    .await
+                {
+                    tracing::warn!(
+                        %error,
+                        task = state.spec.name.as_str(),
+                        "node-local flush event identity was not recorded"
+                    );
+                }
+            }
+        }
+        if matches!(outcome, TaskOutcome::Cancelled) || state.cancelled.load(Ordering::Acquire) {
             state.running.store(false, Ordering::Release);
             return;
         }
@@ -1686,6 +2037,78 @@ async fn run_task(state: Arc<TaskState>, supervisor: Arc<SupervisorInner>) {
             return;
         }
     }
+}
+
+async fn run_owned_callback(
+    state: &Arc<TaskState>,
+    supervisor: &Arc<SupervisorInner>,
+    leader: Option<crate::coordination::LeaderLease>,
+) -> TaskOutcome {
+    if let Some(lease) = leader.as_ref()
+        && lease.verify().await.is_err()
+    {
+        let _ = lease.release().await;
+        return TaskOutcome::LeaderUnavailable;
+    }
+    let fence = leader.as_ref().map(|lease| lease.fence());
+    let outcome = match state.spec.ownership {
+        TaskOwnership::Process => {
+            run_callback(
+                state,
+                TaskTickContext::process(fence.clone()),
+                leader.clone(),
+            )
+            .await
+        }
+        TaskOwnership::ActiveGenerationLeased => {
+            let manager = supervisor
+                .generation_manager
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            match manager.as_ref() {
+                None => TaskOutcome::GenerationUnavailable,
+                Some(manager) => {
+                    let lease = tokio::select! {
+                        result = manager.acquire() => result,
+                        _ = state.cancel_notify.notified() => {
+                            return TaskOutcome::Cancelled;
+                        }
+                    };
+                    match lease {
+                        Ok(lease) => {
+                            run_callback(
+                                state,
+                                TaskTickContext::generation(lease, fence.clone()),
+                                leader.clone(),
+                            )
+                            .await
+                        }
+                        Err(GenerationAcquireError::ShuttingDown) => TaskOutcome::Cancelled,
+                        Err(GenerationAcquireError::AdmissionClosed) => {
+                            TaskOutcome::GenerationUnavailable
+                        }
+                    }
+                }
+            }
+        }
+        TaskOwnership::Unsupported => TaskOutcome::Error,
+    };
+    if let Some(lease) = leader {
+        let epoch = lease.epoch();
+        let verified = lease.verify().await.is_ok();
+        let _ = lease.release().await;
+        tracing::debug!(
+            task = state.spec.name.as_str(),
+            epoch,
+            verified,
+            "shared task leadership released"
+        );
+        if matches!(outcome, TaskOutcome::Success) && !verified {
+            return TaskOutcome::LeaderUnavailable;
+        }
+    }
+    outcome
 }
 
 async fn wait_for_next_tick(state: &TaskState, delay: Duration) -> bool {
@@ -1718,10 +2141,39 @@ async fn wait_or_cancel(state: &TaskState, delay: Duration) -> bool {
     }
 }
 
-async fn run_callback(state: &TaskState, context: TaskTickContext) -> TaskOutcome {
+async fn run_callback(
+    state: &TaskState,
+    context: TaskTickContext,
+    leader: Option<crate::coordination::LeaderLease>,
+) -> TaskOutcome {
     let callback = Arc::clone(&state.callback);
-    let mut tick = tokio::spawn(async move { (callback)(context).await });
+    let fence = context.leader_fence().cloned();
+    let mut tick = tokio::spawn(async move {
+        let future = (callback)(context);
+        match fence {
+            Some(fence) => crate::db::with_leader_fence(fence, future).await,
+            None => future.await,
+        }
+    });
     let notified = state.cancel_notify.notified();
+    let lease_lost = Arc::new(Notify::new());
+    let renewal = leader.as_ref().map(|lease| {
+        let lease = lease.clone();
+        let lease_lost = Arc::clone(&lease_lost);
+        tokio::spawn(async move {
+            let cadence = lease.renewal_interval();
+            let ttl_seconds = lease.ttl_seconds();
+            let mut next = tokio::time::Instant::now() + cadence;
+            loop {
+                tokio::time::sleep_until(next).await;
+                if lease.renew(ttl_seconds).await.is_err() {
+                    lease_lost.notify_one();
+                    return;
+                }
+                next = tokio::time::Instant::now() + cadence;
+            }
+        })
+    });
     let completion = async {
         if let Some(timeout_s) = state.spec.timeout_s {
             tokio::select! {
@@ -1740,6 +2192,11 @@ async fn run_callback(state: &TaskState, context: TaskTickContext) -> TaskOutcom
                     let _ = tick.await;
                     Some(TaskOutcome::Cancelled)
                 },
+                _ = lease_lost.notified() => {
+                    tick.abort();
+                    let _ = tick.await;
+                    Some(TaskOutcome::LeaderUnavailable)
+                },
             }
         } else {
             tokio::select! {
@@ -1753,10 +2210,20 @@ async fn run_callback(state: &TaskState, context: TaskTickContext) -> TaskOutcom
                     let _ = tick.await;
                     Some(TaskOutcome::Cancelled)
                 },
+                _ = lease_lost.notified() => {
+                    tick.abort();
+                    let _ = tick.await;
+                    Some(TaskOutcome::LeaderUnavailable)
+                },
             }
         }
     };
-    completion.await.unwrap_or(TaskOutcome::Cancelled)
+    let outcome = completion.await.unwrap_or(TaskOutcome::Cancelled);
+    if let Some(renewal) = renewal {
+        renewal.abort();
+        let _ = renewal.await;
+    }
+    outcome
 }
 
 fn cancel_task(task: &TaskState) {
@@ -1860,6 +2327,1360 @@ mod dedicated_checkpointer_task_tests {
             .into_iter()
             .filter(|candidate| candidate.name == "checkpoint")
             .count();
-        assert_eq!(checkpoint_tasks, 1, "M007 adds no scheduler task");
+        assert_eq!(checkpoint_tasks, 1, "maintenance adds no scheduler task");
+    }
+}
+
+#[cfg(test)]
+mod leader_fence_tests {
+    use super::*;
+    use tokio::sync::{Semaphore, mpsc};
+
+    async fn fenced_database() -> (tempfile::TempDir, Database) {
+        let directory = tempfile::tempdir().expect("temporary leader-fence directory");
+        let database = Database::open(crate::db::DatabaseConfig {
+            path: directory
+                .path()
+                .join("task-supervisor-fence.sqlite3")
+                .to_string_lossy()
+                .into_owned(),
+            ..crate::db::DatabaseConfig::default()
+        })
+        .await
+        .expect("leader-fence database opens");
+        database
+            .sql_call(|connection| {
+                connection.execute_batch(
+                    "CREATE TABLE fence_effects (id INTEGER PRIMARY KEY);
+                     CREATE TABLE coordination_leases (
+                         lease_kind TEXT NOT NULL,
+                         lease_key TEXT NOT NULL,
+                         holder_id TEXT NOT NULL,
+                         fencing_epoch INTEGER NOT NULL,
+                         expires_at REAL NOT NULL,
+                         updated_at REAL NOT NULL,
+                         PRIMARY KEY (lease_kind, lease_key)
+                     );
+                     INSERT INTO coordination_leases
+                     VALUES ('leader', 'catalog_refresh', 'node-a', 7,
+                             CAST(unixepoch('now', 'subsec') AS REAL) + 60.0,
+                             CAST(unixepoch('now', 'subsec') AS REAL));",
+                )
+            })
+            .await
+            .expect("leader-fence fixture is initialized");
+        (directory, database)
+    }
+
+    async fn replace_leader(database: &Database) {
+        database
+            .sql_call(|connection| {
+                connection.execute_batch(
+                    "UPDATE coordination_leases
+                     SET holder_id = 'node-b', fencing_epoch = 8,
+                         expires_at = CAST(unixepoch('now', 'subsec') AS REAL) + 60.0,
+                         updated_at = CAST(unixepoch('now', 'subsec') AS REAL)
+                     WHERE lease_kind = 'leader' AND lease_key = 'catalog_refresh';",
+                )
+            })
+            .await
+            .expect("replacement leader epoch is committed");
+    }
+
+    async fn effect_count(database: &Database) -> i64 {
+        database
+            .sql_call(|connection| {
+                connection.query_row("SELECT COUNT(*) FROM fence_effects", (), |row| {
+                    row.get::<_, i64>(0)
+                })
+            })
+            .await
+            .expect("fence effect count is readable")
+    }
+
+    fn callback_state(callback: TaskCallback) -> Arc<TaskState> {
+        TaskState::new(
+            spec(
+                "catalog_refresh",
+                1.0,
+                None,
+                false,
+                TaskOwnership::Process,
+                "leader fence callback test",
+                &[],
+                &[],
+                &[],
+            ),
+            callback,
+            None,
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn callback_receives_epoch_and_stale_effect_is_refused_atomically() {
+        let (_directory, database) = fenced_database().await;
+        let gate = Arc::new(Semaphore::new(0));
+        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
+        let callback = task_callback({
+            let database = database.clone();
+            let gate = Arc::clone(&gate);
+            move |context| {
+                let database = database.clone();
+                let gate = Arc::clone(&gate);
+                let observed_tx = observed_tx.clone();
+                async move {
+                    observed_tx
+                        .send((
+                            context.leader_epoch(),
+                            context.leader_task_kind().map(str::to_owned),
+                        ))
+                        .expect("test observes callback context");
+                    let permit = gate
+                        .acquire()
+                        .await
+                        .map_err(|_| TaskCallbackError::Failed)?;
+                    permit.forget();
+                    database
+                        .sql_call(|connection| {
+                            connection.execute("INSERT INTO fence_effects (id) VALUES (1)", ())
+                        })
+                        .await
+                        .map(|_| ())
+                        .map_err(|_| TaskCallbackError::Failed)
+                }
+            }
+        });
+        let state = callback_state(callback);
+        let fence = crate::db::domains::coordination::LeaderFence::new(
+            "node-a".to_owned(),
+            "catalog_refresh".to_owned(),
+            7,
+        );
+        let callback_task = tokio::spawn(async move {
+            run_callback(&state, TaskTickContext::process(Some(fence)), None).await
+        });
+
+        let observed = tokio::time::timeout(Duration::from_secs(2), observed_rx.recv())
+            .await
+            .expect("callback reaches the observable provider-I/O barrier")
+            .expect("callback context event arrives");
+        assert_eq!(observed.0, Some(7), "callback receives the acquired epoch");
+        assert_eq!(
+            observed.1.as_deref(),
+            Some("catalog_refresh"),
+            "callback receives the leader task kind"
+        );
+
+        // This commits while the callback is suspended, so no callback-owned
+        // SQL transaction or row lock spans its external-I/O boundary.
+        replace_leader(&database).await;
+        gate.add_permits(1);
+        let outcome = tokio::time::timeout(Duration::from_secs(2), callback_task)
+            .await
+            .expect("stale callback completes after its response is released")
+            .expect("callback task does not panic");
+        assert_eq!(
+            outcome,
+            TaskOutcome::Error,
+            "the fenced write reports lease loss"
+        );
+        assert_eq!(
+            effect_count(&database).await,
+            0,
+            "stale durable effect is absent"
+        );
+
+        let node_local = callback_state(task_callback({
+            let database = database.clone();
+            move |context| {
+                let database = database.clone();
+                async move {
+                    assert!(context.is_process());
+                    assert_eq!(context.leader_epoch(), None);
+                    database
+                        .sql_call(|connection| {
+                            connection.execute("INSERT INTO fence_effects (id) VALUES (2)", ())
+                        })
+                        .await
+                        .map(|_| ())
+                        .map_err(|_| TaskCallbackError::Failed)
+                }
+            }
+        }));
+        let node_local_outcome =
+            run_callback(&node_local, TaskTickContext::process(None), None).await;
+        assert_eq!(node_local_outcome, TaskOutcome::Success);
+        assert_eq!(
+            effect_count(&database).await,
+            1,
+            "node-local effect needs no fence"
+        );
+        database
+            .close()
+            .await
+            .expect("leader-fence database closes");
+    }
+
+    #[test]
+    fn leader_renewal_has_one_cadence_authority_and_aborts_on_every_exit() {
+        let source = include_str!("task_supervisor.rs");
+        assert!(
+            !source.contains(concat!("TASK_LEADER", "_RENEW_INTERVAL_S")),
+            "task supervisor must not keep a second leader-renewal cadence constant"
+        );
+        assert!(
+            source.contains("crate::coordination::LEADER_LEASE_TTL_SECONDS"),
+            "production acquisition must pass the coordination TTL authority"
+        );
+        let renewal_start = source
+            .find("let renewal = leader.as_ref().map(|lease| {")
+            .expect("leader renewal task construction exists");
+        let completion_start = source
+            .find("let completion = async {")
+            .expect("callback completion selection exists");
+        let cancel_task_start = source
+            .find("\nfn cancel_task(")
+            .expect("task cancellation helper exists");
+        assert!(renewal_start < completion_start && completion_start < cancel_task_start);
+        let renewal_section = &source[renewal_start..completion_start];
+        assert!(
+            renewal_section.contains("lease.renewal_interval()"),
+            "renewal task consumes the derived lease cadence"
+        );
+        assert!(
+            renewal_section.contains("lease.renew(ttl_seconds)"),
+            "renewal uses the lease's own code-owned TTL"
+        );
+        assert!(
+            renewal_section.contains("tokio::time::sleep_until(next)"),
+            "the first renewal runs on the derived cadence without a skipped interval"
+        );
+        assert!(
+            !renewal_section.contains("tokio::time::interval"),
+            "the renewal loop does not use an interval with its own first-tick semantics"
+        );
+        let completion_section = &source[completion_start..cancel_task_start];
+        assert!(
+            completion_section.contains("renewal.abort();"),
+            "every callback return path aborts renewal"
+        );
+        assert!(
+            completion_section.contains("let _ = renewal.await;"),
+            "every callback return path awaits renewal cancellation"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn post_callback_verification_cannot_undo_an_unfenced_effect() {
+        let (_directory, database) = fenced_database().await;
+        let gate = Arc::new(Semaphore::new(0));
+        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
+        let callback = task_callback({
+            let database = database.clone();
+            let gate = Arc::clone(&gate);
+            move |context| {
+                let database = database.clone();
+                let gate = Arc::clone(&gate);
+                let observed_tx = observed_tx.clone();
+                async move {
+                    observed_tx
+                        .send(context.leader_epoch())
+                        .expect("test observes callback epoch");
+                    let permit = gate
+                        .acquire()
+                        .await
+                        .map_err(|_| TaskCallbackError::Failed)?;
+                    permit.forget();
+                    // Deliberately model an effect path that ignores the
+                    // callback fence. run_callback's post-check cannot undo it.
+                    database
+                        .sql_call(|connection| {
+                            connection.execute("INSERT INTO fence_effects (id) VALUES (3)", ())
+                        })
+                        .await
+                        .map(|_| ())
+                        .map_err(|_| TaskCallbackError::Failed)
+                }
+            }
+        });
+        let fence = crate::db::domains::coordination::LeaderFence::new(
+            "node-a".to_owned(),
+            "catalog_refresh".to_owned(),
+            7,
+        );
+        // Invoke the callback without the supervisor's with_leader_fence scope
+        // to demonstrate the failure mode of relying on post-callback checks.
+        let callback_task = tokio::spawn(callback(TaskTickContext::process(Some(fence))));
+        let observed = tokio::time::timeout(Duration::from_secs(2), observed_rx.recv())
+            .await
+            .expect("unfenced callback reaches the observable barrier")
+            .expect("callback epoch event arrives");
+        assert_eq!(observed, Some(7));
+        replace_leader(&database).await;
+        gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(2), callback_task)
+            .await
+            .expect("unfenced effect callback completes")
+            .expect("unfenced callback does not panic")
+            .expect("unfenced callback effect commits");
+
+        let old_lease_current = database
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT COUNT(*) FROM coordination_leases
+                     WHERE lease_kind = 'leader' AND lease_key = 'catalog_refresh'
+                       AND holder_id = 'node-a' AND fencing_epoch = 7
+                       AND expires_at > CAST(unixepoch('now', 'subsec') AS REAL)",
+                    (),
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .await
+            .expect("post-callback lease state is readable");
+        assert_eq!(
+            old_lease_current, 0,
+            "post-callback check observes lease loss"
+        );
+        assert_eq!(
+            effect_count(&database).await,
+            1,
+            "a post-callback check cannot roll back an effect already committed"
+        );
+        database
+            .close()
+            .await
+            .expect("leader-fence database closes");
+    }
+}
+
+#[cfg(all(test, feature = "postgres"))]
+mod postgres_maintenance_tests {
+    use super::*;
+    use std::{
+        env,
+        process::Command,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(1);
+
+    fn tls_connector() -> tokio_postgres_rustls::MakeRustlsConnect {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("TLS protocol versions are supported")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tokio_postgres_rustls::MakeRustlsConnect::new(tls)
+    }
+
+    fn url_for_schema(base_url: &str, schema: &str) -> String {
+        let (base, query) = base_url.split_once('?').unwrap_or((base_url, ""));
+        let mut parameters = query
+            .split('&')
+            .filter(|parameter| {
+                !parameter.is_empty() && !parameter.to_ascii_lowercase().starts_with("options=")
+            })
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        parameters.push(format!("options=-c%20search_path%3D{schema}"));
+        format!("{base}?{}", parameters.join("&"))
+    }
+
+    #[test]
+    #[ignore = "requires EGGPOOL_MAINTENANCE_TEST_URL_ENV from the EGGPOOL_TEST_POSTGRES_URL parent"]
+    fn postgres_maintenance_child_checks() {
+        let url_env = env::var("EGGPOOL_MAINTENANCE_TEST_URL_ENV")
+            .expect("postgres_maintenance_child_checks requires EGGPOOL_MAINTENANCE_TEST_URL_ENV");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("PostgreSQL test runtime builds");
+        runtime.block_on(async move {
+            let database = crate::db::Database::open(crate::db::DatabaseConfig {
+                backend: crate::config::DatabaseBackend::Postgres,
+                url_env: Some(url_env),
+                pool_max_connections: 2,
+                ..Default::default()
+            })
+            .await
+            .expect("disposable PostgreSQL schema opens");
+
+            let capability = database
+                .capabilities()
+                .require(crate::db::PersistenceCapability::SqliteMaintenance)
+                .expect_err("PostgreSQL lacks SQLite maintenance capability");
+            assert!(matches!(
+                capability,
+                crate::db::PersistenceError::UnsupportedCapability {
+                    capability: crate::db::PersistenceCapability::SqliteMaintenance
+                }
+            ));
+            assert!(matches!(
+                database.vacuum().await,
+                Err(crate::db::DatabaseError::UnsupportedCapability {
+                    capability: "sqlite maintenance"
+                })
+            ));
+
+            let directory = tempfile::tempdir().expect("temporary maintenance fixture");
+            let backup_target = directory.path().join("must-not-be-created.sqlite3");
+            assert!(matches!(
+                database.backup_to(backup_target.clone()).await,
+                Err(crate::db::DatabaseError::UnsupportedCapability {
+                    capability: "sqlite maintenance"
+                })
+            ));
+            assert!(!backup_target.exists());
+            let checkpoint = database
+                .checkpoint_maintenance(
+                    crate::db::CheckpointMaintenancePolicy::effective(),
+                    &AtomicU64::new(0),
+                )
+                .await;
+            assert!(matches!(
+                checkpoint,
+                Err(crate::db::DatabaseError::UnsupportedCapability {
+                    capability: "sqlite maintenance"
+                })
+            ));
+
+            let mut config = crate::Config::default();
+            config.database.backend = crate::config::DatabaseBackend::Postgres;
+            config.database.url_env = Some("unused-in-spec-only-test".to_owned());
+            let specs = runtime_task_specs_for_config(&config, false);
+            for name in ["checkpoint", "automatic_backup"] {
+                let task = specs
+                    .iter()
+                    .find(|task| task.name == name)
+                    .expect("maintenance task remains in inventory");
+                assert!(!task.enabled, "{name} must be disabled for PostgreSQL");
+            }
+
+            let checkpoint_callbacks = TaskCallbackRegistry::with_checkpoint(database.clone());
+            assert!(
+                !checkpoint_callbacks
+                    .available_kinds()
+                    .iter()
+                    .any(|kind| kind == "checkpoint")
+            );
+            let config_path = directory.path().join("missing-config.toml");
+            let mut backup_callbacks = TaskCallbackRegistry::new();
+            backup_callbacks.register_automatic_backup(database.clone(), config_path.clone());
+            assert!(
+                !backup_callbacks
+                    .available_kinds()
+                    .iter()
+                    .any(|kind| kind == "automatic_backup")
+            );
+
+            let output_dir = directory.path().join("backup-output");
+            let service = crate::operations::backup::BackupService::from_config(
+                &config_path,
+                &crate::Config::default(),
+            )
+            .with_output_dir(output_dir.clone());
+            assert!(matches!(
+                service.create(&database).await,
+                Err(crate::operations::backup::BackupError::SqliteOnlyBackend)
+            ));
+            assert!(!output_dir.exists());
+            database.close().await.expect("PostgreSQL fixture closes");
+        });
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
+    async fn postgres_maintenance_fixture_uses_a_disposable_schema_and_unique_url_env() {
+        let base_url = env::var("EGGPOOL_TEST_POSTGRES_URL").expect(
+            "postgres_maintenance_fixture_uses_a_disposable_schema_and_unique_url_env requires EGGPOOL_TEST_POSTGRES_URL",
+        );
+        assert!(
+            !base_url.trim().is_empty(),
+            "EGGPOOL_TEST_POSTGRES_URL must not be empty"
+        );
+
+        let fixture_id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let unique = format!("{}_{}", std::process::id(), fixture_id);
+        let schema = format!("eggpool_m006_test_{unique}");
+        let url_env = format!("EGGPOOL_TEST_POSTGRES_URL_M006_{unique}");
+        let admin_config = base_url
+            .parse::<tokio_postgres::Config>()
+            .expect("test PostgreSQL URL parses");
+        let (admin, connection) = admin_config
+            .connect(tls_connector())
+            .await
+            .expect("test PostgreSQL URL connects");
+        let connection_task = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        admin
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("disposable PostgreSQL schema is created");
+
+        let child_result = Command::new(std::env::current_exe().expect("test executable path"))
+            .arg("task_supervisor::postgres_maintenance_tests::postgres_maintenance_child_checks")
+            .arg("--ignored")
+            .arg("--exact")
+            .arg("--nocapture")
+            .env("EGGPOOL_MAINTENANCE_TEST_URL_ENV", &url_env)
+            .env(&url_env, url_for_schema(&base_url, &schema))
+            .output();
+        let cleanup_result = admin
+            .batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+            .await;
+        drop(admin);
+        connection_task.abort();
+        cleanup_result.expect("disposable PostgreSQL schema is dropped");
+
+        let output = child_result.expect("PostgreSQL maintenance child process runs");
+        assert!(
+            output.status.success(),
+            "child test failed; stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("postgres_maintenance_child_checks"),
+            "{stdout}"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "postgres"))]
+mod postgres_leader_renewal_tests {
+    use super::*;
+    use crate::coordination::SharedCoordination;
+    use crate::db::sql;
+    use crate::db::{DatabaseConfig, MigrationRunner};
+    use std::{env, process::Command, sync::atomic::AtomicUsize};
+    use tokio::sync::mpsc;
+
+    static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(1);
+
+    const ACTIVE_CALLBACK_TTL_SECONDS: f64 = 1.2;
+    const CLEANUP_CALLBACK_TTL_SECONDS: f64 = 0.9;
+
+    struct CallbackDropFlag(Arc<AtomicBool>);
+
+    impl Drop for CallbackDropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CleanupCallbackMode {
+        Normal,
+        Error,
+        Panic,
+        Timeout,
+        Cancel,
+    }
+
+    fn tls_connector() -> tokio_postgres_rustls::MakeRustlsConnect {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("TLS protocol versions are supported")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tokio_postgres_rustls::MakeRustlsConnect::new(tls)
+    }
+
+    fn url_for_schema(base_url: &str, schema: &str) -> String {
+        let (base, query) = base_url.split_once('?').unwrap_or((base_url, ""));
+        let mut parameters = query
+            .split('&')
+            .filter(|parameter| {
+                !parameter.is_empty() && !parameter.to_ascii_lowercase().starts_with("options=")
+            })
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        parameters.push(format!("options=-c%20search_path%3D{schema}%2Cpublic"));
+        format!("{base}?{}", parameters.join("&"))
+    }
+
+    async fn leader_row(database: &Database, task_kind: &str) -> (String, i64, f64, f64) {
+        let task_kind = task_kind.to_owned();
+        database
+            .sql_call(move |connection| {
+                connection.query_row(
+                    "SELECT holder_id, fencing_epoch, expires_at, updated_at FROM coordination_leases WHERE lease_kind = 'leader' AND lease_key = ?1",
+                    sql::params![task_kind],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+            })
+            .await
+            .expect("leader row is readable")
+    }
+
+    async fn wait_for_renewal_updates(
+        database: &Database,
+        task_kind: &str,
+        initial_updated_at: f64,
+        required_renewals: usize,
+    ) -> Vec<f64> {
+        let mut updates = vec![initial_updated_at];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let (_, _, _, updated_at) = leader_row(database, task_kind).await;
+            if updated_at > *updates.last().expect("initial update timestamp") {
+                updates.push(updated_at);
+                if updates.len() > required_renewals {
+                    return updates;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected {required_renewals} renewals of {task_kind}; observed {}",
+                updates.len() - 1
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn assert_lease_stable_for(
+        database: &Database,
+        task_kind: &str,
+        expected_updated_at: f64,
+        window: Duration,
+    ) {
+        let deadline = tokio::time::Instant::now() + window;
+        loop {
+            let (_, _, _, updated_at) = leader_row(database, task_kind).await;
+            assert_eq!(
+                updated_at, expected_updated_at,
+                "a renewal task outlived its callback for {task_kind}"
+            );
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn run_cleanup_case(
+        database: &Database,
+        coordination: &Arc<SharedCoordination>,
+        task_kind: &str,
+        mode: CleanupCallbackMode,
+    ) -> TaskOutcome {
+        let lease = coordination
+            .acquire_leader(task_kind, CLEANUP_CALLBACK_TTL_SECONDS)
+            .await
+            .expect("cleanup-case leader acquire")
+            .expect("cleanup-case leader fits");
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let callback = task_callback(move |_| {
+            let started_tx = started_tx.clone();
+            async move {
+                let _ = started_tx.send(());
+                match mode {
+                    CleanupCallbackMode::Normal => Ok(()),
+                    CleanupCallbackMode::Error => Err(TaskCallbackError::Failed),
+                    CleanupCallbackMode::Panic => panic!("leader renewal cleanup fixture panic"),
+                    CleanupCallbackMode::Timeout | CleanupCallbackMode::Cancel => {
+                        std::future::pending::<()>().await;
+                        Ok(())
+                    }
+                }
+            }
+        });
+        let mut task_spec = spec(
+            "catalog_refresh",
+            1.0,
+            None,
+            false,
+            TaskOwnership::Process,
+            "leader renewal cleanup fixture",
+            &[],
+            &[],
+            &[],
+        );
+        task_spec.timeout_s = (mode == CleanupCallbackMode::Timeout).then_some(0.02);
+        let state = TaskState::new(task_spec, callback, None);
+        let context = TaskTickContext::process(Some(lease.fence()));
+        let state_for_task = Arc::clone(&state);
+        let leader = lease.clone();
+        let handle =
+            tokio::spawn(async move { run_callback(&state_for_task, context, Some(leader)).await });
+        if mode == CleanupCallbackMode::Cancel {
+            tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+                .await
+                .expect("cancel fixture reaches callback start")
+                .expect("cancel fixture start event arrives");
+            cancel_task(&state);
+        }
+        let outcome = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("cleanup callback completes within bound")
+            .expect("cleanup callback task joins");
+        let expected = match mode {
+            CleanupCallbackMode::Normal => TaskOutcome::Success,
+            CleanupCallbackMode::Error => TaskOutcome::Error,
+            CleanupCallbackMode::Panic => TaskOutcome::Panicked,
+            CleanupCallbackMode::Timeout => TaskOutcome::TimedOut,
+            CleanupCallbackMode::Cancel => TaskOutcome::Cancelled,
+        };
+        assert_eq!(outcome, expected, "cleanup callback outcome for {mode:?}");
+        let (_, _, _, updated_at) = leader_row(database, task_kind).await;
+        assert_lease_stable_for(
+            database,
+            task_kind,
+            updated_at,
+            lease.renewal_interval() + Duration::from_millis(150),
+        )
+        .await;
+        lease.release().await.expect("cleanup-case lease release");
+        outcome
+    }
+
+    #[test]
+    #[ignore = "requires EGGPOOL_TASK_LEADER_TEST_URL_ENV from the EGGPOOL_TEST_POSTGRES_URL parent"]
+    fn postgres_leader_renewal_child_checks() {
+        let url_env = env::var("EGGPOOL_TASK_LEADER_TEST_URL_ENV").expect(
+            "postgres_leader_renewal_child_checks requires EGGPOOL_TASK_LEADER_TEST_URL_ENV",
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("PostgreSQL test runtime builds");
+        runtime.block_on(async move {
+            let database = Database::open(DatabaseConfig {
+                backend: crate::config::DatabaseBackend::Postgres,
+                url_env: Some(url_env),
+                pool_max_connections: 4,
+                ..Default::default()
+            })
+            .await
+            .expect("disposable PostgreSQL schema opens");
+            MigrationRunner::new(&database)
+                .run()
+                .await
+                .expect("PostgreSQL migrations apply");
+            let coordination = SharedCoordination::start(database.clone())
+                .await
+                .expect("first shared coordination node starts");
+            let second = SharedCoordination::start(database.clone())
+                .await
+                .expect("second shared coordination node starts");
+
+            // An active, blocked callback is renewed across multiple derived
+            // intervals while a follower still cannot acquire the live lease.
+            let active_kind = "m034_active_callback";
+            let lease = coordination
+                .acquire_leader(active_kind, ACTIVE_CALLBACK_TTL_SECONDS)
+                .await
+                .expect("active-callback leader acquire")
+                .expect("active-callback leader fits");
+            let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+            let release = Arc::new(Notify::new());
+            let callback_count = Arc::new(AtomicUsize::new(0));
+            let callback = task_callback({
+                let release = Arc::clone(&release);
+                let callback_count = Arc::clone(&callback_count);
+                move |_| {
+                    let release = Arc::clone(&release);
+                    let callback_count = Arc::clone(&callback_count);
+                    let started_tx = started_tx.clone();
+                    async move {
+                        let invocation = callback_count
+                            .fetch_add(1, Ordering::AcqRel)
+                            .saturating_add(1);
+                        assert_eq!(invocation, 1, "a leader callback must not run twice");
+                        let _ = started_tx.send(());
+                        release.notified().await;
+                        Ok(())
+                    }
+                }
+            });
+            let state = TaskState::new(
+                spec(
+                    "catalog_refresh",
+                    1.0,
+                    None,
+                    false,
+                    TaskOwnership::Process,
+                    "leader active renewal fixture",
+                    &[],
+                    &[],
+                    &[],
+                ),
+                callback,
+                None,
+            );
+            let context = TaskTickContext::process(Some(lease.fence()));
+            let state_for_task = Arc::clone(&state);
+            let leader = lease.clone();
+            let handle =
+                tokio::spawn(
+                    async move { run_callback(&state_for_task, context, Some(leader)).await },
+                );
+            tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+                .await
+                .expect("active callback reaches its barrier")
+                .expect("active callback start event arrives");
+            let (_, initial_epoch, _, initial_updated_at) =
+                leader_row(&database, active_kind).await;
+            assert_eq!(initial_epoch, lease.epoch());
+            let updates =
+                wait_for_renewal_updates(&database, active_kind, initial_updated_at, 2).await;
+            assert!(
+                updates.len() >= 3,
+                "active callback observes at least two renewals"
+            );
+            assert!(
+                second
+                    .acquire_leader(active_kind, ACTIVE_CALLBACK_TTL_SECONDS)
+                    .await
+                    .expect("follower leader acquire")
+                    .is_none(),
+                "a follower cannot take over a live renewed lease"
+            );
+            release.notify_one();
+            let outcome = tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .expect("active callback completes within bound")
+                .expect("active callback task joins");
+            assert_eq!(outcome, TaskOutcome::Success);
+            assert_eq!(callback_count.load(Ordering::Acquire), 1);
+            let (_, _, _, final_updated_at) = leader_row(&database, active_kind).await;
+            assert_lease_stable_for(
+                &database,
+                active_kind,
+                final_updated_at,
+                lease.renewal_interval() + Duration::from_millis(150),
+            )
+            .await;
+            lease.release().await.expect("active-callback release");
+
+            // Renewal failure aborts the active callback and reports
+            // LeaderUnavailable.
+            let abort_kind = "m034_abort_callback";
+            let abort_lease = coordination
+                .acquire_leader(abort_kind, ACTIVE_CALLBACK_TTL_SECONDS)
+                .await
+                .expect("abort-case leader acquire")
+                .expect("abort-case leader fits");
+            let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+            let dropped = Arc::new(AtomicBool::new(false));
+            let callback = task_callback({
+                let dropped = Arc::clone(&dropped);
+                move |_| {
+                    let dropped = Arc::clone(&dropped);
+                    let started_tx = started_tx.clone();
+                    async move {
+                        let _flag = CallbackDropFlag(dropped);
+                        let _ = started_tx.send(());
+                        std::future::pending::<()>().await;
+                        Ok(())
+                    }
+                }
+            });
+            let state = TaskState::new(
+                spec(
+                    "catalog_refresh",
+                    1.0,
+                    None,
+                    false,
+                    TaskOwnership::Process,
+                    "leader renewal failure fixture",
+                    &[],
+                    &[],
+                    &[],
+                ),
+                callback,
+                None,
+            );
+            let context = TaskTickContext::process(Some(abort_lease.fence()));
+            let state_for_task = Arc::clone(&state);
+            let leader = abort_lease.clone();
+            let handle =
+                tokio::spawn(
+                    async move { run_callback(&state_for_task, context, Some(leader)).await },
+                );
+            tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+                .await
+                .expect("abort fixture reaches callback start")
+                .expect("abort fixture start event arrives");
+            crate::db::domains::coordination::expire_leader_lease_fixture(&database, abort_kind)
+                .await
+                .expect("abort fixture expires the lease in database time");
+            let outcome = tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .expect("renewal failure aborts the callback within bound")
+                .expect("abort fixture task joins");
+            assert_eq!(outcome, TaskOutcome::LeaderUnavailable);
+            assert!(
+                dropped.load(Ordering::Acquire),
+                "renewal failure drops the active callback future"
+            );
+            abort_lease
+                .release()
+                .await
+                .expect("aborted lease release is harmless");
+
+            // Renewal tasks never survive normal, error, timeout, or external
+            // cancellation completion paths.
+            for (kind, mode) in [
+                ("m034_cleanup_normal", CleanupCallbackMode::Normal),
+                ("m034_cleanup_error", CleanupCallbackMode::Error),
+                ("m034_cleanup_panic", CleanupCallbackMode::Panic),
+                ("m034_cleanup_timeout", CleanupCallbackMode::Timeout),
+                ("m034_cleanup_cancel", CleanupCallbackMode::Cancel),
+            ] {
+                run_cleanup_case(&database, &coordination, kind, mode).await;
+            }
+
+            database.close().await.expect("PostgreSQL fixture closes");
+        });
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires EGGPOOL_TEST_POSTGRES_URL"]
+    async fn postgres_leader_renewal_fixture_uses_a_disposable_schema_and_unique_url_env() {
+        let base_url = env::var("EGGPOOL_TEST_POSTGRES_URL").expect(
+            "postgres_leader_renewal_fixture_uses_a_disposable_schema_and_unique_url_env requires EGGPOOL_TEST_POSTGRES_URL",
+        );
+        assert!(
+            !base_url.trim().is_empty(),
+            "EGGPOOL_TEST_POSTGRES_URL must not be empty"
+        );
+        let fixture_id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let unique = format!("{}_{}", std::process::id(), fixture_id);
+        let schema = format!("eggpool_m034_test_{unique}");
+        let url_env = format!("EGGPOOL_TEST_POSTGRES_URL_M034_{unique}");
+        let admin_config = base_url
+            .parse::<tokio_postgres::Config>()
+            .expect("test PostgreSQL URL parses");
+        let (admin, connection) = admin_config
+            .connect(tls_connector())
+            .await
+            .expect("test PostgreSQL URL connects");
+        let connection_task = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        admin
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("disposable PostgreSQL schema is created");
+        let child_result = Command::new(std::env::current_exe().expect("test executable path"))
+            .arg("task_supervisor::postgres_leader_renewal_tests::postgres_leader_renewal_child_checks")
+            .arg("--ignored")
+            .arg("--exact")
+            .arg("--nocapture")
+            .env("EGGPOOL_TASK_LEADER_TEST_URL_ENV", &url_env)
+            .env(&url_env, url_for_schema(&base_url, &schema))
+            .output();
+        let cleanup_result = admin
+            .batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+            .await;
+        drop(admin);
+        connection_task.abort();
+        cleanup_result.expect("disposable PostgreSQL schema is dropped");
+        let output = child_result.expect("PostgreSQL leader renewal child process runs");
+        assert!(
+            output.status.success(),
+            "child test failed; stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("postgres_leader_renewal_child_checks"),
+            "{stdout}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod billing_duty_tests {
+    use super::*;
+    use crate::billing::delivery::BillingDeliveryClient;
+    use crate::config::{BillingConfig, PaymentsConfig};
+    use crate::db::{Database, DatabaseConfig, MigrationRunner};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        sync::{mpsc, watch},
+    };
+
+    async fn duty_database() -> (tempfile::TempDir, Database) {
+        let directory = tempfile::tempdir().expect("temporary duty directory");
+        let database = Database::open(DatabaseConfig {
+            path: directory
+                .path()
+                .join("billing-duties.sqlite3")
+                .to_string_lossy()
+                .into_owned(),
+            ..DatabaseConfig::default()
+        })
+        .await
+        .expect("duty database opens");
+        MigrationRunner::new(&database)
+            .run()
+            .await
+            .expect("duty schema migrates");
+        database
+            .sql_call(|connection| {
+                connection.execute_batch(
+                    "INSERT INTO users(id, username, normalized_username, role, password_hash)
+                     VALUES ('user-1', 'Member One', 'member one', 'member', 'hash');
+                     INSERT INTO commercial_plans(id, name, price_microdollars, grant_microdollars)
+                     VALUES ('plan-1', 'Team', 0, 0);
+                     INSERT INTO billing_plan_periods
+                     (period_id, account_id, plan_id, grant_microdollars, price_microdollars,
+                      period_start, period_end, state)
+                     VALUES ('period-due', 'user-1', 'plan-1', 0, 0,
+                             '2020-01-01 00:00:00', '2021-01-01 00:00:00', 'open');
+                     INSERT INTO billing_settlements
+                     (settlement_id, request_id, user_id, plan_id, plan_assignment_version,
+                      tariff_revision, input_tokens, output_tokens, cache_read_tokens,
+                      cache_write_tokens, reasoning_tokens, input_price, output_price,
+                      cache_read_price, cache_write_price, amount_microdollars, currency, free, created_at)
+                     VALUES ('duty-settlement-0000000000000000', 'request-duty', 'user-1', NULL, NULL,
+                             1, 10, 20, 0, 0, 0, 1000000, 1000000, 0, 0, 30, 'USD', 0,
+                             '2026-01-03 00:00:00');
+                     INSERT INTO billing_settlement_delivery
+                     (settlement_id, state, attempts, cycle_started_at, next_attempt_at)
+                     VALUES ('duty-settlement-0000000000000000', 'pending', 2,
+                             CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+                     INSERT INTO billing_topup_requests
+                     (topup_request_id, account_id, posting_id, amount_microdollars,
+                      idempotency_key, state, attempts, cycle_started_at, next_attempt_at)
+                     VALUES ('topup-duty-1', 'user-1', 1, 20000000, 'topup-duty-1',
+                             'pending', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);",
+                )
+            })
+            .await
+            .expect("duty fixtures insert");
+        (directory, database)
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> bool {
+        let mut head = Vec::new();
+        loop {
+            let mut byte = [0_u8; 1];
+            if stream.read_exact(&mut byte).await.is_err() {
+                return false;
+            }
+            head.push(byte[0]);
+            if head.len() > 16 * 1024 {
+                return false;
+            }
+            if head.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let header = String::from_utf8_lossy(&head);
+        let content_length = header
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let mut body = vec![0_u8; content_length];
+        content_length == 0 || stream.read_exact(&mut body).await.is_ok()
+    }
+
+    async fn fast_topup_receiver() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("top-up receiver binds");
+        let address = listener.local_addr().expect("top-up receiver address");
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    if !read_http_request(&mut stream).await {
+                        return;
+                    }
+                    let response = "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (address, task)
+    }
+
+    async fn blocked_settlement_receiver(
+        started: mpsc::UnboundedSender<()>,
+    ) -> (
+        std::net::SocketAddr,
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("blocked settlement receiver binds");
+        let address = listener.local_addr().expect("receiver address");
+        let (release, _) = watch::channel(false);
+        let release_loop = release.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let started = started.clone();
+                let mut release_rx = release_loop.subscribe();
+                tokio::spawn(async move {
+                    if !read_http_request(&mut stream).await {
+                        return;
+                    }
+                    let _ = started.send(());
+                    while !*release_rx.borrow() {
+                        if release_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (address, release, task)
+    }
+
+    #[test]
+    fn billing_duty_shares_are_named_and_bounded_by_the_tick_budget() {
+        let duties = [
+            BillingDuty::PeriodExpiry,
+            BillingDuty::SettlementDelivery,
+            BillingDuty::TopupDelivery,
+            BillingDuty::DiagnosticSummary,
+        ];
+        let total = duties
+            .iter()
+            .map(|duty| duty.share().as_secs())
+            .sum::<u64>();
+        assert!(duties.iter().all(|duty| !duty.share().is_zero()));
+        assert!(total <= BILLING_CALLBACK_DUTY_BUDGET.as_secs());
+        assert_eq!(
+            BillingDutyBudgets::PRODUCTION.period_expiry,
+            BillingDuty::PeriodExpiry.share()
+        );
+        assert_eq!(
+            BillingDutyBudgets::PRODUCTION.settlement_delivery,
+            BillingDuty::SettlementDelivery.share()
+        );
+        assert_eq!(
+            BillingDutyBudgets::PRODUCTION.topup_delivery,
+            BillingDuty::TopupDelivery.share()
+        );
+        assert_eq!(
+            BillingDutyBudgets::PRODUCTION.diagnostic_summary,
+            BillingDuty::DiagnosticSummary.share()
+        );
+        let source = include_str!("task_supervisor.rs");
+        assert!(source.contains("run_billing_delivery_duties("));
+        assert!(source.contains("BillingDutyBudgets::PRODUCTION"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocked_settlement_duty_does_not_starve_expiry_or_topup() {
+        let (_directory, database) = duty_database().await;
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let (settlement_address, release, settlement_receiver) =
+            blocked_settlement_receiver(started_tx).await;
+        let (topup_address, topup_receiver) = fast_topup_receiver().await;
+        let billing_config = BillingConfig {
+            endpoint: format!("http://{settlement_address}/settlements"),
+            token: Some("billing-duty-token".into()),
+            ..BillingConfig::default()
+        };
+        let billing = BillingDeliveryClient::new(&billing_config).expect("billing client");
+        let payments = PaymentsConfig {
+            topup_url: format!("http://{topup_address}/topup"),
+            signing_key: Some("duty-signing-key".into()),
+            ..PaymentsConfig::default()
+        };
+        let budgets = BillingDutyBudgets {
+            period_expiry: Duration::from_millis(500),
+            settlement_delivery: Duration::from_millis(250),
+            topup_delivery: Duration::from_secs(1),
+            diagnostic_summary: Duration::from_millis(250),
+        };
+        let duty_database = database.clone();
+        let duty = tokio::spawn(async move {
+            run_billing_delivery_duties(
+                &duty_database,
+                true,
+                true,
+                Some(&billing),
+                Some(&payments),
+                budgets,
+                None,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+            .await
+            .expect("settlement request reaches the blocked receiver")
+            .expect("started channel open");
+        let failed = tokio::time::timeout(Duration::from_secs(3), duty)
+            .await
+            .expect("bounded duty tick completes")
+            .expect("duty task does not panic");
+        assert!(!failed, "a bounded deadline stop is not a duty failure");
+        let period_state: String = database
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT state FROM billing_plan_periods WHERE period_id = 'period-due'",
+                    (),
+                    |row| row.get::<_, String>(0),
+                )
+            })
+            .await
+            .expect("plan period state reads");
+        assert_eq!(period_state, "expired", "expiry duty received its turn");
+        let topup_state: String = database
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT state FROM billing_topup_requests
+                     WHERE topup_request_id = 'topup-duty-1'",
+                    (),
+                    |row| row.get::<_, String>(0),
+                )
+            })
+            .await
+            .expect("topup state reads");
+        assert_eq!(topup_state, "delivered", "top-up duty received its turn");
+        let settlement_state: String = database
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT state FROM billing_settlement_delivery
+                     WHERE settlement_id = 'duty-settlement-0000000000000000'",
+                    (),
+                    |row| row.get::<_, String>(0),
+                )
+            })
+            .await
+            .expect("settlement state reads");
+        assert_eq!(
+            settlement_state, "pending",
+            "the blocked settlement row stays pending for idempotent retry"
+        );
+        let _ = release.send(true);
+        settlement_receiver.abort();
+        topup_receiver.abort();
+        let _ = database.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn duty_failure_is_truthful_and_does_not_skip_later_enabled_duty() {
+        let (_directory, database) = duty_database().await;
+        let (topup_address, topup_receiver) = fast_topup_receiver().await;
+        let payments = PaymentsConfig {
+            topup_url: format!("http://{topup_address}/topup"),
+            signing_key: Some("duty-signing-key".into()),
+            ..PaymentsConfig::default()
+        };
+        let budgets = BillingDutyBudgets {
+            period_expiry: Duration::from_millis(250),
+            settlement_delivery: Duration::from_millis(250),
+            topup_delivery: Duration::from_secs(1),
+            diagnostic_summary: Duration::from_millis(250),
+        };
+        let failed = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_billing_delivery_duties(
+                &database,
+                false,
+                true,
+                None,
+                Some(&payments),
+                budgets,
+                None,
+            ),
+        )
+        .await
+        .expect("duty tick completes");
+        assert!(
+            failed,
+            "a missing settlement client fails the duty truthfully"
+        );
+        let topup_state: String = database
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT state FROM billing_topup_requests
+                     WHERE topup_request_id = 'topup-duty-1'",
+                    (),
+                    |row| row.get::<_, String>(0),
+                )
+            })
+            .await
+            .expect("topup state reads");
+        assert_eq!(
+            topup_state, "delivered",
+            "the later top-up duty still receives its turn"
+        );
+        topup_receiver.abort();
+        let _ = database.close().await;
+    }
+
+    #[test]
+    fn topup_delivery_is_scheduled_and_enabled_without_allowance_accounting() {
+        let mut config = crate::Config::default();
+        config.billing.allowance_accounting = false;
+        config.payments.topup_url = "https://payments.example.test/topup".to_owned();
+        config.payments.signing_key = Some("duty-signing-key".into());
+        assert!(config.payments.topup_configured());
+        let plan = BillingDutyPlan::from_config_near(&config, None);
+        assert!(plan.enabled(), "a configured top-up duty enables the loop");
+        assert!(plan.deliver_topups);
+        assert!(!plan.expire_periods);
+        let specs = runtime_task_specs_for_config(&config, false);
+        let task = specs
+            .iter()
+            .find(|task| task.name == "billing_delivery")
+            .expect("billing delivery remains in the inventory");
+        assert!(
+            task.enabled,
+            "the scheduled loop delivers top-ups with accounting off"
+        );
+    }
+
+    #[test]
+    fn billing_duty_plan_reads_the_billing_token_from_the_adjacent_env_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let config_path = root.join("config.toml");
+        let env_name = format!("EGGPOOL_CYCLE17_DUTY_BILLING_{}", std::process::id());
+        std::fs::write(
+            root.join(".env"),
+            format!("{env_name}=duty-billing-token\n"),
+        )
+        .expect("env file writes");
+        let mut config = crate::Config::default();
+        config.deployment.profile = crate::deployment::DeploymentProfile::PublicPaid
+            .as_str()
+            .to_owned();
+        config.billing.endpoint = "https://billing.example.test/settlements".to_owned();
+        config.billing.token_env = env_name;
+        assert!(
+            BillingDutyPlan::from_config_near(&config, Some(&config_path)).deliver_settlements,
+            "the env-file token enables settlement delivery"
+        );
+        assert!(
+            !BillingDutyPlan::from_config_near(&config, None).deliver_settlements,
+            "without the path the unique token stays unresolved"
+        );
+        let specs = runtime_task_specs_for_config_near(&config, false, Some(&config_path));
+        let task = specs
+            .iter()
+            .find(|task| task.name == "billing_delivery")
+            .expect("billing delivery remains in the inventory");
+        assert!(task.enabled);
     }
 }

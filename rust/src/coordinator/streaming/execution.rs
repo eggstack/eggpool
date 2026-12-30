@@ -6,7 +6,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use tokio::{runtime::Handle, time::timeout};
+use tokio::time::timeout;
 
 use crate::{
     routing::{RoutingRouter, SelectionClaim},
@@ -17,12 +17,12 @@ use crate::{
 use crate::coordinator::{
     DownstreamResult, FailureDecisionEngine, FinalizationCommand, FinalizationData,
     FinalizationError, FinalizationIdentity, FinalizationOutcome, FinalizationResult,
-    FinalizationSupervisor, ResponseHandoffState, WireResolver, release_claim,
+    FinalizationSupervisor, ResponseHandoffState, WireResolver,
 };
 
 use super::{
     OUTCOME_CLIENT_CANCELLED, StreamChunkError, StreamClientHeaders, StreamDiagnostics,
-    StreamPhase, bounded_i64, bounded_usize, cache_status, duration_i64, store_eof,
+    StreamPhase, apply_usage_fields, bounded_usize, duration_i64, store_eof,
     store_forwarded_terminal, store_idle_timeout, store_midstream_transport,
     store_translation_error,
 };
@@ -120,6 +120,20 @@ impl std::fmt::Debug for StreamingExecution {
             .field("phase", &self.phase())
             .finish()
     }
+}
+
+/// The provider terminal already forwarded in the last chunk whose ownership
+/// has not been stored yet. A stream that skipped a malformed chunk is
+/// excluded so EOF classification still reports the malformed read.
+fn pending_forwarded_terminal(parts: &PendingStreamFinalizationParts) -> Option<ForwardedTerminal> {
+    if parts.terminal_stored {
+        return None;
+    }
+    parts
+        .stream
+        .as_ref()
+        .filter(|stream| stream.malformed_chunks == 0)
+        .and_then(|stream| stream.forwarded_terminal)
 }
 
 impl StreamingExecution {
@@ -256,13 +270,16 @@ impl StreamingExecution {
             // A stream that already skipped a malformed chunk is excluded: EOF
             // classification is what reports it, and a forwarded terminal must
             // never upgrade a poisoned stream into a success.
-            if let Some(terminal) = parts
-                .stream
-                .as_ref()
-                .filter(|stream| stream.malformed_chunks == 0)
-                .and_then(|stream| stream.forwarded_terminal)
-            {
-                return store_forwarded_terminal(parts, facts, router, wire_resolver, terminal);
+            if let Some(terminal) = pending_forwarded_terminal(parts) {
+                return store_forwarded_terminal(
+                    parts,
+                    facts,
+                    router,
+                    wire_resolver,
+                    terminal,
+                    true,
+                )
+                .await;
             }
             // Pull one raw provider chunk. The borrow of the stream ends
             // before any terminal helper runs, so terminal ownership can
@@ -310,7 +327,7 @@ impl StreamingExecution {
                         .await;
                 }
                 Pull::Eof => {
-                    return store_eof(parts, facts, router, wire_resolver);
+                    return store_eof(parts, facts, router, wire_resolver).await;
                 }
                 Pull::Chunk(chunk) => {
                     enum Decoded {
@@ -486,10 +503,29 @@ impl StreamingExecution {
     /// failure or cancellation after handoff finalizes as cancelled without
     /// ever re-entering the upstream retry loop.
     pub async fn complete(
-        mut self,
+        self,
         downstream: DownstreamResult,
     ) -> Result<FinalizationResult, FinalizationError> {
-        self.completion.complete(downstream).await
+        let StreamingExecution {
+            mut completion,
+            facts,
+            router,
+            wire_resolver,
+            ..
+        } = self;
+        // The provider's terminal was forwarded in the last chunk, but its
+        // ownership is normally stored on the next poll. The downstream may
+        // close immediately after receiving that chunk, so capture a pending
+        // terminal before a cancellation can rewrite the provider outcome.
+        if downstream != DownstreamResult::Delivered
+            && let Some(parts) = completion.parts_mut()
+            && let Some(terminal) = pending_forwarded_terminal(parts)
+        {
+            let _ =
+                store_forwarded_terminal(parts, &facts, &router, &wire_resolver, terminal, false)
+                    .await;
+        }
+        completion.complete(downstream).await
     }
 }
 
@@ -679,9 +715,7 @@ impl PendingStreamFinalizationParts {
         if !self.terminal_stored
             && let Some(usage) = self.midstream_usage()
         {
-            self.data.input_tokens = bounded_i64(usage.input_tokens);
-            self.data.output_tokens = bounded_i64(usage.output_tokens);
-            self.data.cache_counter_status = Some(cache_status(usage.cache_counter_status).into());
+            apply_usage_fields(&mut self.data, &usage);
         }
     }
 
@@ -714,8 +748,7 @@ impl Drop for PendingStreamFinalization {
             return;
         };
         // A stored natural terminal survives cancellation during the
-        // finalization handoff; only an unterminated stream is reinterpreted
-        // as interrupted/cancelled.
+        // finalization handoff; only an unterminated stream is interrupted.
         if !parts.terminal_stored {
             let started = parts.handoff.started();
             parts.data.outcome = if started {
@@ -746,46 +779,16 @@ impl Drop for PendingStreamFinalization {
         parts.data.latency_ms = duration_i64(parts.elapsed());
         parts.fold_midstream_usage();
         parts.stream = None;
-        let supervisor = parts.supervisor;
-        let Ok(handle) = Handle::try_current() else {
-            // `register` spawns its worker, so it cannot run here. The
-            // attempt row is already durable, which means the startup
-            // reconciler converges this request; losing it must not be
-            // silent, and it must not be reported as a clean drop. Local
-            // ownership is not durable, so the claim is released here
-            // instead of being dropped with the unreconciled command.
-            tracing::error!(
-                "stream finalization could not register outside a runtime context; \
-                 the durable attempt remains for startup reconciliation"
-            );
-            if let Err(error) = release_claim(parts.claim.as_ref()) {
-                tracing::error!(
-                    "dropped stream finalization could not release its selection claim: {error}"
-                );
-            }
-            return;
-        };
         let command = FinalizationCommand::Request {
             identity: parts.identity,
             data: parts.data,
             claim: parts.claim,
         };
-        handle.spawn(async move {
-            match supervisor.register(command).await {
-                Ok(finalization) => {
-                    let _ = finalization.wait().await;
-                }
-                Err(error) => {
-                    // The durable attempt is already retained, so the
-                    // startup reconciler converges it; the outcome is
-                    // stated and never described as lost.
-                    tracing::error!(
-                        class = error.class(),
-                        "dropped stream finalization did not register on the live \
-                         instance; the durable request remains for reconciliation"
-                    );
-                }
-            }
-        });
+        if let Err(error) = parts.supervisor.retain(command) {
+            tracing::error!(
+                class = error.class(),
+                "dropped stream finalization was refused; its durable attempt remains for reconciliation"
+            );
+        }
     }
 }

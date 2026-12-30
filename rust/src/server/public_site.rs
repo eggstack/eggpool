@@ -32,12 +32,12 @@ use super::{
     },
 };
 use crate::{
+    public_offering::PublishedRead,
     public_site::{PublicSiteBranding, SITE_CSS},
     public_site_content::{
         EffectiveBranding, EffectivePage, PublicSitePage, PublicSiteState, appearance_overrides,
         body_paragraphs, default_page, effective_branding, effective_page, listed_plans,
-        read_markdown_page, read_markdown_page_summaries_on_connection, read_pages_on_connection,
-        read_state_on_connection,
+        read_markdown_page,
     },
     public_site_docs::{
         DOC_INDEX_SUMMARY, DOC_INDEX_TITLE, DOC_TOPICS, DocBlock, DocTopic, with_origin,
@@ -440,7 +440,7 @@ pub(in crate::server) async fn site_model(
     stamp_published_figures(stats.as_deref(), &mut validator);
     published.stamp_model(
         &model_id,
-        benchmark_rows(benchmark_group(&benchmarks, &model_id)),
+        benchmark_group(&benchmarks, &model_id),
         &mut validator,
     );
     conditional_public_html_response(
@@ -459,10 +459,11 @@ pub(in crate::server) async fn site_model(
     )
 }
 
-/// The fixed public comparison of the two busiest eligible week models.
+/// The fixed public comparison of two published models.
 ///
-/// The request has no pair extractor: query strings and fragments cannot
-/// select or alter either model.
+/// The only caller-controlled input is the bounded pair drawn from the
+/// published vocabulary; an absent, unknown, or repeated identifier falls
+/// back to the server's default pair and the pair is never reflected.
 pub(in crate::server) async fn site_model_compare(
     State(state): State<AppState>,
     uri: Uri,
@@ -782,26 +783,26 @@ pub(in crate::server) async fn site_sitemap(
         .state
         .as_ref()
         .is_some_and(|stored| stored.stats_enabled)
+        && !public_stats_read_admitted(&state, &headers, peer.as_ref())
     {
-        if !public_stats_read_admitted(&state, &headers, peer.as_ref()) {
-            let mut response = discovery_response(
-                "application/xml; charset=utf-8",
-                render_sitemap(&site, origin, &model_ids, include_comparison),
-            );
-            *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
-            return response;
+        let mut response = discovery_response(
+            "application/xml; charset=utf-8",
+            render_sitemap(&site, origin, &model_ids, include_comparison),
+        );
+        *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+        return response;
+    }
+    // The model family comes from the offering, not from the statistics
+    // switch: an instance whose operator withholds traffic figures still
+    // publishes its model pages, and the sitemap describes what is served.
+    match published_models(&state, site.currency_label(), PublishedRead::Sitemap).await {
+        Some(page) => {
+            let published = page.models;
+            include_comparison = published.published_model_ids.len() >= 2;
+            model_ids = published.published_model_ids;
         }
-        match published_models(&state, site.currency_label(), PublishedRead::Sitemap).await {
-            Some(page) => {
-                let published = page.models;
-                include_comparison = published.published_model_ids.len() >= 2;
-                model_ids = published.published_model_ids;
-            }
-            None => {
-                tracing::warn!(
-                    "public model offering read failed; model sitemap entries are omitted"
-                );
-            }
+        None => {
+            tracing::warn!("public model offering read failed; model sitemap entries are omitted");
         }
     }
     discovery_response(
@@ -837,7 +838,7 @@ struct PublishedModels {
     /// The published model ids, in the operator's order.
     published_model_ids: Vec<String>,
     /// The durable catalog rows, keyed by model id.
-    rows: BTreeMap<String, crate::db::repositories::CatalogModel>,
+    rows: BTreeMap<String, crate::db::CatalogModel>,
     /// The published rates, keyed by model id.
     rates: BTreeMap<String, crate::public_site_content::PublicRate>,
     /// The operator's author map.
@@ -927,26 +928,30 @@ impl PublishedModels {
         for model_id in &self.published_model_ids {
             let line = self.fact_line(model_id);
             validator.value("directory.model_id", &line.model_id);
+            validator.value("directory.display_name", &line.display_name);
+            validator.value("directory.author", &line.author);
             validator.value("directory.context", &line.context);
+            validator.value("directory.output", &line.output);
             validator.value("directory.price", &line.price);
         }
     }
 
-    /// Fold one model page's facts and its benchmark rows.
+    /// Fold one model page's facts and its benchmark group.
     fn stamp_model(
         &self,
         model_id: &str,
-        benchmarks: &[crate::public_stats::PublicBenchmark],
+        group: Option<&crate::public_stats::PublicModelBenchmarks>,
         validator: &mut PageValidator,
     ) {
         validator.value("model.model_id", model_id);
-        for fact in &self.model_facts(model_id, benchmarks) {
+        for fact in &self.model_facts(model_id, benchmark_rows(group)) {
             validator.value("fact.key", fact.key);
             validator.value("fact.label", fact.label);
+            validator.value("fact.class", fact.class.label());
             validator.value("fact.value", &fact.value);
             validator.flag("fact.known", fact.known);
         }
-        stamp_benchmarks(benchmarks, validator);
+        stamp_benchmarks(group, validator);
     }
 
     /// Fold the pair a comparison renders, with each side's own rows.
@@ -957,18 +962,26 @@ impl PublishedModels {
         benchmarks: &[crate::public_stats::PublicModelBenchmarks],
         validator: &mut PageValidator,
     ) {
+        // Both selects render one option per published model in the operator's
+        // order, so membership or order changes must invalidate the page even
+        // when the selected pair is unchanged.
+        for model_id in &self.published_model_ids {
+            validator.value("comparison.option", model_id);
+            validator.value("comparison.option_value", &percent_encode(model_id));
+        }
         for model_id in [first, second] {
             validator.value("comparison.model_id", model_id);
             let group = benchmark_group(benchmarks, model_id);
             for fact in &self.model_facts(model_id, benchmark_rows(group)) {
                 validator.value("fact.key", fact.key);
+                validator.value("fact.label", fact.label);
                 validator.value("fact.value", &fact.value);
                 validator.flag("fact.known", fact.known);
             }
         }
         for group in benchmarks {
             validator.value("comparison.group", &group.model_id);
-            stamp_benchmarks(&group.benchmarks, validator);
+            stamp_benchmarks(Some(group), validator);
         }
     }
 }
@@ -1021,9 +1034,19 @@ fn stamp_published_figures(
     }
 }
 
-/// Fold one model's third-party benchmark rows into a validator.
-fn stamp_benchmarks(rows: &[crate::public_stats::PublicBenchmark], validator: &mut PageValidator) {
-    for row in rows {
+/// Fold one model's benchmark visibility state and raw rows into a validator.
+fn stamp_benchmarks(
+    group: Option<&crate::public_stats::PublicModelBenchmarks>,
+    validator: &mut PageValidator,
+) {
+    validator.flag(
+        "benchmark.sources_hidden",
+        group.is_some_and(|group| group.sources_hidden),
+    );
+    let Some(group) = group else {
+        return;
+    };
+    for row in &group.benchmarks {
         validator.value("benchmark.name", &row.name);
         validator.value("benchmark.score", &row.score.to_bits().to_string());
         validator.value("benchmark.source", &row.source);
@@ -1041,29 +1064,6 @@ fn benchmark_rows(
     group.map_or(&[], |group| group.benchmarks.as_slice())
 }
 
-/// What a page asks the published-set read to include in its one acquisition.
-#[derive(Clone)]
-enum PublishedRead {
-    /// The directory: the published set and every published fact line.
-    Directory,
-    /// The sitemap: the published ids alone, with no catalog fact parsed.
-    Sitemap,
-    /// One model page: the set plus that model's own facts and benchmark rows.
-    Model(String),
-    /// The comparison page: the set, the resolved pair, and the pair's facts
-    /// and benchmark rows.
-    Comparison([Option<String>; 2]),
-}
-
-/// The benchmark rows a published-set acquisition read for the page.
-struct PublishedBenchmarkRead {
-    /// The raw benchmark inputs, parsed into the published projection after
-    /// the gate is released.
-    inputs: crate::public_stats::PublicBenchmarkInputs,
-    /// The comparison pair resolved against the published set.
-    pair: Option<(String, String)>,
-}
-
 /// One page's published-set inputs: the model facts and the benchmark rows
 /// the page renders, both from the same gate acquisition.
 struct PublishedPage {
@@ -1074,54 +1074,6 @@ struct PublishedPage {
     /// The resolved comparison pair, when the page asked for one.
     comparison_pair: Option<(String, String)>,
 }
-
-/// Read one page's benchmark rows on the published-set connection.
-///
-/// The rows are read inside the same gate acquisition as the published set,
-/// so a model or comparison page takes no extra acquisition for its
-/// benchmarks. The reader keeps the owner's bounded statement, fails closed
-/// into empty rows on a query error, and never queries for a model the
-/// operator does not publish. The list is the page's own bounded identifiers:
-/// one model or the comparison pair.
-fn read_published_benchmarks(
-    connection: &tokio_rusqlite::rusqlite::Connection,
-    read: &PublishedRead,
-    published_model_ids: &[String],
-    hidden_sources: &BTreeSet<String>,
-) -> Option<PublishedBenchmarkRead> {
-    match read {
-        PublishedRead::Directory | PublishedRead::Sitemap => None,
-        PublishedRead::Model(model_id) => {
-            if !published_model_ids
-                .iter()
-                .any(|published| published == model_id)
-            {
-                return None;
-            }
-            let model_ids = std::slice::from_ref(model_id);
-            let inputs = crate::public_stats::PublicBenchmarkInputs::new(model_ids, hidden_sources);
-            Some(PublishedBenchmarkRead {
-                inputs: crate::public_stats::read_public_benchmarks_on_connection(
-                    connection, inputs,
-                ),
-                pair: None,
-            })
-        }
-        PublishedRead::Comparison(requested) => {
-            let (first, second) = resolve_comparison_pair(published_model_ids, requested.clone())?;
-            let model_ids = vec![first.clone(), second.clone()];
-            let inputs =
-                crate::public_stats::PublicBenchmarkInputs::new(&model_ids, hidden_sources);
-            Some(PublishedBenchmarkRead {
-                inputs: crate::public_stats::read_public_benchmarks_on_connection(
-                    connection, inputs,
-                ),
-                pair: Some((first, second)),
-            })
-        }
-    }
-}
-
 /// The catalog rows a page parses for its rendered facts.
 ///
 /// The directory renders one fact line per published model, so it parses the
@@ -1177,50 +1129,23 @@ async fn published_models(
         .filter(|(_, override_config)| override_config.hide_benchmark_sources)
         .map(|(model_id, _)| model_id.clone())
         .collect::<BTreeSet<String>>();
-    let servable_for_read = servable.clone();
     let read_for_parse = read.clone();
-    // The stored inputs a page renders — the operator's declaration, the
-    // durable catalog rows, the active tariff's rates, and the page's own
-    // benchmark rows — are read inside one gate acquisition, and each owner
-    // keeps its own statement. The rates are never cached or precomputed:
-    // every request reads them again, so a tariff edit is live on the next
-    // request. The benchmark rows are only queried when every published-set
-    // input succeeded and the page names a published model or a resolvable
-    // pair, so a failed or unsupported page read keeps its existing fallback.
-    let (declared, rows, rates, benchmark_read) = state
-        .database
-        .call(move |connection| {
-            let declared = crate::public_offering::read_declared_on_connection(connection);
-            let rows = crate::catalog::read_catalog_models(connection);
-            let rates = crate::public_site_content::read_public_rates_on_connection(connection);
-            let benchmark_read = match (&declared, &rows, &rates) {
-                (Ok(declared_ids), Ok(_), Ok(_)) => {
-                    crate::public_offering::published_from_declared(
-                        declared_ids.clone(),
-                        &servable_for_read,
-                    )
-                    .ok()
-                    .and_then(|offering| {
-                        read_published_benchmarks(
-                            &*connection,
-                            &read,
-                            &offering.published_model_ids,
-                            &hidden_benchmark_sources,
-                        )
-                    })
-                }
-                _ => None,
-            };
-            Ok((declared, rows, rates, benchmark_read))
-        })
-        .await
-        .ok()?;
-    let offering =
-        crate::public_offering::published_from_declared(declared.ok()?, &servable).ok()?;
-    let (benchmarks, comparison_pair) = match benchmark_read {
-        Some(read) => (read.inputs.into_groups(), read.pair),
-        None => (Vec::new(), None),
-    };
+    // One typed operation preserves the shared acquisition for stored model
+    // inputs and fresh rates. Benchmark JSON parsing remains after the gate.
+    let inputs = crate::db::domains::public_read_models::published_page_inputs(
+        &state.database,
+        &servable,
+        read,
+        &hidden_benchmark_sources,
+    )
+    .await
+    .ok()?;
+    let declared = inputs.declared_model_ids?;
+    let rows = inputs.catalog_models?;
+    let rates = inputs.rates?;
+    let offering = crate::public_offering::published_from_declared(declared, &servable).ok()?;
+    let benchmarks = inputs.benchmarks.unwrap_or_default();
+    let comparison_pair = inputs.comparison_pair;
     let parse_ids = catalog_rows_to_parse(
         &read_for_parse,
         &offering.published_model_ids,
@@ -1240,12 +1165,10 @@ async fn published_models(
         }
     }
     let rows = rows
-        .ok()?
         .into_iter()
         .map(|row| (row.model_id.clone(), row))
-        .collect::<BTreeMap<String, crate::db::repositories::CatalogModel>>();
+        .collect::<BTreeMap<String, crate::db::CatalogModel>>();
     let rates = rates
-        .ok()?
         .into_iter()
         .map(|rate| (rate.model_id.clone(), rate))
         .collect::<BTreeMap<String, crate::public_site_content::PublicRate>>();
@@ -1275,7 +1198,7 @@ async fn published_models(
 /// stays absent, exactly as it does when the whole catalog were parsed, and a
 /// row with no durable row stays absent.
 fn parse_published_facts(
-    rows: &BTreeMap<String, crate::db::repositories::CatalogModel>,
+    rows: &BTreeMap<String, crate::db::CatalogModel>,
     model_ids: &[String],
 ) -> (
     BTreeMap<String, crate::catalog::ModelCapabilities>,
@@ -1305,6 +1228,7 @@ fn parse_published_facts(
 /// unknown, or repeated falls back to the server's default pair.
 fn requested_comparison_pair(uri: &Uri) -> [Option<String>; 2] {
     let mut requested: [Option<String>; 2] = [None, None];
+    let mut seen = [false; 2];
     let Some(query) = uri.query() else {
         return requested;
     };
@@ -1312,50 +1236,19 @@ fn requested_comparison_pair(uri: &Uri) -> [Option<String>; 2] {
         let Some((key, value)) = pair.split_once('=') else {
             continue;
         };
-        match key {
-            "model_a" => requested[0] = Some(percent_decode(value)),
-            "model_b" => requested[1] = Some(percent_decode(value)),
-            _ => {}
+        let index = match key {
+            "model_a" => 0,
+            "model_b" => 1,
+            _ => continue,
+        };
+        if seen[index] {
+            requested[index] = None;
+        } else {
+            seen[index] = true;
+            requested[index] = Some(percent_decode(value));
         }
     }
     requested
-}
-
-/// Resolve the comparison pair against the published vocabulary.
-///
-/// Each side resolves on its own: an absent, unknown, or repeated identifier
-/// resolves to the first published model that is not already chosen, in the
-/// operator's order. With two or more published models the rule always yields
-/// two distinct models.
-fn resolve_comparison_pair(
-    published: &[String],
-    requested: [Option<String>; 2],
-) -> Option<(String, String)> {
-    if published.len() < 2 {
-        return None;
-    }
-    let mut chosen: Vec<String> = Vec::with_capacity(2);
-    for candidate in requested {
-        let resolved = candidate
-            .as_deref()
-            .and_then(|candidate| published.iter().find(|id| id.as_str() == candidate))
-            .filter(|id| !chosen.iter().any(|chosen| chosen == *id))
-            .cloned()
-            .or_else(|| {
-                published
-                    .iter()
-                    .find(|id| !chosen.iter().any(|chosen| chosen == *id))
-                    .cloned()
-            });
-        if let Some(model_id) = resolved {
-            chosen.push(model_id);
-        }
-    }
-    if chosen.len() == 2 {
-        Some((chosen[0].clone(), chosen[1].clone()))
-    } else {
-        None
-    }
 }
 
 /// Percent-encode one value for a query string.
@@ -1372,19 +1265,23 @@ fn percent_encode(value: &str) -> String {
 }
 
 /// Decode one percent-encoded query value.
+///
+/// Operates on bytes only: a query value is caller-controlled arbitrary UTF-8,
+/// so a multibyte character beside a `%` escape must never make a string slice
+/// fall inside a character.
 fn percent_decode(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
         match bytes[index] {
-            b'%' if index + 3 <= bytes.len() => {
-                match u8::from_str_radix(&value[index + 1..index + 3], 16) {
-                    Ok(byte) => {
-                        decoded.push(byte);
+            b'%' if index + 2 < bytes.len() => {
+                match (hex_nibble(bytes[index + 1]), hex_nibble(bytes[index + 2])) {
+                    (Some(high), Some(low)) => {
+                        decoded.push((high << 4) | low);
                         index += 3;
                     }
-                    Err(_) => {
+                    _ => {
                         decoded.push(bytes[index]);
                         index += 1;
                     }
@@ -1403,18 +1300,36 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Build a model route from a trusted published identifier, encoding its
 /// UTF-8 bytes once as one path segment.
 fn model_page_path(model_id: &str) -> String {
-    let mut path = String::from(MODEL_DIRECTORY_PATH);
-    path.push('/');
+    let mut segment = String::new();
     for byte in model_id.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            path.push(char::from(byte));
+            segment.push(char::from(byte));
         } else {
-            path.push_str(&format!("%{byte:02X}"));
+            segment.push_str(&format!("%{byte:02X}"));
         }
     }
+    // The fixed comparison page owns the literal `compare` segment, so a
+    // published model with that identifier encodes its first byte. The router
+    // matches the raw segment and `Path` decodes it once back to the
+    // identifier, so the model page and the comparison page stay distinct.
+    if segment == "compare" {
+        segment.replace_range(..1, "%63");
+    }
+    let mut path = String::from(MODEL_DIRECTORY_PATH);
+    path.push('/');
+    path.push_str(&segment);
     path
 }
 
@@ -1750,6 +1665,18 @@ impl SiteContent {
     fn stamp_shell(&self, registration_available: bool, validator: &mut PageValidator) {
         validator.optional("origin", self.origin.as_deref());
         validator.flag("registration", registration_available);
+        // The shell renders the snapshot's logo and favicon URLs by digest, so
+        // the digest, media type, and absence of each slot are page inputs too.
+        validator.flag("snapshot.logo.present", self.snapshot.logo.is_some());
+        if let Some(asset) = self.snapshot.logo.as_ref() {
+            validator.value("snapshot.logo.digest", &asset.digest);
+            validator.value("snapshot.logo.media_type", asset.media_type);
+        }
+        validator.flag("snapshot.favicon.present", self.snapshot.favicon.is_some());
+        if let Some(asset) = self.snapshot.favicon.as_ref() {
+            validator.value("snapshot.favicon.digest", &asset.digest);
+            validator.value("snapshot.favicon.media_type", asset.media_type);
+        }
         let branding = &self.branding;
         for (label, value) in [
             ("brand_name", branding.brand_name.as_str()),
@@ -1859,26 +1786,15 @@ pub(super) async fn site_content(state: &AppState) -> Option<SiteContent> {
     // page set, and the operator's page rows — are read inside one gate
     // acquisition. Each owner keeps its own statement, so no SQL moves here,
     // and each piece keeps its own fallback and its own warning.
-    let (stored, pages, operator_pages) = match state
-        .database
-        .call(|connection| {
-            Ok((
-                read_state_on_connection(connection),
-                read_pages_on_connection(connection),
-                read_markdown_page_summaries_on_connection(connection),
-            ))
-        })
-        .await
-    {
-        Ok((stored, pages, operator_pages)) => (
-            stored.map_err(|_| ()),
-            pages.map_err(|_| ()),
-            operator_pages.map_err(|_| ()),
-        ),
-        // A gate that could not be acquired refused all three reads, so each
-        // piece reports its own failure and takes its own fallback.
-        Err(_) => (Err(()), Err(()), Err(())),
-    };
+    let (stored, pages, operator_pages) =
+        match crate::db::domains::public_site_content::read_shell(&state.database).await {
+            Ok(shell) => (
+                shell.state.ok_or(()),
+                shell.pages.ok_or(()),
+                shell.markdown_pages.ok_or(()),
+            ),
+            Err(_) => (Err(()), Err(()), Err(())),
+        };
     let stored = match stored {
         Ok(stored) => Some(stored),
         Err(()) => {
@@ -4123,7 +4039,7 @@ fn render_stats_sections(
         html.push_str(&render_period_geography(stats));
     }
     html.push_str(&render_period_leaderboard(stats, published));
-    html.push_str(&render_period_traffic(stats));
+    html.push_str(&render_period_traffic(stats, published));
     html.push_str(&render_period_models(stats, published));
     html.push_str(&render_period_benchmarks(stats, benchmarks));
     html.push_str(&render_stats_methodology());
@@ -4439,7 +4355,10 @@ fn render_period_geography(stats: &crate::public_stats::PublicPeriodStats) -> St
     html
 }
 
-fn render_period_traffic(stats: &crate::public_stats::PublicPeriodStats) -> String {
+fn render_period_traffic(
+    stats: &crate::public_stats::PublicPeriodStats,
+    published: Option<&PublishedModels>,
+) -> String {
     let series = stats
         .series
         .iter()
@@ -4481,7 +4400,7 @@ fn render_period_traffic(stats: &crate::public_stats::PublicPeriodStats) -> Stri
             bucket_lower,
             period_name(stats.period)
         );
-        match build_stats_chart(&series, metric, &aria_label, label, true) {
+        match build_stats_chart(&series, metric, &aria_label, label, true, published) {
             Some(chart) => {
                 html.push_str(&chart);
                 html.push_str(&render_aligned_table(
@@ -4490,6 +4409,7 @@ fn render_period_traffic(stats: &crate::public_stats::PublicPeriodStats) -> Stri
                     bucket,
                     bucket_lower,
                     label,
+                    published,
                 ));
             }
             None => html.push_str(&format!(
@@ -4783,6 +4703,7 @@ fn render_aligned_table(
     bucket_noun: &str,
     bucket_noun_lower: &str,
     label: fn(&str) -> String,
+    published: Option<&PublishedModels>,
 ) -> String {
     let mut buckets: Vec<&str> = Vec::new();
     for point in series {
@@ -4807,7 +4728,7 @@ fn render_aligned_table(
         html.push_str(&format!(
             r#"<th scope="col" class="site-aligned-col-{}">{}</th>"#,
             index,
-            html_escape(model)
+            html_escape(published_model_label(published, model))
         ));
     }
     if has_other {
@@ -4868,6 +4789,7 @@ fn build_stats_chart(
     aria_label: &str,
     label: fn(&str) -> String,
     interactive: bool,
+    published: Option<&PublishedModels>,
 ) -> Option<String> {
     let mut buckets: Vec<&str> = Vec::new();
     for point in series {
@@ -4965,7 +4887,7 @@ fn build_stats_chart(
             ));
             drawn += height;
             stack_top = stack_top.min(baseline - drawn);
-            breakdown.push(((*model).to_owned(), group_digits(value)));
+            breakdown.push((published_model_label(published, model), group_digits(value)));
         }
         let named_total: i64 = named
             .iter()
@@ -5020,7 +4942,7 @@ fn build_stats_chart(
         svg.push_str("</g>");
     }
     svg.push_str("</svg></div>");
-    svg.push_str(&render_chart_legend(&named, metric, series));
+    svg.push_str(&render_chart_legend(&named, metric, series, published));
     Some(svg)
 }
 
@@ -5119,6 +5041,7 @@ fn render_chart_legend(
     named: &[&str],
     metric: TrafficMetric,
     series: &[crate::public_stats::PublicSeriesPoint],
+    published: Option<&PublishedModels>,
 ) -> String {
     let mut legend = String::from(r#"<ul class="site-legend">"#);
     for (segment, model) in named.iter().enumerate() {
@@ -5131,7 +5054,7 @@ fn render_chart_legend(
             r#"<li class="site-legend-item-{}"><span class="site-swatch site-swatch-{}"></span><span class="site-legend-name">{}</span><span class="site-legend-value">{}</span></li>"#,
             segment,
             segment,
-            html_escape(model),
+            html_escape(published_model_label(published, model)),
             group_digits(total)
         ));
     }
@@ -5336,7 +5259,7 @@ fn insert_validator(headers: &mut HeaderMap, etag: HeaderValue) {
 /// strong one, and `*` matches whichever representation is current. Anything
 /// that is not one quoted tag is ignored rather than accepted, so a malformed
 /// header cannot force a stale `304`.
-fn if_none_match_matches(request: &HeaderMap, etag: &HeaderValue) -> bool {
+pub(in crate::server) fn if_none_match_matches(request: &HeaderMap, etag: &HeaderValue) -> bool {
     request
         .get_all(header::IF_NONE_MATCH)
         .iter()
@@ -5685,16 +5608,33 @@ mod tests {
 
     use super::{
         PageValidator, PublishedRead, benchmark_scalar, catalog_rows_to_parse, group_digits,
-        parse_published_facts, plan_limit_phrase, render_model_methodology,
+        parse_published_facts, percent_decode, plan_limit_phrase, render_model_methodology,
         render_stats_methodology,
     };
+
+    #[test]
+    fn percent_decoding_handles_arbitrary_query_values_without_panicking() {
+        assert_eq!(percent_decode("model-a"), "model-a");
+        assert_eq!(percent_decode("model-a%2Fprovider-a"), "model-a/provider-a");
+        assert_eq!(percent_decode("%2f%2F"), "//");
+        assert_eq!(percent_decode("a+b"), "a b");
+        assert_eq!(percent_decode("%aé"), "%aé");
+        assert_eq!(percent_decode("%éa"), "%éa");
+        assert_eq!(percent_decode("%41%"), "A%");
+        assert_eq!(percent_decode("%"), "%");
+        assert_eq!(percent_decode("%4"), "%4");
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_decode("%C3%A9"), "é");
+        assert_eq!(percent_decode("%FF"), "\u{fffd}");
+        assert_eq!(percent_decode("a%2"), "a%2");
+    }
 
     fn catalog_row(
         model_id: &str,
         capabilities: &str,
         source_metadata: &str,
-    ) -> crate::db::repositories::CatalogModel {
-        crate::db::repositories::CatalogModel {
+    ) -> crate::db::CatalogModel {
+        crate::db::CatalogModel {
             model_id: model_id.to_owned(),
             display_name: None,
             protocol: "openai".to_owned(),

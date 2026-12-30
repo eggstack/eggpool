@@ -29,13 +29,13 @@ profile = "local"
 `local` stays the default and changes nothing: no public route is mounted and
 `/v1` keeps its existing authentication. The two operator-public values are
 opt-in, and each starts only when its own prerequisites hold. `public-invited`
-requires at least one enabled attested account, one member-intake arm
+requires at least one enabled upstream account, one member-intake arm
 (`[registration].enabled` or `[registration].invitations_enabled`), the declared
 public origin (`[registration].base_url`), and a configured `[email]` section
 while verification is in effect or invitations are enabled. `public-paid`
-requires an attested account, a usable `[billing]` endpoint with a resolved
-secret, and the same declared public origin; it adds no intake requirement of
-its own. A missing item is refused, naming the configuration key, instead of
+requires an enabled upstream account, a usable `[billing]` endpoint with a
+resolved secret, and the same declared public origin; it adds no intake
+requirement of its own. A missing item is refused, naming the configuration key, instead of
 starting a half-configured instance. A public profile can never widen exposure
 by being mistyped: an unrecognised value is refused and lists the accepted ones.
 
@@ -65,45 +65,43 @@ cannot publish a profile that was never resolved. It is restart-required:
 profile decides which routes and prerequisites exist at startup.
 
 `eggpool check-config` prints the resolved profile as its first detail line. It also
-prints `Attested accounts: {attested} of {enabled}` so a `local` operator can see what would
+prints `Enabled accounts: {enabled} of {total}` so a `local` operator can see what would
 qualify before switching profiles. The line is a count: no account name, key, or environment
 value is echoed.
 
-### Upstream redistribution attestation
+### Upstream accounts and operator responsibility
 
-An operator-public profile requires at least one upstream account the operator has attested may
-be redistributed to people the operator did not create offline. The attestation is a per-account
-configuration fact, not a durable record: there is no timestamp, actor, or attestation history,
-and configuration is the authority.
-
-```toml
-[[providers.opencode-go.accounts]]
-name = "personal"
-redistribution_approved = true
-```
-
-The key is absent by default, and absence means *not approved*: the closed posture is the default.
-It is inert under `local`, which never requires an attestation and never filters an account
-because of it.
-
-Under an operator-public profile the key is a startup prerequisite. A configuration with no
-enabled attested account is refused with a message that names the profile and the exact
-configuration path:
-
-```
-deployment profile "public-invited" requires at least one enabled upstream account with `redistribution_approved = true` under `[[providers.<id>.accounts]]`
-```
+An operator-public profile requires at least one enabled upstream account under
+`[[providers.<id>.accounts]]`. That is a factual resource check: the runtime does
+not verify upstream terms, does not grant redistribution permission, and does not
+read an attestation. Confirming and maintaining the right to use each upstream
+account for the selected deployment is the operator's responsibility.
 
 An operator-public profile starts once its own prerequisites hold, and then it
-serves the public site and the member-intake arm it declared. The refusal never
-names an account, a key, or an environment value: it is a count-based statement
-about the configuration.
+serves the public site and the member-intake arm it declared. A configuration
+with no enabled upstream account is refused with a message that names the profile
+and the configuration path:
 
-When an operator-public profile does start, an account without the attestation is never offered as
-a routing candidate, and the exclusion is recorded as `redistribution_unattested`. That is an
-authorization decision, not a health signal: the account keeps its health, quota, and dashboard
-rows, and it is excluded before scoring rather than ranked lower. Flipping the key is
-restart-required, so a running instance keeps the eligible set it was published with.
+```
+deployment profile "public-invited" requires at least one enabled upstream account under `[[providers.<id>.accounts]]`
+```
+
+The refusal never names an account, a key, or an environment value: it is a
+count-based statement about the configuration.
+
+Enabled accounts are offered as routing candidates under their real fences:
+credentials, personal binding and grants, model policy, budgets, health, and
+quota. The account keeps its health, quota, and dashboard rows.
+
+#### Retired key: `redistribution_approved`
+
+The per-account `redistribution_approved` key is retired. During the 0.9.0
+tolerance release it is still accepted as a well-typed boolean, ignored, and
+never read; a malformed value is still a configuration error. Startup and
+`eggpool check-config` print one bounded, secret-free notice naming the key and
+the release in which it stops being accepted (0.9.1). In the following release
+the usual unknown-key rejection applies. Remove the key from your configuration;
+the example configuration no longer includes it.
 
 ### Capacity posture
 
@@ -163,6 +161,110 @@ in-flight request must not observe two postures.
 is sized for public traffic. It is not a measured capacity claim and it is not
 a service-level agreement; measuring what a posture actually carried is a
 separate milestone that needs representative hardware.
+
+#### Public-scale qualification boundary
+
+The non-shipping `scripts/qualification_public_scale.py` tool owns three
+separate qualification surfaces. `public-production` M009 executed its 51-cell
+SQLite-single, PostgreSQL-single, and PostgreSQL-multi matrix for finite and
+paced-stream workloads, including explicit failure scenarios, on the
+representative Linux host with a real PostgreSQL 16.16 service and the final
+corrected release binary; it is closed. Every cell passed disposition and every
+applicable correctness audit passed, but the raw load cells record measured
+PostgreSQL degradation and binding limits — including `500`/`503`/transport
+outcomes and pool waits near the configured acquire boundary at higher
+concurrency — so the matrix is not a zero-error capacity guarantee or a
+service-level agreement. A generated matrix alone is not a load run, and
+unmeasured cells remain `blocked` or `not_run` with metrics and correctness
+audits unset. The final raw results, binding limits, exact commands, and
+corrective references (M020 diagnostics/reproduction, M021 shared-SQL
+portability, M022 crash-reconciliation split release, and M023 shared
+coordination lock ordering) are in the
+[public-production M009 artifact](../artifacts/qualification/public-production-m009/README.md)
+and its closure record.
+
+`public-production` M019 owns the locally closable functional-only
+qualification and is closed. Its `--functional-only` mode renders every node's
+fixture to private temporary paths with unique loopback ports, runs the shipped
+config parser on each node, and for SQLite performs an HTTP health smoke. For a
+PostgreSQL topology it stops after parser validation unless the parent
+environment supplies a disposable local database through
+`EGGPOOL_QUALIFICATION_DATABASE_URL`; with that URL it starts a single node or
+two-node multi-mode deployment, waits for bounded HTTP health, and reaps every
+child. The database URL is never written into a report or log; without it the
+PostgreSQL smoke remains parser-only and blocked. Functional-only reports are
+labelled `evidence_class: functional_only` with `qualification_evidence: false`
+and keep all 51 matrix cells `not_run`. Functional-only mode is not capacity,
+latency, throughput, failover, reconciliation, or serving-envelope evidence, and
+neither mode changes the separate physical-SBC refusal. The retained M019
+functional evidence and commands are in the
+[public-production M019 artifact](../artifacts/qualification/public-production-m019/README.md).
+
+`public-production` M038 adds an additive, non-shipping `--capacity-audit`
+mode for current-HEAD cross-surface capacity qualification. It is mutually
+exclusive with `--functional-only`, `--run-matrix`, and
+`--m008-reproduction`, requires `--binary`, rejects `--cell`, `--fixture`,
+and `--topology`, and defaults to
+`artifacts/qualification/public-production-m038/capacity-audit.json` with
+report schema `qualification-public-production-capacity.v1`. The existing
+51-cell matrix contract, `qualification-public-scale.v1` reports, historical
+M009/M020 artifacts, default output paths, and `scripts/qualification_sbc.py`
+are unchanged.
+
+The capacity audit records six cross-surface scenarios through the shipped
+runtime and configuration path: admission fairness/raw-body/capacity-permit
+contention with node-lease loss; settlement and top-up delivery drain with
+leader failover inside the 60-second M034 lease bound; bounded operator and
+billing summary reads; public site/directory/model/comparison/statistics
+surfaces under load; login/registration/personal-token throttle bursts with
+unknown-user hashing and Argon2 saturation; and financial same-account and
+different-account concurrency, plan expiry/adjustment, payment replay, and
+ledger/balance-cache reconciliation. Representative mode also executes the
+existing 51-cell matrix against the supplied PostgreSQL endpoint for PostgreSQL
+cells. Every scenario carries machine-readable correctness audits; a failed
+audit marks the scenario `fail` and withholds its capacity fact. Every
+functional-only, blocked, failed, or unmeasured surface is listed explicitly
+in `unmeasured_surfaces`, and null or absent facts are never recorded as
+zero.
+
+Representative classification is derived automatically from observed facts,
+not a caller flag: a Linux host with `virtualization = none` and not
+containerized, a passing PostgreSQL service probe with a recorded version,
+`EGGPOOL_QUALIFICATION_DATABASE_URL` present in the environment, a clean
+40-hex repository commit, and a recorded binary SHA-256 and byte size. The
+report validator recomputes that classification and rejects a report whose
+declared class, evidence class, qualification flag, run status, or capacity fact
+does not match. Only that complete representative environment can produce
+`run_status: pass`, `evidence_class: qualification_evidence`, and
+`qualification_evidence: true`. A developer/virtualized host, missing
+PostgreSQL service, dirty working tree, or functional-only run is labelled
+`functional_only` or `qualification_failed` with
+`qualification_evidence: false`; functional runs use the local SQLite
+topology and withhold every capacity fact.
+
+Representative execution remains an operator step on required hardware with a
+live PostgreSQL service and the locked release binary:
+
+```bash
+ulimit -n 65535
+export EGGPOOL_QUALIFICATION_DATABASE_URL=...   # export privately; never echo or store the value
+python3 scripts/qualification_public_scale.py --capacity-audit \
+  --binary rust/target/release/eggpool \
+  --output artifacts/qualification/public-production-m038/capacity-audit-linux.json
+```
+
+Only the variable name `EGGPOOL_QUALIFICATION_DATABASE_URL` is recorded; its
+value is never written to a report or log. Child processes are supervised with
+bounded teardown; a cleanup or validation failure aborts the run without
+publishing a report, and a report cannot be written with a failed correctness
+gate. At this baseline no representative M038 report is retained and the plan
+remains blocked pending that operator execution. The audit adds no production
+code, schema, migration, configuration leaf, runtime or transport-ceiling
+change, provider fan-in, admission/rate default, cap/queue/refusal, or public
+figure; any measured limit that suggests such a change is routed to a separate
+accepted decision under the ADR-0039/ADR-0040 gate. Measured host/topology
+limits, residual degradation, and unmeasured surfaces will be recorded here
+only from the retained representative report.
 
 #### The declared-public scenario diagnostic
 
@@ -366,6 +468,371 @@ revoked session, an expired session, or a session unused for the shared
 The console's runtime page states how many rows the last tick retired, how old
 the oldest retained request is, and whether the tick stopped on a bound (its
 row target or the time budget) rather than on an empty eligible set.
+
+## PostgreSQL backend and multi-instance public serving
+
+`[database].backend = "postgres"` uses the shared persistence contract. Without
+`[cluster].mode = "multi"`, it serves one node and retains process-local
+coordination. Multi-instance serving is explicit: set `[cluster].mode = "multi"`
+on an operator-public deployment. Multi mode requires the PostgreSQL backend and
+the compiled `postgres` feature; a `--no-default-features` build rejects the
+setting with a typed error. Run equivalent EggPool processes behind an
+operator-owned load balancer against one shared PostgreSQL database. PostgreSQL
+never falls back to SQLite.
+
+```toml
+[database]
+backend = "postgres"
+url_env = "EGGPOOL_DATABASE_URL"
+pool_max_connections = 16
+```
+
+`url_env` names the environment variable holding the connection URL; the URL
+itself never belongs in `config.toml`, and `eggpool check-config` prints only
+the variable name and pool size. Put the URL in the service environment or its
+protected environment file. The pool is bounded to 1–64 connections (default
+8); a saturated pool, unreachable server, or five-second session lock wait fails
+closed with a typed error after at most five seconds. A PostgreSQL busy
+refusal (`DatabaseError::BackendBusy` from pool saturation, lock timeout
+`55P03`, query cancellation `57014`, or driver busy/serialization
+classification) on direct publication or finalization answers
+HTTP `503` with `Retry-After: 5` and the stable client code `service_busy`;
+`/api/stats/runtime` reports one coherent `database_pool` snapshot with
+`idle + in_use <= capacity`. SQLite busy and generic database errors are not
+this overload path and keep their existing status with no retry hint.
+PostgreSQL never falls back to SQLite and never creates a
+SQLite file. Migrations run at startup or with `eggpool migrate` under a
+PostgreSQL advisory lock. The frozen v87 baseline remains the PostgreSQL
+foundation; PostgreSQL-only v88 coordination tables, paired v89 security-event
+CHECK migration, paired PostgreSQL v90 payment-replay migration, and paired
+PostgreSQL v91 capacity-policy migration apply over it. SQLite migration
+`0090_capacity_policy.sql` advances the logical schema manifest to v90;
+PostgreSQL `091` is numbered independently and does not create a SQLite or
+logical schema v91. The migrator validates embedded
+checksums and refuses unknown/newer applied versions or migration-name
+mismatches, so a node does not serve against an unsupported schema. There is no
+automatic SQLite import or dual write, so switching backends starts from an
+empty PostgreSQL database and moves no data. The shared read SQL is portable
+to both backends: boolean aggregates use `SUM(CASE WHEN ... THEN 1 ELSE 0 END)`
+and nullable filter parameters carry `CAST(?N AS TEXT)`. The PostgreSQL CI job
+runs `postgres_read_compatibility` alongside the persistence-contract and
+concurrency suites, and `tests/tooling/test_postgres_sql_portability.py` guards
+both expression classes; this is a compatibility boundary, not a capacity
+claim.
+
+Every serving path uses the shared database startup preparation. The CLI
+`eggpool serve` opens and validates the configured database, applies and
+validates migrations, then binds its listener; coordination, leases, and
+background tasks start only after that prerequisite. Caller-owned listener
+helpers receive an already-open database and a listener that their caller has
+already bound; they run the same migration preparation before coordination,
+task setup, or serving, but cannot order that earlier caller bind. A database,
+schema, or migration failure aborts startup, with no SQLite fallback.
+
+The PostgreSQL client uses pure-Rust TLS (rustls with ring and the bundled
+WebPKI roots; no OpenSSL). A TCP server must present a certificate chaining to
+that root set; a private CA is not trusted by this build. TCP URLs must set
+`sslmode=require`: `sslmode=disable`, `sslmode=prefer`, and the driver's
+unspecified/default mode are refused before connecting, so TCP cannot silently
+fall back to plaintext. Only a local server reached over a Unix socket may use
+`sslmode=disable`.
+Create the database and its `public` schema ahead of time under a dedicated
+role; the runtime never creates a database or role. Run `eggpool migrate` as
+that owner before serving, or let the owner role apply the schema at first
+start, and restrict the runtime role to connect, schema usage, table DML, and
+the compatibility functions it calls. Certificate renewal, TLS termination,
+role passwords, and the database firewall are your responsibility.
+
+PostgreSQL backup, restore, and point-in-time recovery are operator-owned
+(`pg_dump`, base backups with WAL archiving, or your provider's snapshot/PITR
+tooling). Under PostgreSQL, `[backup]` and the SQLite maintenance settings
+are inert with one bounded startup notice; `eggpool backup`, `eggpool
+recover`, `eggpool vacuum`, `eggpool deploy backup-cron`, the checkpoint
+task, and automatic backups refuse or disable without opening or creating a
+SQLite file. The SQLite-only steps in this guide do not apply to a PostgreSQL
+instance; see the [Backup and Restore guide](backup-restore.md).
+
+### Multi-instance operations
+
+Each process uses the same database, but EggPool does not copy TOML, provider
+credentials, or `.env` values between nodes. Provision equivalent config and
+secret references (including `[server].api_key` / `api_key_env` and
+provider/account credentials) to every node with your deployment tooling. Put
+all nodes behind an operator-owned load balancer. Drain a node there before
+restart or rolling upgrade; active streams stay on the node that accepted them.
+
+Multi mode moves selected controls to fleet-wide PostgreSQL coordination:
+
+- `[admission_fairness]` admission buckets and requested-token rate buckets,
+  per-principal raw-body reservations, and registration, login, and personal-
+  token throttles are shared across nodes.
+- With `routing.local_quota_mode = "hard_cap"`, account hard-quota requests
+  reserve against shared durable usage and reservations using the existing
+  `AccountQuota` policy. The default `score_only` mode remains advisory.
+- The raw-body aggregate byte guard is process-local. Per-principal accounting
+  is shared when the declared-public per-principal policy applies; it is not a
+  fleet-wide aggregate memory cap.
+- Health backoff/quarantine and quota projections use shared revisions, but
+  each router keeps an in-memory scoring view. During admissions, revision
+  checks occur no more often than once every five seconds, and a full durable
+  refresh is forced when 30 seconds have elapsed; a failed refresh refuses the
+  admission rather than routing on stale state.
+
+In multi mode, with the operator-public profile, PostgreSQL backend, and the
+compiled `postgres` feature, the production router uses `SharedCoordination`
+to acquire a lease-backed shared permit set for a candidate. It does so after
+the local `routing-policy-capacity` M003 lease and probe check, and before the
+existing shared hard-quota reservation and upstream submission. Each applicable
+provider, provider-model, and account key is acquired all-or-nothing in
+canonical order; active shared usage counts only while the permit's node epoch
+matches a live node lease. Permits use database-time expiry (30 seconds) and
+are renewed every 10 seconds. A lost renewal fences new upstream attempts;
+already-admitted streams may drain under the bounded-overlap behavior.
+Release is best effort, with expiry and bounded cleanup as backstops, and a
+shared-capacity store or lease failure fails closed rather than falling back to
+local state. Single mode and SQLite retain their process-owned
+`CapacityRegistry` and execute no shared capacity SQL. This adds no runtime or
+transport-ceiling change. The coordination layer carries no strict monetary or
+authorization state; those continue through their existing transactional
+persistence paths.
+
+Coordination transactions remain PostgreSQL `SERIALIZABLE` and serialize
+through advisory locks. For each shared operation the connection normalizes its
+lock keys (sorted and deduplicated with exclusive dominating shared) and
+acquires them as session-level `pg_advisory_lock` or
+`pg_advisory_lock_shared` calls before `BEGIN` (public-production M023), so the
+serializable snapshot is taken after any lock wait instead of before it. Every
+non-node key stays exclusive; the node key is shared for hot operations and
+exclusive for renewal. Hot operations verify the node lease holder, epoch, and
+expiry read-only and never write the lease row. `renew_node_lease` is the sole
+writer of the node lease under the exclusive node lock: it extends the
+30-second database-time TTL on the ten-second due cadence, and bumps the
+fencing epoch with stale capacity/raw-body cleanup on restart. If renewal does
+not run within the TTL, shared coordination fails closed with the lease-lost
+classification rather than a request extending the lease; `consume_token_rate`
+is the documented point-in-time exception inside the READ COMMITTED publication
+transaction. In-transaction advisory locks remain reentrant defense for
+non-node keys; hot operations take no exclusive in-transaction node lock.
+Every pooled PostgreSQL session carries `lock_timeout = '5000ms'`, so advisory
+and row lock waits fail closed within five seconds. A lock timeout (`55P03`) or
+query cancellation (`57014`) classifies as the bounded PostgreSQL busy error;
+the blocking closure returns, the transaction rolls back, and the pool slot is
+released instead of staying parked on a stalled holder. The migration runner
+temporarily sets `lock_timeout = 0` for its fixed migration advisory lock and
+restores `'5000ms'` before returning the lease; a failed cleanup discards the
+lease. Session locks are released in reverse order with matching
+shared/exclusive unlock functions after commit or rollback and on drop;
+cancellation while waiting returns without committing and its pool slot is
+bounded by the same five-second wait, while a failed partial acquisition or
+unlock discards the pooled connection rather than returning a lock-bearing
+connection to another caller. Bounded serialization replay still applies to
+ordinary write conflicts. Each PostgreSQL physical connection owns a bounded 256-entry
+prepared-statement cache that is dropped with the connection, and identity
+lookup is lazy until `last_insert_rowid()` is read. Active coordination reads
+filter expired rows, and the 60-second bounded `prune_expired` pass (256-row
+batches per table; capacity removal count preserved) replaces per-request lease
+writes and broad expiry DELETEs. The shared coordination path is still a
+serialized database bottleneck under load; measured latency, error, and
+pool-wait limits are recorded in the qualification evidence and are not a
+capacity guarantee.
+
+Shared admission fairness and per-principal raw-body coordination use
+namespace-scoped hashed advisory locks rather than one global lock per path
+(M032). Independent principals and raw-body reservations therefore do not
+serialize behind a single lock, while an exact configured global admission
+limit still serializes its own global token bucket by contract. Creating a new
+tracked fairness or raw-body principal takes a narrow namespace gate so
+concurrent first-time principals cannot exceed `max_tracked_principals`;
+existing-principal operations do not take that gate. Every key is still
+pre-locked in sorted, deduplicated order before `BEGIN`, and lock names carry
+namespaces and hashes rather than principal identifiers or addresses. Limits,
+refusals, `Retry-After`, node-lease fencing, the five-second
+`lock_timeout`, fail-closed errors, and residual-lock cleanup are unchanged;
+no capacity claim is added.
+
+Shared authentication throttles and password hashing have bounded per-process
+and fleet-wide behavior:
+
+- In multi mode, account/IP login, registration, personal-token, and clear
+  operations use hashed, namespace-scoped advisory keys and the live node
+  lease; exact account/IP/registration/token limits, the 15-minute window,
+  bucket capacity, oldest-row eviction, typed verdicts, HTTP statuses,
+  `Retry-After`, CSRF, and cookie behavior stay unchanged. New or expired keys
+  take the narrow login-bucket or registration-bucket gate; existing active
+  keys do not. A database or lease failure refuses authentication closed and
+  never falls back to local throttle state. Single mode and SQLite keep the
+  process-local throttle.
+- Password hashing and verification share one code-owned semaphore sized from
+  available CPU parallelism, clamped to 2–8 workers. Reserving roughly 19 MiB
+  of Argon2 working memory per active worker bounds the hashing working set to
+  about 152 MiB at the ceiling; the budget is not a configuration leaf and has
+  no environment override. A request waits at most five seconds for a worker
+  and then receives the existing typed refusal rather than queueing unbounded
+  blocking work. The permit remains held by the blocking worker until Argon2
+  exits even if the request is cancelled, and other requests remain
+  serviceable while the budget is saturated.
+- These are bounded-concurrency controls, not a measured capacity envelope or
+  throughput guarantee; representative hardware and PostgreSQL qualification
+  measures actual saturation.
+
+PostgreSQL is a shared availability dependency. Use a highly available database
+and operator-managed backups/PITR. Apply the binary's schema before routing
+traffic to it (or allow its startup migration to do so under the advisory lock);
+a node with an unknown/newer schema or migration mismatch refuses startup. The
+startup coordination diagnostic logs only cluster mode, per-process node ID,
+backend, and schema version. A process restart creates a new node ID; the old
+node lease expires after 30 seconds of database time.
+
+Global background tasks run under one fenced leader lease per task kind. The
+production leader TTL is one code-owned 60-second value in the coordination
+owner, and the renewal cadence is derived from it as TTL/3 (20 seconds); neither
+is a configuration or environment leaf. While a callback runs, a separate
+renewal task renews the lease on that derived cadence, starting with the first
+renewal on the cadence rather than after an extra interval. Renewal failure
+notifies the callback path, aborts the active callback, and reports
+`leader_unavailable`; renewal tasks are aborted and awaited on every callback
+exit. Expiry and takeover are decided by database time: a follower cannot
+acquire before `expires_at <= now`, an expired holder cannot renew, release the
+new holder, or commit a `with_leader_fence` write, and exactly one eligible node
+acquires the next fencing epoch. Under a healthy database and running scheduler,
+a lost leader is therefore eligible for takeover after at most the 60-second
+lease window; failover is not bounded or promised during a database outage,
+partition, or host stall. A mixed-version fleet may temporarily carry different
+per-node TTLs during rollout because each caller supplies its own TTL, so upgrade
+all serving nodes together to observe the 60-second bound. The lease row,
+fencing fields, schema, task inventory, and strict money/auth transaction paths
+are unchanged; a shorter TTL adds roughly one renewal write per active global
+task every 20 seconds and makes no capacity claim.
+
+The PostgreSQL coordination checks in the runtime test suite use
+`EGGPOOL_TEST_POSTGRES_URL`; without it the fixture-backed cases return without
+connecting.
+
+### Concurrency caps and overflow
+
+Operators can cap concurrent upstream work for one provider, one
+provider-model pair, or one account on the routing policy page
+(`/routing/policy`, backed by `/admin/routing/capacity`). Each cap row
+carries `max_concurrent`, a bounded `queue_depth`, a `wait_budget_ms`, and
+an `enabled` flag; the admin form shows the upstream fact beside the row
+(provider in catalog, pair in catalog, account registered) and labels a
+disabled row or a zero cap as disabled. Every applicable key of a candidate
+intersects, an absent row inherits uncapped, and a more specific key never
+widens a broader one.
+
+The process-owned M003 admission path acquires every applicable local permit
+synchronously with the selection claim in canonical order (provider,
+provider-model, account), all-or-nothing. A request that cannot acquire every
+local key acquires no permit. A request that meets a full local cap holds no
+claim and no selection lock while it waits; it waits outside both for at most
+the smallest `wait_budget_ms` across its keys. A zero wait budget, zero queue
+depth, or full local queue overflows immediately: the blocked account is
+excluded for that attempt with `capacity_exhausted` or `capacity_queue_full`,
+and the coordinator selects another eligible candidate. Priority is tried
+highest first; a rank descends only after that rank has no capacity to admit
+or queue. A wait-budget expiry excludes the waiting account and reselects; a
+cancelled or disconnected waiter leaves no local permit and no queue entry.
+
+In multi mode, after that local lease and the probe check, the router requests
+one shared permit for each same applicable key before shared hard-quota
+reservation and upstream submission. The typed operation in
+`rust/src/db/domains/coordination.rs` locks keys in canonical order, checks the
+complete set against active usage joined to the current unexpired v88 node
+lease (`node_epoch = fencing_epoch`), and inserts all rows or none in one
+transaction. A shared full-cap result writes no permit, releases the local
+lease, records the existing `capacity_exhausted` exclusion, and reselects; a
+store or lease error returns the existing coordination-unavailable error
+without submission or a local fallback. No shared queue or new refusal is
+introduced. Permit renewal is epoch-fenced every 10 seconds against a
+30-second database-time TTL; release is idempotent best effort, and the
+existing cleanup removes at most a fixed batch of expired or lease-dead rows
+per prune pass. A lost node lease stops its old permits from counting, while
+already-admitted streams may drain under the bounded-overlap behavior.
+
+A locally queued request holds its generation lease while it waits, so the
+wait adds at most `wait_budget_ms` to that generation's retirement; the local
+capacity registry is process-owned and shared across generation swaps, so
+waiters drain under the cap they admitted with.
+
+`GET /api/status` and `eggpool runtime-status --json` report the process-local
+M003 registry view per configured key: active permits, the observed maximum
+against the cap, queued waiters, the wait distribution (≤10 ms, ≤100 ms,
+≤1 s, and >1 s), and the overflow count. Shared permits add no metrics shape.
+
+In single mode, caps remain process-owned and bound one serving process.
+Multi-mode permits enforce the same configured cap set across nodes, subject
+to the bounded overlap when a node lease is lost; an expired or mismatched
+lease stops its permits from counting. The process-local registry metrics and
+queue stay unchanged, and no adaptive cap learning exists in this release.
+
+### Scaling and overload guidance
+
+These are operating boundaries, not a capacity SLA and not a zero-error
+guarantee.
+
+- **Runtime and transport ceilings are unchanged.** One `eggpool serve`
+  process runs on Tokio's `current_thread` runtime; EggServe admits at most
+  1,024 downstream connections and 1,024 in-flight requests. Those are
+  ADR-0039/ADR-0040-gated capacity facts: changing them requires comparable
+  evidence and an accepted ADR. This release adds no shared capacity queue,
+  client retry loop, or new scheduler.
+- **Scale out with multi-instance topology, not one larger process.** Run
+  equivalent nodes behind operator-owned ingress against one shared PostgreSQL
+  database with HA and operator-managed backups/PITR. PostgreSQL is a shared
+  availability dependency. Single-node PostgreSQL and SQLite serve one process;
+  SQLite's single gate is local-scope only and is not a public multi-instance
+  backend.
+- **PostgreSQL pool and overload.** `[database].pool_max_connections` is 1–64
+  (default 8) with a five-second acquire timeout; `/api/stats/runtime` reports
+  one coherent `database_pool` snapshot (`idle + in_use <= capacity`,
+  acquire/wait counters). A saturated pool, five-second session lock timeout
+  (`55P03`), query cancellation (`57014`), or driver busy/serialization
+  classification surfaces `DatabaseError::BackendBusy`; on direct publication
+  or finite/stream finalization paths it answers HTTP `503` with
+  `Retry-After: 5` and the stable client code `service_busy`, with no
+  database operation, DSN, SQLSTATE, or raw error detail in the body. Generic
+  database failures, injected faults, SQLite busy, and
+  `PublicationError::Compensation` stay on their existing non-overload status
+  with no retry hint. `Retry-After` is advisory; a retry is not guaranteed and
+  the server performs no internal retry. The migration runner is the documented
+  exception: it lifts the session lock wait for its fixed advisory lock and
+  restores the five-second setting before returning the lease. Authentication,
+  authorization, budget,
+  quota, routing, and settlement boundaries are unchanged; a lost coordination
+  lease or database outage keeps the existing coordination-unavailable `503`.
+- **Provider fan-in is a prerequisite, not node multiplication.** A declared
+  `public` posture requires at least 64 live physical upstream connections
+  reachable through one enabled provider: enabled accounts without a proxy
+  share that provider's direct client, and each proxied account gets its own
+  pool of `providers.<id>.max_connections`. Adding nodes does not multiply a
+  provider's physical upstream capacity; raise the provider pool size or give
+  accounts proxied pools instead. This is configuration validation arithmetic,
+  not an available-pool measurement or throughput figure.
+- **Finalization supervisor.** The retained finalization supervisor admits 256
+  jobs; above capacity, accepted completions wait losslessly for a released
+  slot rather than being dropped or refused. A busy finalization that surfaces
+  before response handoff (compact or finite completion) returns the same
+  overload `503` with `Retry-After: 5`; a stream completion after response
+  headers are sent is already fixed and only logs its typed failure, leaving
+  the durable row for reconciliation.
+- **Raw-body and admission posture.** A declared `public` posture bounds
+  retained request bytes to 512 MiB aggregate and 64 MiB per principal
+  (`local`/`inherit` keep `min(max(64 MiB, server.max_request_body_bytes),
+  256 MiB)` aggregate with no per-user share). The raw-body aggregate guard is
+  process-local; per-principal accounting is shared in multi mode. A declared
+  `public` posture also requires at least one declared short-window admission
+  rate and fills the unset half with code-owned defaults (120 requests/minute
+  per principal, 180000 requests/minute global). These are code-owned design
+  boundaries, not measured RSS or concurrency guarantees.
+- **Measured M009 facts and this release's claim.** M009 executed all 51 cells
+  and every applicable correctness audit passed, but the raw load cells record
+  PostgreSQL single-instance `500` responses (460/450 in the 1,024-client
+  cells) with pool waits up to 5,002 ms, and multi-instance residual
+  `500`/`503` and transport outcomes with pool waits at lower concurrency.
+  That is measured degradation, not a zero-error envelope. M025 removes
+  avoidable per-request database work inside the same ADR-gated ceilings, and
+  M026 makes PostgreSQL pool saturation distinguishable and retryable; neither
+  changes the ceilings, pool range, timeout, or a capacity threshold.
 
 ## Public site
 
@@ -681,8 +1148,8 @@ no score, and the panel says that the sources are hidden rather than showing a z
 
 `/site/models/compare` compares two published models. The page carries two bounded selects over
 the published vocabulary: the visitor chooses the pair, and the default pair is the first two
-published models in the operator's order. A pair naming a model the instance does not publish
-falls back to the default and is never reflected into the page. The comparison's only
+published models in the operator's order. A pair naming a model the instance does not publish,
+or a repeated query key, falls back to the default and is never reflected into the page. The comparison's only
 caller-controlled input is that bounded pair, and the canonical is the unfiltered path, so a
 selected pair never becomes a separately indexed address. Each compared benchmark row names the
 model it belongs to, because the two models may publish the same benchmark. The page runs no
@@ -910,7 +1377,7 @@ delivery leaves no usable link behind.
 ## Billing settlement
 
 `public-paid` is the only profile that produces a charge. It starts when its
-declarations hold: an attested upstream account and a resolved `[billing]`
+declarations hold: an enabled upstream account and a resolved `[billing]`
 endpoint with a resolved bearer credential. A missing item is refused at
 start-up with a diagnostic naming the configuration path, never the secret.
 
@@ -934,7 +1401,7 @@ profile is the switch.
 | `endpoint` | Absolute URL. `https`, or `http` only for a loopback host. No userinfo, no query, no fragment. At most 2048 bytes. |
 | `token`, `token_env` | Exactly one. The bearer credential, held as a configuration secret. |
 | `timeout_s` | 1-60 seconds per attempt. |
-| `batch_size` | 1-128 records attempted per delivery pass. |
+| `batch_size` | 1-128 records per due settlement page; one tick drains multiple bounded pages. |
 
 Every key is restart-required: the client is built with the published runtime
 generation.
@@ -997,18 +1464,32 @@ because repeating a request the receiver rejected as malformed or unauthorized
 only hides a misconfiguration. Those four numbers are fixed, not configuration.
 
 **It never touches a request.** Delivery runs outside every request, publication,
-and finalization transaction. An unreachable endpoint never delays or fails a
-request; the durable local row is the boundary of record and the network is a
-courier. The backlog survives a restart, and a failed record is visible on
+and finalization transaction. Inside the single fenced `billing_delivery` tick,
+settlement and top-up duties drain bounded due pages with code-owned limits:
+settlement sends at most 8 rows concurrently and drains at most 8 pages per
+duty, top-up sends at most 4 rows concurrently from 16-row pages and drains at
+most 8 pages, and each duty has its own bounded share of the tick. A deadline
+stops new sends and leaves ambiguous rows pending for idempotent retry; these
+fixed bounds are not configuration and publish no throughput guarantee. An
+unreachable endpoint never delays or fails a request; the durable local row is
+the boundary of record and the network is a courier. The backlog survives a restart, and a failed record is visible on
 `/admin/billing` with a manual retry that reuses the original id and body and
 writes one audit row.
 
 **Reconciling.** `eggpool settlements export` writes the records and their
-delivery facts as JSON lines, and `/admin/billing` shows the pending, delivered,
-failed, and unbillable counts. `eggpool status` prints one secret-free billing
-line. Reconciliation is one-way by design: EggPool can state what it sent and
-what the receiver acknowledged, not what the receiver stored, and contract 1
-offers no query API that would pretend otherwise.
+delivery facts as JSON lines. `/admin/billing` shows the pending, delivered,
+failed, and unbillable counts and the bounded reconciliation findings from a
+derived diagnostic snapshot that the fenced background leader refreshes in
+bounded pages; the page labels an unavailable, not-yet-computed, in-progress,
+or stale summary explicitly and never shows an unknown count as zero. A
+completed snapshot is fresh for five minutes; `/api/status` publishes
+`billing.pending` and `billing.failed` only from a fresh complete snapshot with
+no refresh active and otherwise reports `null`, keeping the object's keys
+unchanged. The diagnostic snapshot never repairs a discrepancy or decides a
+money outcome. `eggpool status` prints one secret-free billing line.
+Reconciliation is one-way by design: EggPool can state what it sent and what
+the receiver acknowledged, not what the receiver stored, and contract 1 offers
+no query API that would pretend otherwise.
 
 **What you own.** The endpoint, its credential, its storage, its idempotent
 receiver, and every tax, invoice, refund, and proration duty. EggPool stores no
@@ -1049,7 +1530,9 @@ credential, runs no processor SDK, and serves no card form: the browser leaves
 for your checkout URL, and money becomes balance only when your service
 confirms the credit on `POST /payments/credit`. A redirect is never evidence of
 payment. [The payment boundary](payment-boundary.md) is the contract your
-service implements; the summary is here.
+service implements; the summary is here. The [operator qualification
+procedure](payment-boundary.md#operator-qualification-procedure) records the
+sanitized evidence a live run collects.
 
 | Key | Bound |
 |---|---|
@@ -1079,7 +1562,10 @@ are unmounted when accounting is off.
 **Operator surface.** `/admin/billing` adds both balances per account, a
 reconciliation view that reports drift and repairs nothing, the grant form, the
 adjustment form, the payment-boundary summary, and the pending and failed
-top-up rows. `POST /admin/billing/grant` opens a plan period, bounded to
+top-up rows. The page reads its summary, findings (capped at 16 with an
+explicit truncation note), settlements (200), and balances (200) through
+bounded reads instead of full-history scans, and labels unknown, in-progress,
+or stale diagnostic state explicitly. `POST /admin/billing/grant` opens a plan period, bounded to
 100,000 dollars of frozen quota; `POST /admin/billing/adjustment` posts one
 audited credit or debit bounded to 10,000 dollars and refuses a debit that
 would take a bucket below zero; `POST /admin/billing/topup/reenable` clears a
@@ -1088,10 +1574,12 @@ top-up failure and requires current consent.
 **Automatic top-up.** A member with consent may ask for a top-up when the
 prepaid bucket falls to the threshold. One threshold crossing raises one
 request, delivered to `topup_url` under the same fixed retry policy as
-settlement delivery: capped backoff from 30 seconds to 24 hours, at most 10
-attempts, then failed. A terminal failure or an exhausted retry budget disables
-auto top-up for that account instead of asking again. Delivery is not a credit:
-the credit arrives only when your service confirms the payment.
+settlement delivery and the same bounded concurrent multi-page drain (16-row
+pages, at most 4 sends in flight, at most 8 pages within its duty share): capped
+backoff from 30 seconds to 24 hours, at most 10 attempts, then failed. A terminal
+failure or an exhausted retry budget disables auto top-up once for that account
+instead of asking again. Delivery is not a credit: the credit arrives only when
+your service confirms the payment.
 
 **Reverting.** Set `allowance_accounting = false`, remove `[payments]`, and
 restart. No balance is consulted, no `402` is reachable, the credit route
@@ -1126,8 +1614,9 @@ already used by budget holds; a declared ceiling without that proof is refused.
 All three ceiling refusals return HTTP 429. The minute and second buckets reset
 on process restart; concurrency uses durable reservations. These are admission
 decisions, not provider-capacity tiers: refusals do not mark a provider
-unhealthy. There is no per-model downstream tier; upstream provider capacity is
-separate and remains unimplemented (`routing-policy-capacity M003`).
+unhealthy. There is no per-model downstream tier; upstream provider capacity is a
+separate, process-owned concurrency layer (see "Concurrency caps and
+overflow") and is not a rate ceiling.
 
 ### Operator-public member default rate tier
 
@@ -2032,6 +2521,11 @@ The output covers:
   counters, and configured capacity/retry-age limits. `null` means the server
   has no active production generation supervisor (for example during partial
   startup).
+- **PostgreSQL pool**: the bounded `database_pool` snapshot reports capacity,
+  in-use and idle connections, acquire count, and wait count/total/maximum
+  milliseconds. `null` means the backend is SQLite or the build has no
+  `postgres` feature; the counters are process-local observations and never
+  influence pool acquisition or admission.
 - **Generation retirement ownership**: `runtime_manager.finalization_ownership`
   reports the active generation, retiring-generation count, total terminal
   references, oldest retiring age, and bounded blocked/failure facts. A live
@@ -2235,9 +2729,13 @@ explicit terminal owner completes.
 
 A process restart is a definitive boundary: any request that was still
 `pending` in the previous process is repaired by startup crash reconciliation,
-and its active reservations are released, regardless of how recently it was
-created. Check the startup log for the crash-recovery summary after a crash or
-forced restart.
+and its active reservations, active user/instance budget holds, and active
+billing reservation splits are released, regardless of how recently it was
+created. Split release posts no ledger entry and moves no cached balance, and a
+leftover active split on an already-interrupted request is released on a later
+bounded pass. Check the startup log for the crash-recovery summary after a
+crash or forced restart; the runtime diagnostics `startup_recovery` object
+reports the scalar `billing_splits_released` count.
 
 The shipped systemd unit uses `Restart=on-failure`, so a worker that exits
 after an indeterminate SQLite state is restarted automatically. The restart

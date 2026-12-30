@@ -32,23 +32,24 @@ use auth::{
     account_page, login_page, login_submit, logout_submit, member_landing_page, password_change,
 };
 use dashboard::{
-    accounts_page, add_member_upstream, adjust_account_balance, assign_user_plan,
-    assign_user_profile, audit_export, audit_page, bandwidth_page, billing_page, cache_page,
-    create_invitation, create_personal_token, create_profile, create_user, delete_profile,
-    events_page, grouped_timeseries_api, invitations_page, issue_admin_token, latency_page,
-    model_detail_page, models_page, my_account_page, my_models_page, overview, pings_page,
-    plans_page, profiles_page, registration_page, reliability_page, remove_instance_budget,
-    remove_member_upstream, remove_profile_rule, remove_routing_metadata,
-    remove_routing_model_policy, remove_upstream_account, remove_user_override,
-    reset_user_password, retry_billing_settlement, revoke_invitation, revoke_personal_token,
-    revoke_user_tokens, routing_page, routing_policy_page, runtime_page, set_billing_tariff,
-    set_default_member_profile, set_instance_budget, set_prepaid_profile, set_profile_preference,
-    set_profile_rule, set_registration_settings, set_routing_metadata, set_routing_mode,
-    set_routing_model_policy, set_upstream_default, set_upstream_grant, set_user_budget,
-    set_user_override, set_user_state, static_chart_js, static_css, static_favicon, static_js,
-    stats_cache_observability, stats_cache_stability, stats_request_segmentation,
-    stats_request_shaping, stats_transcoding, summary, sync_accounts, theme_css, timeseries_api,
-    timeseries_page, traces_page, unassign_user_plan, update_profile, usage_page, users_page,
+    accounts_page, add_member_upstream, add_upstream_account, adjust_account_balance,
+    assign_user_plan, assign_user_profile, audit_export, audit_page, bandwidth_page, billing_page,
+    cache_page, create_invitation, create_personal_token, create_profile, create_user,
+    delete_profile, events_page, grouped_timeseries_api, invitations_page, issue_admin_token,
+    latency_page, model_detail_page, models_page, my_account_page, my_models_page, overview,
+    pings_page, plans_page, profiles_page, registration_page, reliability_page,
+    remove_instance_budget, remove_member_upstream, remove_profile_rule, remove_routing_capacity,
+    remove_routing_metadata, remove_routing_model_policy, remove_upstream_account,
+    remove_user_override, reset_user_password, retry_billing_settlement, revoke_invitation,
+    revoke_personal_token, revoke_user_tokens, routing_page, routing_policy_page, runtime_page,
+    set_billing_tariff, set_default_member_profile, set_instance_budget, set_prepaid_profile,
+    set_profile_preference, set_profile_rule, set_registration_settings, set_routing_capacity,
+    set_routing_metadata, set_routing_mode, set_routing_model_policy, set_upstream_default,
+    set_upstream_grant, set_user_budget, set_user_override, set_user_state, static_chart_js,
+    static_css, static_favicon, static_js, stats_cache_observability, stats_cache_stability,
+    stats_request_segmentation, stats_request_shaping, stats_transcoding, summary, sync_accounts,
+    theme_css, timeseries_api, timeseries_page, traces_page, unassign_user_plan, update_profile,
+    usage_page, users_page,
 };
 use dashboard::{
     create_plan, offering_page, preview_markdown_page, remove_markdown_page, save_markdown_page,
@@ -70,14 +71,19 @@ use member_surface::{
 };
 use middleware::{
     admit_inference_body, authenticate, is_loopback_host, map_generation_error,
-    validate_server_access, validate_server_key,
+    validate_server_access, validate_server_access_near, validate_server_key,
+    validate_server_key_near,
 };
 use payments::credit_grant;
 
 /// Loud startup warning while a legacy loopback instance remains keyless.
-fn warn_if_unauthenticated_loopback(config: &Config, access_state: &str) {
+fn warn_if_unauthenticated_loopback(
+    config: &Config,
+    access_state: &str,
+    config_path: Option<&std::path::Path>,
+) {
     if access_state == "legacy_unmigrated"
-        && config.resolved_server_api_key().is_none()
+        && config.resolved_server_api_key_near(config_path).is_none()
         && is_loopback_host(&config.server.host)
     {
         tracing::warn!(
@@ -245,6 +251,8 @@ pub enum ServerError {
     Process(#[from] crate::operations::process::ProcessError),
     #[error("cannot bind listener: {detail}")]
     StartupConflict { detail: String },
+    #[error("shared coordination startup failed: {detail}")]
+    Cluster { detail: String },
 }
 
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -460,7 +468,8 @@ pub struct ServerRuntimeHandle {
 
 impl ServerRuntime {
     pub fn new(process: ProcessRuntime, manager: Arc<RuntimeManager>, config: Config) -> Self {
-        let server_state = ServerState::from_config(&config, process.database());
+        let server_state =
+            ServerState::from_config_near(&config, process.database(), process.config_path());
         Self {
             inner: Arc::new(ServerRuntimeInner {
                 process,
@@ -526,6 +535,7 @@ impl ServerRuntime {
             body_tasks: self.inner.body_tasks.clone(),
             admission_fairness: crate::request::AdmissionFairnessLimiter::default(),
             token_rate: crate::request::TokenRateLimiter::default(),
+            coordination: self.inner.process.coordination(),
         });
         let runtime_config =
             eggserve_runtime_config().map_err(|error| ServerError::EggServe(Box::new(error)))?;
@@ -723,6 +733,15 @@ async fn close_runtime_resources_until(
     if forced {
         inner.body_tasks.abort_all();
     }
+    // Body tasks drain after the first flush and can record late streaming
+    // usage into the coalescer buffer. Flush once more within the same
+    // shutdown deadline, before the runtime and database close, so that late
+    // buffered usage is persisted rather than stranded in process memory.
+    let _ = tokio::time::timeout(
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+        inner.process.flush_metrics(),
+    )
+    .await;
     let manager_report = inner
         .manager
         .close_for_shutdown(
@@ -823,6 +842,8 @@ pub struct ServerState {
     /// read here from the same validated configuration the generation was
     /// built from.
     deployment_profile: DeploymentProfile,
+    /// Validated, process-fixed cluster mode used by mutation adapters.
+    cluster_mode: crate::config::ClusterMode,
     dashboard_enabled: bool,
     dashboard_public: bool,
     dashboard_theme: String,
@@ -869,6 +890,11 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    /// The cluster mode projected from the process-validated configuration.
+    pub(crate) fn cluster_mode(&self) -> crate::config::ClusterMode {
+        self.cluster_mode
+    }
+
     /// The registration surface, if this instance serves one.
     pub(crate) fn registration(
         &self,
@@ -916,17 +942,25 @@ impl ServerState {
     /// handler share one answer. Every leaf it reads is restart-required, so
     /// the value cannot go stale under a running process.
     fn from_config(config: &Config, database: db::Database) -> Self {
+        Self::from_config_near(config, database, None)
+    }
+
+    fn from_config_near(
+        config: &Config,
+        database: db::Database,
+        config_path: Option<&std::path::Path>,
+    ) -> Self {
         let public_profile = config.deployment_profile().is_operator_public();
         let registration_enabled = public_profile && config.registration.is_enabled();
         let invitations_enabled = public_profile && config.registration.is_inviting();
         let self_service = if public_profile && config.registration.has_intake() {
-            let (mailer, email_error) = crate::email::build_mailer(&config.email);
+            let (mailer, email_error) = crate::email::build_mailer_near(&config.email, config_path);
             if let Some(error) = email_error {
                 // One secret-free diagnostic: the category carries no host,
                 // address, body, or credential.
                 tracing::warn!(category = %error, "email configuration was not usable");
             }
-            let summary = crate::email::EmailSettings::from_config(&config.email)
+            let summary = crate::email::EmailSettings::from_config_near(&config.email, config_path)
                 .ok()
                 .flatten()
                 .map(|settings| settings.describe());
@@ -957,8 +991,9 @@ impl ServerState {
             usable.then(|| declared.to_owned())
         };
         Self {
-            api_key: config.resolved_server_api_key(),
+            api_key: config.resolved_server_api_key_near(config_path),
             deployment_profile: config.deployment_profile(),
+            cluster_mode: config.resolved_cluster_mode(),
             dashboard_enabled: config.dashboard.enabled,
             dashboard_public: config.dashboard.public,
             dashboard_theme: config.dashboard.theme.clone(),
@@ -989,6 +1024,7 @@ pub struct AppState {
     body_tasks: BodyTaskTracker,
     admission_fairness: crate::request::AdmissionFairnessLimiter,
     token_rate: crate::request::TokenRateLimiter,
+    coordination: Option<Arc<crate::coordination::SharedCoordination>>,
 }
 
 impl AppState {
@@ -1028,6 +1064,7 @@ impl AppState {
             body_tasks: BodyTaskTracker::new(),
             admission_fairness: crate::request::AdmissionFairnessLimiter::default(),
             token_rate: crate::request::TokenRateLimiter::default(),
+            coordination: None,
         }
     }
 
@@ -1058,6 +1095,7 @@ impl AppState {
             body_tasks: BodyTaskTracker::new(),
             admission_fairness: crate::request::AdmissionFairnessLimiter::default(),
             token_rate: crate::request::TokenRateLimiter::default(),
+            coordination: None,
         }
     }
 }
@@ -1096,6 +1134,51 @@ pub async fn run(config: Config) -> Result<(), ServerError> {
     run_with_digest(config, "runtime-config".to_owned(), None).await
 }
 
+/// Apply the canonical startup schema before any entry point can construct
+/// process/coordination state or begin serving. Keep fresh-database marking
+/// here so every entry path uses the same migration result and rule.
+async fn prepare_startup_database(database: &db::Database) -> Result<String, ServerError> {
+    let migration_state = match db::MigrationRunner::new(database).run().await {
+        Ok(state) => state,
+        Err(error) => {
+            let _ = database.close().await;
+            return Err(error.into());
+        }
+    };
+    if migration_state.applied_this_run.len() == db::MigrationRunner::migrations().len()
+        && let Err(error) = crate::identity::mark_fresh_uninitialized(database).await
+    {
+        let _ = database.close().await;
+        return Err(error.into());
+    }
+    match crate::identity::access_state(database).await {
+        Ok(access_state) => Ok(access_state),
+        Err(error) => {
+            let _ = database.close().await;
+            Err(error.into())
+        }
+    }
+}
+
+/// Build the database configuration for server startup.
+///
+/// SQLite needs its parent directory prepared before opening; under
+/// PostgreSQL `[database].path` is inert, so startup must not create or
+/// inspect it.
+fn startup_database_config(
+    config: &Config,
+    config_path: Option<&Path>,
+) -> Result<db::DatabaseConfig, ServerError> {
+    let mut database_config = db::DatabaseConfig::from_config_near(&config.database, config_path);
+    let database_path = Config::runtime_path(&config.database.path);
+    if config.database.backend == crate::config::DatabaseBackend::Sqlite {
+        crate::operations::paths::ensure_parent_dir(&database_path)
+            .map_err(crate::operations::process::ProcessError::Path)?;
+    }
+    database_config.path = database_path.to_string_lossy().into_owned();
+    Ok(database_config)
+}
+
 /// Start the server through the R002 process/generation factory.  The normal
 /// CLI supplies the file digest and path; the compatibility wrapper above is
 /// used by direct Rust callers that already hold an in-memory config.
@@ -1104,7 +1187,7 @@ pub async fn run_with_digest(
     content_digest: String,
     config_path: Option<std::path::PathBuf>,
 ) -> Result<(), ServerError> {
-    validate_server_key(&config)?;
+    validate_server_key_near(&config, config_path.as_deref())?;
     ensure_start_state(&config).await?;
     if config.server.threads != 1 {
         tracing::warn!(
@@ -1113,36 +1196,29 @@ pub async fn run_with_digest(
         );
     }
     let address = format!("{}:{}", config.server.host, config.server.port);
-    let listener = TcpListener::bind(&address).await?;
 
-    let mut database_config = db::DatabaseConfig::from(&config.database);
-    let database_path = Config::runtime_path(&config.database.path);
-    crate::operations::paths::ensure_parent_dir(&database_path)
-        .map_err(crate::operations::process::ProcessError::Path)?;
-    database_config.path = database_path.to_string_lossy().into_owned();
+    let database_config = startup_database_config(&config, config_path.as_deref())?;
     let database = db::Database::open(database_config).await?;
-    let migration_state = match db::MigrationRunner::new(&database).run().await {
-        Ok(state) => state,
+    let access_state = prepare_startup_database(&database).await?;
+    let listener = match TcpListener::bind(&address).await {
+        Ok(listener) => listener,
         Err(error) => {
             let _ = database.close().await;
             return Err(error.into());
         }
     };
-    if migration_state.applied_this_run.len() == db::MigrationRunner::migrations().len()
-        && let Err(error) = crate::identity::mark_fresh_uninitialized(&database).await
+    if config
+        .resolved_server_api_key_near(config_path.as_deref())
+        .is_none()
+        && access_state == "fresh_uninitialized"
     {
-        let _ = database.close().await;
-        return Err(error.into());
-    }
-    let access_state = crate::identity::access_state(&database).await?;
-    if config.resolved_server_api_key().is_none() && access_state == "fresh_uninitialized" {
         let _ = database.close().await;
         return Err(ServerError::StartupConflict {
             detail: "fresh database requires `eggpool onboard` or `eggpool users bootstrap` before serving".to_owned(),
         });
     }
-    validate_server_access(&config, &access_state)?;
-    warn_if_unauthenticated_loopback(&config, &access_state);
+    validate_server_access_near(&config, &access_state, config_path.as_deref())?;
+    warn_if_unauthenticated_loopback(&config, &access_state, config_path.as_deref());
     warn_if_insecure_web_auth(&config);
     warn_if_reserved_security_settings(&config);
     warn_if_secret_file_permissions(&config, config_path.as_deref());
@@ -1150,8 +1226,12 @@ pub async fn run_with_digest(
         let _ = database.close().await;
         return Err(error);
     }
-    let process_result = match config_path {
-        Some(path) => ProcessRuntime::with_config_path_and_config(database.clone(), path, &config),
+    let process_result = match config_path.as_deref() {
+        Some(path) => ProcessRuntime::with_config_path_and_config(
+            database.clone(),
+            path.to_path_buf(),
+            &config,
+        ),
         None => ProcessRuntime::new_with_config(database.clone(), &config),
     };
     let process = match process_result {
@@ -1161,6 +1241,12 @@ pub async fn run_with_digest(
             return Err(error.into());
         }
     };
+    if let Err(error) = process.start_coordination(&config).await {
+        let _ = database.close().await;
+        return Err(ServerError::Cluster {
+            detail: error.to_string(),
+        });
+    }
     if let Err(error) = process.reconcile_startup().await {
         let _ = database.close().await;
         return Err(error.into());
@@ -1212,13 +1298,14 @@ pub async fn run_with_digest(
     let config_path_for_control = process.config_path().map(Path::to_path_buf);
     let control_path = crate::operations::paths::RuntimePaths::resolve().control_socket;
     let status_state = AppState {
-        server: ServerState::from_config(&config, database.clone()),
+        server: ServerState::from_config_near(&config, database.clone(), config_path.as_deref()),
         database: database.clone(),
         runtime: Arc::clone(&manager),
         process: Some(process.clone()),
         body_tasks: BodyTaskTracker::new(),
         admission_fairness: crate::request::AdmissionFairnessLimiter::default(),
         token_rate: crate::request::TokenRateLimiter::default(),
+        coordination: process.coordination(),
     };
     let control_server = match crate::operations::control::start(control_path, move |request| {
         let reload_service = reload_service.clone();
@@ -1323,7 +1410,7 @@ pub async fn run_with_digest(
     // the number is never one only the code knows. It carries no account,
     // credential, or upstream URL.
     if let Some((requests_per_minute_per_principal, global_requests_per_minute)) =
-        declared_public_admission_ceilings(&config)
+        declared_public_admission_ceilings_near(&config, config_path.as_deref())
     {
         tracing::info!(
             requests_per_minute_per_principal,
@@ -1348,9 +1435,12 @@ pub async fn run_with_digest(
 /// ceiling is never a number only the code knows. The function returns
 /// `None` for an instance that did not declare a public posture, and it carries
 /// no account, credential, or upstream URL.
-fn declared_public_admission_ceilings(config: &Config) -> Option<(u32, u32)> {
+fn declared_public_admission_ceilings_near(
+    config: &Config,
+    config_path: Option<&std::path::Path>,
+) -> Option<(u32, u32)> {
     let declared = config
-        .capacity()
+        .capacity_near(config_path)
         .ok()
         .is_some_and(|capacity| capacity.is_declared_public());
     if !declared {
@@ -1401,24 +1491,7 @@ pub async fn serve_listener(
     listener: TcpListener,
 ) -> Result<(), ServerError> {
     validate_server_key(&config)?;
-    let process = match ProcessRuntime::new_with_config(database.clone(), &config) {
-        Ok(process) => process,
-        Err(error) => {
-            let _ = database.close().await;
-            return Err(error.into());
-        }
-    };
-    let migration_state = match db::MigrationRunner::new(&database).run().await {
-        Ok(state) => state,
-        Err(error) => {
-            let _ = database.close().await;
-            return Err(error.into());
-        }
-    };
-    if migration_state.applied_this_run.len() == db::MigrationRunner::migrations().len() {
-        crate::identity::mark_fresh_uninitialized(&database).await?;
-    }
-    let access_state = crate::identity::access_state(&database).await?;
+    let access_state = prepare_startup_database(&database).await?;
     if config.resolved_server_api_key().is_none() && access_state == "fresh_uninitialized" {
         let _ = database.close().await;
         return Err(ServerError::StartupConflict {
@@ -1427,13 +1500,26 @@ pub async fn serve_listener(
         });
     }
     validate_server_access(&config, &access_state)?;
-    warn_if_unauthenticated_loopback(&config, &access_state);
+    warn_if_unauthenticated_loopback(&config, &access_state, None);
     warn_if_insecure_web_auth(&config);
     warn_if_reserved_security_settings(&config);
     warn_if_secret_file_permissions(&config, None);
     if let Err(error) = sync_accounts(&config, &database).await {
         let _ = database.close().await;
         return Err(error);
+    }
+    let process = match ProcessRuntime::new_with_config(database.clone(), &config) {
+        Ok(process) => process,
+        Err(error) => {
+            let _ = database.close().await;
+            return Err(error.into());
+        }
+    };
+    if let Err(error) = process.start_coordination(&config).await {
+        let _ = database.close().await;
+        return Err(ServerError::Cluster {
+            detail: error.to_string(),
+        });
     }
     if let Err(error) = process.reconcile_startup().await {
         let _ = database.close().await;
@@ -1487,22 +1573,27 @@ pub async fn serve_listener_with_inference(
     listener: TcpListener,
 ) -> Result<(), ServerError> {
     validate_server_key(&config)?;
+    // The explicit-inference path is a compatibility serve path, but it must
+    // still refuse the same deployment and capacity configurations the
+    // generation factory refuses before any database or task effect.
+    config
+        .deployment
+        .resolve(&config)
+        .map_err(|error| ServerError::Generation(GenerationBuildError::Config(error)))?;
+    config
+        .capacity()
+        .map_err(|error| ServerError::Generation(GenerationBuildError::Config(error)))?;
     // A paid generation must be able to deliver: every settlement it wrote
     // would otherwise be permanently pending. The factory path already fails
     // closed, so this compatibility path must not publish a degraded
     // generation.
     if config.deployment_profile() == crate::deployment::DeploymentProfile::PublicPaid {
-        config.deployment.resolve(&config).map_err(|error| {
-            ServerError::Generation(GenerationBuildError::Compilation {
-                detail: error.to_string(),
-            })
-        })?;
         crate::billing::delivery::BillingDeliveryClient::new(&config.billing)
             .map_err(|_| ServerError::Generation(GenerationBuildError::BillingDeliveryClient))?;
     }
-    let access_state = crate::identity::access_state(&database).await?;
+    let access_state = prepare_startup_database(&database).await?;
     validate_server_access(&config, &access_state)?;
-    warn_if_unauthenticated_loopback(&config, &access_state);
+    warn_if_unauthenticated_loopback(&config, &access_state, None);
     warn_if_insecure_web_auth(&config);
     warn_if_reserved_security_settings(&config);
     warn_if_secret_file_permissions(&config, None);
@@ -1513,6 +1604,12 @@ pub async fn serve_listener_with_inference(
             return Err(error.into());
         }
     };
+    if let Err(error) = process.start_coordination(&config).await {
+        let _ = database.close().await;
+        return Err(ServerError::Cluster {
+            detail: error.to_string(),
+        });
+    }
     let public_site = Arc::new(
         crate::public_site::resolve(&config, config.deployment_profile())
             .map_err(|error| ServerError::Generation(error.into()))?,
@@ -1607,6 +1704,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/my-account/clients", get(client_configuration_page))
         .route("/my-account/clients/{target}", get(client_target_page))
         .route("/my-account/requests", get(member_request_log_page))
+        // Personal upstream self-service belongs to the member surface, which
+        // exists whether or not the operator console is enabled.
+        .route("/my-account/upstreams", post(add_member_upstream))
+        .route("/my-account/upstreams/remove", post(remove_member_upstream))
         .route("/account/tokens", post(create_personal_token))
         .route("/account/tokens/revoke", post(revoke_personal_token))
         .route("/usage", get(usage_page))
@@ -1767,6 +1868,11 @@ pub fn build_router(state: AppState) -> Router {
                 "/admin/routing/metadata/remove",
                 post(remove_routing_metadata),
             )
+            .route("/admin/routing/capacity", post(set_routing_capacity))
+            .route(
+                "/admin/routing/capacity/remove",
+                post(remove_routing_capacity),
+            )
             .route("/admin/users/create", post(create_user))
             .route("/admin/users/state", post(set_user_state))
             .route("/admin/users/password", post(reset_user_password))
@@ -1781,12 +1887,11 @@ pub fn build_router(state: AppState) -> Router {
             .route("/admin/users/plan/remove", post(unassign_user_plan))
             .route("/admin/users/upstream/default", post(set_upstream_default))
             .route("/admin/users/upstream/grant", post(set_upstream_grant))
+            .route("/admin/users/upstream/add", post(add_upstream_account))
             .route(
                 "/admin/users/upstream/remove",
                 post(remove_upstream_account),
             )
-            .route("/my-account/upstreams", post(add_member_upstream))
-            .route("/my-account/upstreams/remove", post(remove_member_upstream))
             .route("/admin/budget/instance", post(set_instance_budget))
             .route(
                 "/admin/budget/instance/remove",
@@ -1896,9 +2001,40 @@ mod tests {
     }
 
     #[test]
+    fn startup_database_config_does_not_prepare_an_inert_postgres_sqlite_path() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let blocker = directory.path().join("blocked-parent");
+        std::fs::write(&blocker, b"not a directory").expect("blocker writes");
+        let inert = blocker.join("inert.sqlite3");
+
+        let mut config = Config::default();
+        config.database.backend = crate::config::DatabaseBackend::Postgres;
+        config.database.url_env = Some("EGGPOOL_TEST_STARTUP_URL".to_owned());
+        config.database.path = inert.display().to_string();
+        let database_config = startup_database_config(&config, None)
+            .expect("PostgreSQL startup must not prepare the inert SQLite path");
+        assert_eq!(
+            database_config.url_env.as_deref(),
+            Some("EGGPOOL_TEST_STARTUP_URL")
+        );
+        assert_eq!(database_config.path, inert.display().to_string());
+
+        config.database.backend = crate::config::DatabaseBackend::Sqlite;
+        let nested = directory.path().join("nested/usage.sqlite3");
+        config.database.path = nested.display().to_string();
+        let database_config =
+            startup_database_config(&config, None).expect("SQLite startup prepares its parent");
+        assert!(
+            nested.parent().expect("parent").is_dir(),
+            "SQLite startup creates the missing parent directory"
+        );
+        assert_eq!(database_config.path, nested.display().to_string());
+    }
+
+    #[test]
     fn a_declared_public_posture_names_both_effective_admission_ceilings() {
         assert_eq!(
-            declared_public_admission_ceilings(&capacity_config("public")),
+            declared_public_admission_ceilings_near(&capacity_config("public"), None),
             Some((120, 600_000)),
             "the unset per-principal half is the code-owned default"
         );
@@ -1908,13 +2044,13 @@ mod tests {
             .admission_fairness
             .requests_per_minute_per_principal = Some(45);
         assert_eq!(
-            declared_public_admission_ceilings(&configured),
+            declared_public_admission_ceilings_near(&configured, None),
             Some((45, 600_000)),
             "a configured rate is the one in force"
         );
 
         assert_eq!(
-            declared_public_admission_ceilings(&capacity_config("local")),
+            declared_public_admission_ceilings_near(&capacity_config("local"), None),
             None,
             "an instance without a declared public posture states no ceiling"
         );
@@ -1938,7 +2074,7 @@ mod tests {
             projected.is_declared_public(),
         );
         assert_eq!(
-            declared_public_admission_ceilings(&config),
+            declared_public_admission_ceilings_near(&config, None),
             Some((
                 effective
                     .requests_per_minute_per_principal
@@ -1972,6 +2108,7 @@ mod tests {
         ServerState {
             api_key: Some("test-server-key-12345678".to_owned()),
             deployment_profile: DeploymentProfile::Local,
+            cluster_mode: crate::config::ClusterMode::Single,
             accounting_enabled: false,
             payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
@@ -2145,5 +2282,532 @@ mod tests {
         let env_warnings = secret_file_permission_warnings(false, None, Some(&config_path));
         assert_eq!(env_warnings.len(), 1);
         assert!(env_warnings[0].contains("environment file"));
+    }
+
+    fn startup_test_config(path: &std::path::Path) -> Config {
+        let mut config = Config::default();
+        config.server.host = "127.0.0.1".to_owned();
+        config.server.api_key_env = "EGGPOOL_STARTUP_TEST_API_KEY_ABSENT_6F1D".to_owned();
+        config.database.path = path.to_string_lossy().into_owned();
+        config
+    }
+
+    async fn startup_test_database(path: &std::path::Path) -> db::Database {
+        db::Database::open(db::DatabaseConfig {
+            path: path.to_string_lossy().into_owned(),
+            ..db::DatabaseConfig::default()
+        })
+        .await
+        .expect("test database opens")
+    }
+
+    #[tokio::test]
+    async fn server_state_reads_the_api_key_from_the_adjacent_env_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let config_path = directory.path().join("config.toml");
+        let database_path = directory.path().join("state.sqlite3");
+        let env_name = format!("EGGPOOL_CYCLE17_SERVER_STATE_{}", std::process::id());
+        std::fs::write(
+            directory.path().join(".env"),
+            format!("{env_name}=server-state-file-key\n"),
+        )
+        .expect("env file writes");
+        let database = startup_test_database(&database_path).await;
+        let mut config = Config::default();
+        config.server.api_key_env = env_name;
+        let state = ServerState::from_config_near(&config, database.clone(), Some(&config_path));
+        assert_eq!(state.api_key.as_deref(), Some("server-state-file-key"));
+        let unresolved = ServerState::from_config(&config, database.clone());
+        assert_eq!(unresolved.api_key, None);
+        database.close().await.expect("test database closes");
+    }
+
+    async fn seed_version_ahead(path: &std::path::Path) {
+        let database = startup_test_database(path).await;
+        database
+            .call(|connection| {
+                connection.execute_batch(
+                    "CREATE TABLE _migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+                )?;
+                connection.execute(
+                    "INSERT INTO _migrations (version, name) VALUES (?1, ?2)",
+                    (999_i64, "future_migration"),
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("future migration row is seeded");
+        database.close().await.expect("seed database closes");
+    }
+
+    async fn assert_version_ahead_is_only_persisted_effect(path: &std::path::Path) {
+        let database = startup_test_database(path).await;
+        let (future_rows, other_tables, lease_rows) = database
+            .call(|connection| {
+                let future_rows = connection.query_row(
+                    "SELECT COUNT(*) FROM _migrations WHERE version = 999",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                let other_tables = connection.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name <> '_migrations'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                let lease_table = connection.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'coordination_leases'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                let lease_rows = if lease_table == 0 {
+                    0
+                } else {
+                    connection.query_row(
+                        "SELECT COUNT(*) FROM coordination_leases",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )?
+                };
+                Ok((future_rows, other_tables, lease_rows))
+            })
+            .await
+            .expect("failed startup database remains readable");
+        assert_eq!(future_rows, 1, "future-version fixture remains intact");
+        assert_eq!(other_tables, 0, "no migration or task schema was applied");
+        assert_eq!(lease_rows, 0, "no coordination lease row was created");
+        database.close().await.expect("inspection database closes");
+    }
+
+    fn is_version_ahead(error: &ServerError) -> bool {
+        matches!(
+            error,
+            ServerError::Database(db::DatabaseError::UnknownMigration { version: 999 })
+        )
+    }
+
+    fn empty_startup_inference(
+        database: &db::Database,
+        config: &Config,
+    ) -> (ProviderClientPool, Arc<InferenceState>) {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use crate::{
+            accounts::{AccountRegistry, CredentialStore},
+            catalog::ModelCatalogCache,
+            coordinator::{
+                AttemptBuilder, DurableFinalizer, FinalizationSupervisor, FiniteCoordinator,
+                PublicationService, RetryPolicy, StreamingCoordinator, WireResolver,
+                WireResolverConfig,
+            },
+            quota::QuotaEstimator,
+            routing::{EligibilityPolicy, RoutingRouter},
+            wire::WireRuntime,
+        };
+
+        let registry = AccountRegistry::from_config(config, &[], &CredentialStore::default())
+            .expect("empty account registry");
+        let router = RoutingRouter::new(
+            registry,
+            ModelCatalogCache::default(),
+            QuotaEstimator::new(Vec::<crate::quota::AccountQuota>::new()),
+            None,
+            EligibilityPolicy::default(),
+        );
+        let clients = ProviderClientPool::new();
+        let wire = WireRuntime::embedded().expect("embedded wire runtime");
+        let attempts = AttemptBuilder::new(clients.clone(), wire.clone());
+        let publication = PublicationService::new(database.clone());
+        let supervisor = FinalizationSupervisor::new(DurableFinalizer::new(database.clone()));
+        let retry_policy = RetryPolicy::default();
+        let finite = FiniteCoordinator::new(
+            router.clone(),
+            publication.clone(),
+            attempts.clone(),
+            wire.clone(),
+            WireResolver::new(WireResolverConfig::default()),
+            BTreeMap::new(),
+            config.providers.clone(),
+            CredentialStore::default(),
+            supervisor.clone(),
+            retry_policy,
+        );
+        let streaming = StreamingCoordinator::new(
+            router.clone(),
+            publication,
+            attempts,
+            wire,
+            WireResolver::new(WireResolverConfig::default()),
+            BTreeMap::new(),
+            config.providers.clone(),
+            CredentialStore::default(),
+            supervisor,
+            retry_policy,
+        );
+        let inference = InferenceState::from_parts(
+            finite,
+            streaming,
+            config
+                .compile_model_router_registry()
+                .expect("empty model router registry"),
+            Arc::new(crate::model_router::ModelRouterAffinity::default()),
+            BTreeSet::new(),
+            config.server.max_request_body_bytes as usize,
+            router,
+        );
+        (clients, Arc::new(inference))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_with_digest_migrates_before_attempting_listener_bind() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let database_path = directory.path().join("future.sqlite3");
+        seed_version_ahead(&database_path).await;
+
+        // The health preflight reaches this non-server listener, which stays
+        // bound until startup returns. A bind-before-migrate regression would
+        // report a bind error instead of the migration refusal.
+        let occupied = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test listener binds");
+        let address = occupied.local_addr().expect("test listener address");
+        let (probe_seen_tx, probe_seen_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let occupied_task = tokio::spawn(async move {
+            let (stream, _) = occupied.accept().await.expect("health probe connects");
+            drop(stream);
+            let _ = probe_seen_tx.send(());
+            let _ = release_rx.await;
+            drop(occupied);
+        });
+
+        let mut config = startup_test_config(&database_path);
+        config.server.port = address.port();
+        let startup = tokio::spawn(run_with_digest(
+            config,
+            "startup-ordering-test".to_owned(),
+            None,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), probe_seen_rx)
+            .await
+            .expect("start-state probe reaches the occupied port")
+            .expect("probe notification arrives");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), startup)
+            .await
+            .expect("startup completes")
+            .expect("startup task joins");
+        assert!(
+            result.as_ref().is_err_and(is_version_ahead),
+            "migration refusal must win over an occupied listener port: {result:?}"
+        );
+
+        let _ = release_tx.send(());
+        occupied_task.await.expect("occupied listener task joins");
+        let rebound = TcpListener::bind(address)
+            .await
+            .expect("failed startup leaves no listener bound");
+        drop(rebound);
+        assert_version_ahead_is_only_persisted_effect(&database_path).await;
+    }
+
+    #[tokio::test]
+    async fn prepared_listener_entry_points_refuse_version_ahead_before_runtime_effects() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+
+        let listener_path = directory.path().join("listener.sqlite3");
+        seed_version_ahead(&listener_path).await;
+        let database = startup_test_database(&listener_path).await;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener binds");
+        let address = listener.local_addr().expect("listener address");
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            serve_listener(startup_test_config(&listener_path), database, listener),
+        )
+        .await
+        .expect("listener startup completes");
+        assert!(
+            result.as_ref().is_err_and(is_version_ahead),
+            "serve_listener returns the migration refusal: {result:?}"
+        );
+        let rebound = TcpListener::bind(address)
+            .await
+            .expect("serve_listener leaves no listener bound");
+        drop(rebound);
+        assert_version_ahead_is_only_persisted_effect(&listener_path).await;
+
+        let inference_path = directory.path().join("inference.sqlite3");
+        seed_version_ahead(&inference_path).await;
+        let database = startup_test_database(&inference_path).await;
+        let config = startup_test_config(&inference_path);
+        let (client_pool, inference) = empty_startup_inference(&database, &config);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("inference listener binds");
+        let address = listener.local_addr().expect("inference listener address");
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            serve_listener_with_inference(config, database, client_pool, inference, listener),
+        )
+        .await
+        .expect("inference startup completes");
+        assert!(
+            result.as_ref().is_err_and(is_version_ahead),
+            "serve_listener_with_inference returns the migration refusal: {result:?}"
+        );
+        let rebound = TcpListener::bind(address)
+            .await
+            .expect("serve_listener_with_inference leaves no listener bound");
+        drop(rebound);
+        assert_version_ahead_is_only_persisted_effect(&inference_path).await;
+    }
+
+    #[tokio::test]
+    async fn embedded_serve_refuses_deployment_and_capacity_prerequisites_before_starting() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        for (name, profile, capacity) in [
+            (
+                "deployment",
+                crate::deployment::DeploymentProfile::PublicInvited.as_str(),
+                "inherit",
+            ),
+            ("capacity", "local", "public"),
+        ] {
+            let path = directory.path().join(format!("{name}.sqlite3"));
+            let database = startup_test_database(&path).await;
+            let mut config = startup_test_config(&path);
+            config.deployment.profile = profile.to_owned();
+            config.deployment.capacity = capacity.to_owned();
+            let (client_pool, inference) = empty_startup_inference(&database, &config);
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("inference listener binds");
+            let address = listener.local_addr().expect("inference listener address");
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                serve_listener_with_inference(config, database, client_pool, inference, listener),
+            )
+            .await
+            .expect("inference startup returns");
+            let error = result.expect_err("invalid deployment or capacity fails closed");
+            assert!(
+                matches!(
+                    error,
+                    ServerError::Generation(GenerationBuildError::Config(_))
+                ),
+                "{name}: {error:?}"
+            );
+            let rebound = TcpListener::bind(address)
+                .await
+                .expect("failed startup leaves the listener unserved");
+            drop(rebound);
+        }
+    }
+
+    async fn assert_fresh_database_migrated(path: &std::path::Path) {
+        let database = startup_test_database(path).await;
+        let state = crate::identity::access_state(&database)
+            .await
+            .expect("fresh access state reads");
+        let applied = database
+            .call(|connection| {
+                connection.query_row("SELECT COUNT(*) FROM _migrations", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+            })
+            .await
+            .expect("migration ledger reads");
+        assert_eq!(state, "fresh_uninitialized");
+        assert_eq!(applied as usize, db::MigrationRunner::migrations().len());
+        database.close().await.expect("fresh database closes");
+    }
+
+    #[tokio::test]
+    async fn every_entry_path_migrates_before_fresh_access_refusal() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+
+        let run_path = directory.path().join("run-fresh.sqlite3");
+        let available = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("run test port binds");
+        let address = available.local_addr().expect("run test address");
+        drop(available);
+        let mut config = startup_test_config(&run_path);
+        config.server.port = address.port();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_with_digest(config, "startup-success-test".to_owned(), None),
+        )
+        .await
+        .expect("run_with_digest reaches the fresh access gate");
+        assert!(
+            matches!(result, Err(ServerError::StartupConflict { .. })),
+            "run_with_digest should reject only after successful migration: {result:?}"
+        );
+        let rebound = TcpListener::bind(address)
+            .await
+            .expect("run_with_digest leaves no listener after access refusal");
+        drop(rebound);
+        assert_fresh_database_migrated(&run_path).await;
+
+        let listener_path = directory.path().join("listener-fresh.sqlite3");
+        let database = startup_test_database(&listener_path).await;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener binds");
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            serve_listener(startup_test_config(&listener_path), database, listener),
+        )
+        .await
+        .expect("serve_listener reaches the fresh access gate");
+        assert!(
+            matches!(result, Err(ServerError::StartupConflict { .. })),
+            "serve_listener should reject only after successful migration: {result:?}"
+        );
+        assert_fresh_database_migrated(&listener_path).await;
+
+        let inference_path = directory.path().join("inference-fresh.sqlite3");
+        let database = startup_test_database(&inference_path).await;
+        let config = startup_test_config(&inference_path);
+        let (client_pool, inference) = empty_startup_inference(&database, &config);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("inference listener binds");
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            serve_listener_with_inference(config, database, client_pool, inference, listener),
+        )
+        .await
+        .expect("serve_listener_with_inference reaches the access gate");
+        assert!(
+            matches!(result, Err(ServerError::StartupConflict { .. })),
+            "serve_listener_with_inference should reject only after successful migration: {result:?}"
+        );
+        assert_fresh_database_migrated(&inference_path).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_flushes_metrics_that_draining_body_tasks_record_late() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let path = directory.path().join("shutdown-metrics.sqlite3");
+        let path_string = path.to_string_lossy().into_owned();
+        let database = db::Database::open(db::DatabaseConfig {
+            path: path_string.clone(),
+            ..db::DatabaseConfig::default()
+        })
+        .await
+        .expect("database opens");
+        db::MigrationRunner::new(&database)
+            .run()
+            .await
+            .expect("migrations run");
+        let mut config = Config::default();
+        config.server.api_key = Some("test-key-transport".into());
+        config.models.startup_refresh = false;
+        let process = ProcessRuntime::new(database.clone()).expect("process runtime builds");
+        let candidate = RuntimeGenerationFactory::prepare(
+            &process,
+            config.clone(),
+            "shutdown-metrics".to_owned(),
+            1,
+        )
+        .await
+        .expect("initial generation prepares");
+        let manager = Arc::new(RuntimeManager::new(
+            candidate.transfer().expect("generation transfers"),
+        ));
+        process
+            .install_initial_tasks((*manager).clone(), &config)
+            .await
+            .expect("initial tasks install");
+        let runtime = ServerRuntime::new(process.clone(), manager, config)
+            .with_shutdown_timeout(Duration::from_secs(5));
+        let metrics = process.metrics_coalescer();
+        // A marker buffered before shutdown makes the early shutdown flush
+        // observable from outside the close path.
+        assert!(
+            metrics.record_usage(crate::operations::metrics::UsageMetricEvent::now(
+                "shutdown-marker",
+                "marker-model",
+                1,
+                "openai",
+                "ok",
+            )),
+            "the marker event buffers"
+        );
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let late_metrics = process.metrics_coalescer();
+        runtime.inner.body_tasks.spawn(async move {
+            let _ = release_rx.await;
+            let _ = late_metrics
+                .record_usage_async(crate::operations::metrics::UsageMetricEvent::now(
+                    "shutdown-late",
+                    "late-model",
+                    1,
+                    "openai",
+                    "ok",
+                ))
+                .await;
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let close = tokio::spawn(close_runtime_resources_until(
+            Arc::clone(&runtime.inner),
+            false,
+            deadline,
+        ));
+        let early_flushed = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let count = database
+                    .sql_call(|connection| {
+                        connection.query_row(
+                            "SELECT COUNT(*) FROM usage_rollups WHERE provider_id = 'shutdown-marker'",
+                            crate::db::sql::params![],
+                            |row| row.get::<_, i64>(0),
+                        )
+                    })
+                    .await
+                    .unwrap_or(0);
+                if count > 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            early_flushed.is_ok(),
+            "the early shutdown flush persisted the marker before body drain"
+        );
+        release_tx.send(()).expect("release the draining body task");
+        let report = tokio::time::timeout(Duration::from_secs(5), close)
+            .await
+            .expect("shutdown is bounded")
+            .expect("shutdown task joins");
+        assert!(!report.forced, "the body task drained within the deadline");
+        assert_eq!(report.body_tasks_at_deadline, 0);
+        assert!(report.database_closed);
+        let reopened = db::Database::open(db::DatabaseConfig {
+            path: path_string,
+            ..db::DatabaseConfig::default()
+        })
+        .await
+        .expect("database reopens");
+        let late_rows = reopened
+            .sql_call(|connection| {
+                connection.query_row(
+                    "SELECT COUNT(*) FROM usage_rollups WHERE provider_id = 'shutdown-late'",
+                    crate::db::sql::params![],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .await
+            .expect("late rollup count reads");
+        assert_eq!(
+            late_rows, 1,
+            "usage recorded by a draining body task survives shutdown"
+        );
+        let _ = reopened.close().await;
     }
 }

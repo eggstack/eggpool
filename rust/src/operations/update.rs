@@ -567,7 +567,7 @@ impl ReleaseClient {
             self.get_bytes_inner(uri, max_bytes, is_metadata),
         )
         .await
-        .map_err(|_| UpdateError::MetadataTransport)?
+        .map_err(|_| transport_error(is_metadata))?
     }
 
     async fn get_bytes_inner(
@@ -584,11 +584,11 @@ impl ReleaseClient {
                 .header(header::ACCEPT, "application/json")
                 .header(header::USER_AGENT, &self.user_agent)
                 .body(Empty::<Bytes>::new())
-                .map_err(|_| UpdateError::MetadataTransport)?;
+                .map_err(|_| transport_error(is_metadata))?;
             let response = timeout(OVERALL_TIMEOUT, self.client.request(request))
                 .await
-                .map_err(|_| UpdateError::MetadataTransport)?
-                .map_err(|_| UpdateError::MetadataTransport)?;
+                .map_err(|_| transport_error(is_metadata))?
+                .map_err(|_| transport_error(is_metadata))?;
             if is_redirect(response.status()) {
                 if redirect == MAX_REDIRECTS {
                     return Err(UpdateError::UntrustedRedirect);
@@ -613,7 +613,7 @@ impl ReleaseClient {
                     Err(UpdateError::ArtifactStatus(status))
                 };
             }
-            return read_body(response.into_body(), max_bytes).await;
+            return read_body(response.into_body(), max_bytes, is_metadata).await;
         }
         Err(UpdateError::UntrustedRedirect)
     }
@@ -638,26 +638,42 @@ struct GithubAsset {
     size: Option<u64>,
 }
 
-async fn read_body(mut body: Incoming, max_bytes: usize) -> Result<Vec<u8>, UpdateError> {
+async fn read_body(
+    mut body: Incoming,
+    max_bytes: usize,
+    is_metadata: bool,
+) -> Result<Vec<u8>, UpdateError> {
     let mut output = Vec::new();
     while let Some(frame) = timeout(READ_TIMEOUT, body.frame())
         .await
-        .map_err(|_| UpdateError::MetadataTransport)?
+        .map_err(|_| transport_error(is_metadata))?
         .transpose()
-        .map_err(|_| UpdateError::MetadataTransport)?
+        .map_err(|_| transport_error(is_metadata))?
     {
         if let Some(data) = frame.data_ref() {
             if output.len().saturating_add(data.len()) > max_bytes {
-                return if max_bytes == MAX_METADATA_BYTES {
-                    Err(UpdateError::MetadataTooLarge)
-                } else {
-                    Err(UpdateError::ArtifactTooLarge)
-                };
+                return Err(too_large_error(is_metadata));
             }
             output.extend_from_slice(data);
         }
     }
     Ok(output)
+}
+
+fn transport_error(is_metadata: bool) -> UpdateError {
+    if is_metadata {
+        UpdateError::MetadataTransport
+    } else {
+        UpdateError::ArtifactTransport
+    }
+}
+
+fn too_large_error(is_metadata: bool) -> UpdateError {
+    if is_metadata {
+        UpdateError::MetadataTooLarge
+    } else {
+        UpdateError::ArtifactTooLarge
+    }
 }
 
 fn parse_digest(value: &str) -> Option<[u8; 32]> {
@@ -1101,7 +1117,11 @@ impl PackageTransitionService {
             if rollback_target.version.equivalent(&target.version) {
                 return Err(UpdateError::TargetNotCatalogued);
             }
-            let command = self.command_for(provenance, &rollback_target)?;
+            let command = build_manager_command_with_environment(
+                provenance,
+                &rollback_target,
+                context.manager_environment.as_deref().unwrap_or_default(),
+            )?;
             run_manager(command).await?;
             verify_package_install(
                 provenance,
@@ -1401,13 +1421,18 @@ async fn verify_package_install(
     Ok(())
 }
 
+/// Validate the installed target against the real deployment config.
+///
+/// Unlike the isolated version probe, `check-config` resolves environment-backed
+/// credentials and database URLs from the process environment (the production
+/// systemd unit supplies them through `EnvironmentFile=/etc/eggpool/env`), so
+/// this probe must inherit the caller's environment.
 async fn config_self_check(executable: &Path, config_path: &Path) -> Result<(), UpdateError> {
     let mut child = Command::new(executable);
     child
         .arg("--config")
         .arg(config_path)
         .arg("check-config")
-        .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -2322,5 +2347,158 @@ mod tests {
         ));
         drop(guard);
         assert!(!lock.exists());
+    }
+
+    #[tokio::test]
+    async fn rollback_uses_the_deployment_manager_environment() {
+        let root = tempfile::tempdir().expect("root");
+        let environment = root.path();
+        let site = environment.join("lib/python3.11/site-packages/eggpool-0.8.0.dist-info");
+        let bin = environment.join("bin");
+        std::fs::create_dir_all(&site).expect("site");
+        std::fs::write(site.join("METADATA"), "Name: eggpool\nVersion: 0.7.4\n").expect("metadata");
+        std::fs::write(site.join("INSTALLER"), "pip\n").expect("installer");
+        std::fs::write(environment.join("pyvenv.cfg"), "version = 3.11.0\n").expect("venv");
+        std::fs::create_dir_all(&bin).expect("bin");
+        let executable = bin.join("eggpool");
+        std::fs::write(&executable, "#!/bin/sh\nprintf '%s\\n' 0.7.4\n").expect("eggpool");
+        let log = environment.join("manager.log");
+        let manager = format!(
+            "#!/bin/sh\necho \"$HOME|$PIP_INDEX_URL\" >> '{}'\ncase \"$*\" in *eggpool==0.8.0*)\n\
+             printf 'Name: eggpool\\nVersion: 0.8.0\\n' > '{}'\n\
+             printf '#!/bin/sh\\nprintf %%s\\\\n 0.8.0\\n' > '{}'\n\
+             chmod 755 '{}'\n\
+             exit 7\n\
+             ;;\n\
+             *)\n\
+             printf 'Name: eggpool\\nVersion: 0.7.4\\n' > '{}'\n\
+             printf '#!/bin/sh\\nprintf %%s\\\\n 0.7.4\\n' > '{}'\n\
+             chmod 755 '{}'\n\
+             exit 0\n\
+             ;;\nesac\n",
+            log.display(),
+            site.join("METADATA").display(),
+            executable.display(),
+            executable.display(),
+            site.join("METADATA").display(),
+            executable.display(),
+            executable.display(),
+        );
+        let python = bin.join("python");
+        std::fs::write(&python, manager).expect("manager");
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755))
+            .expect("manager mode");
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+            .expect("eggpool mode");
+        let provenance = InstallProvenance::PipEnvironment {
+            python: python.clone(),
+            environment: environment.to_owned(),
+            exposed_executable: executable.clone(),
+            package_metadata: package_metadata(environment, "0.7.4"),
+        };
+        let service = PackageTransitionService::with_catalog(
+            UpdateService::new().expect("raw service"),
+            ReleaseCatalog::embedded().expect("catalog"),
+            Platform {
+                os: "linux".into(),
+                architecture: "x86_64".into(),
+            },
+        );
+        let deployment_home = environment.join("deployment-home");
+        std::fs::create_dir_all(&deployment_home).expect("deployment home");
+        let index = "https://packages.invalid/simple";
+        let context = TransitionContext {
+            python_version: Some((3, 11)),
+            db_config_compatible: true,
+            config_path: None,
+            manager_environment: Some(vec![
+                ("HOME".to_owned(), deployment_home.display().to_string()),
+                ("PIP_INDEX_URL".to_owned(), index.to_owned()),
+            ]),
+        };
+        let result = service
+            .transition(
+                TransitionRequest {
+                    provenance: &provenance,
+                    target: &ReleaseTarget::Exact(ReleaseVersion::parse("0.8.0").unwrap()),
+                    current: &ReleaseVersion::parse("0.7.4").unwrap(),
+                    executable: &executable,
+                    context,
+                    was_running: false,
+                    guard: None,
+                },
+                None::<fn() -> std::future::Ready<Result<(), UpdateError>>>,
+            )
+            .await;
+        assert!(matches!(result, Err(UpdateError::ManagerFailed)));
+        assert!(
+            std::fs::read_to_string(site.join("METADATA"))
+                .expect("metadata")
+                .contains("Version: 0.7.4")
+        );
+        let observed = std::fs::read_to_string(&log).expect("manager log");
+        let expected = format!("{}|{index}", deployment_home.display());
+        let lines = observed.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 2, "forward and rollback manager invocations");
+        assert!(
+            lines.iter().all(|line| *line == expected),
+            "rollback reused the deployment manager environment: {observed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn config_self_check_inherits_the_caller_environment() {
+        let Ok(home) = std::env::var("HOME") else {
+            return;
+        };
+        let root = tempfile::tempdir().expect("root");
+        let executable = root.path().join("eggpool");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--config\" ] && [ \"$3\" = \"check-config\" ] && [ \"$HOME\" = \"{}\" ]; then exit 0; fi\nexit 1\n",
+            home
+        );
+        std::fs::write(&executable, script).expect("script");
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+            .expect("mode");
+        let config = root.path().join("config.toml");
+        std::fs::write(&config, "[server]\n").expect("config");
+        config_self_check(&executable, &config)
+            .await
+            .expect("target config self-check inherits the deployment environment");
+    }
+
+    #[tokio::test]
+    async fn artifact_transport_failures_use_the_artifact_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                drop(stream);
+            }
+        });
+        let api = format!("http://{address}/releases");
+        let client = ReleaseClient::with_release_api(&api).expect("client");
+        let artifact = ArtifactDescriptor {
+            name: "eggpool-0.8.3-linux-x86_64".to_owned(),
+            download_url: format!("http://{address}/artifact")
+                .parse()
+                .expect("artifact uri"),
+            sha256: [0; 32],
+            size: None,
+        };
+        assert!(matches!(
+            client.download(&artifact).await,
+            Err(UpdateError::ArtifactTransport)
+        ));
+        assert!(matches!(
+            client.resolve(&ReleaseTarget::Latest).await,
+            Err(UpdateError::MetadataTransport)
+        ));
+        server.abort();
     }
 }

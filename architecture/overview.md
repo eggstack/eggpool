@@ -208,7 +208,7 @@ admin actions at `/admin/users/create`, `/admin/users/state`,
 `/admin/invitations/revoke`, `/admin/plans/listing`,
 `/admin/plans/create`, `/admin/plans/update`,
 `/admin/users/upstream/default`, `/admin/users/upstream/grant`,
-`/admin/users/upstream/remove`,
+`/admin/users/upstream/add`, `/admin/users/upstream/remove`,
 `/admin/budget/instance`, `/admin/budget/instance/remove`,
 `/admin/profiles/create`, `/admin/profiles/default`, `/admin/profiles/prepaid`,
 `/admin/profiles/update`, `/admin/profiles/delete`, `/admin/profiles/rule`,
@@ -218,7 +218,8 @@ admin actions at `/admin/users/create`, `/admin/users/state`,
 `/admin/billing/topup/reenable`,
 `/admin/routing/mode`, `/admin/routing/model-policy`,
 `/admin/routing/model-policy/remove`, `/admin/routing/metadata`,
-`/admin/routing/metadata/remove`; statics at
+`/admin/routing/metadata/remove`, `/admin/routing/capacity`,
+`/admin/routing/capacity/remove`; statics at
 `/static/dashboard.css`, `/static/dashboard.js`, `/static/chart.js`,
 `/static/favicon.svg`, `/static/theme.css`. The per-surface behavior of each
 family is owned by its deep dive, not by this index.
@@ -395,17 +396,23 @@ Deep dives: [Routing and quota](deep-dive-routing.md),
 ### 9. Persistence (SQLite)
 
 `rust/src/db/` (`connection.rs` serialized `tokio-rusqlite` gate with
-`bundled`/`backup` features, explicit caller-owned transactions;
-`migrations.rs` checksum-validated runner; `repositories.rs` typed
-account/catalog/model/request/ping/dashboard/usage plus health persistence;
-`mod.rs` facade; feature-gated `qualification.rs` tooling-only collector)
-is the only persistence boundary. `db/` owns only the `backup_to` snapshot
+`bundled`/`backup` features and explicit caller-owned transactions;
+`migrations.rs` checksum-validated runner; `domains/` production persistence
+owners for identity, sessions, registration, policy, accounts, lifecycle,
+billing, coordinator, catalog, models, ping, dashboard, usage, health, metrics,
+public statistics, read models, and retention; `types.rs` shared DTOs;
+`contract/` typed operation catalog/port, declaration checks, and SQLite
+contract adapter; `mod.rs` facade; feature-gated `qualification.rs`
+tooling-only collector) owns the persistence boundary. Production domain SQL
+runs through `db/sql.rs::Connection` closures under `db/domains/`; M013's
+checked entry points enforce `OperationSpec` declarations for calls routed
+through them, not every SQL closure. `db/` owns only the `backup_to` snapshot
 primitive; backup orchestration lives in `operations/backup.rs` and crash
 repair in `runtime_lifecycle/recovery.rs` plus coordinator reconciliation.
-Migrations (`rust/assets/db/migrations/`,
-currently v1–v87 with `checksums.json`) are embedded and immutable; commit or
-ownership ambiguity fails closed; startup reconciliation repairs only covered
-states. Repositories accept no unbounded diagnostic content and never store
+Migrations (`rust/assets/db/migrations/`, currently v1–v91 with
+`checksums.json`) are embedded and immutable; commit or ownership ambiguity
+fails closed; startup reconciliation repairs only covered states.
+Repositories accept no unbounded diagnostic content and never store
 credentials, prompts, raw bodies, or cache keys.
 
 Deep dive: [Database](deep-dive-database.md).

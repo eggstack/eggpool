@@ -1,12 +1,14 @@
 """Non-shipping comparison tooling; authorizes no production change.
 
-M009 remains blocked on representative hardware.
+This comparison tooling is independent of the closed public-production M009
+qualification evidence and makes no production change.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import math
 import re
@@ -25,16 +27,14 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / "scripts/qualification_sbc.py"
 RUNNER_WALL_TIMEOUT_SECONDS = 3600.0
 MAX_STRING_BYTES = 512
-MAX_JSON_DEPTH = 6
+MAX_JSON_DEPTH = 8
 MAX_JSON_ITEMS = 128
 PUBLIC_CAPACITY_VALUES = frozenset({"public", "inherit", "local"})
 RUNNER_STATUSES = frozenset({"pass", "fail", "blocked"})
 SENSITIVE_KEY_PARTS = (
     "apikey",
-    "token",
     "password",
     "secret",
-    "prompt",
     "body",
     "account",
     "principal",
@@ -45,6 +45,37 @@ SENSITIVE_KEY_PARTS = (
     "reason",
     "message",
 )
+TOKEN_METRIC_WORDS = frozenset(
+    {
+        "input",
+        "output",
+        "total",
+        "prompt",
+        "completion",
+        "cached",
+        "cache",
+        "read",
+        "write",
+        "reasoning",
+        "billable",
+        "reported",
+        "max",
+        "min",
+        "average",
+        "avg",
+        "per",
+        "request",
+        "sum",
+        "delta",
+        "canonical",
+        "upstream",
+        "downstream",
+        "observed",
+        "estimated",
+        "uncached",
+        "used",
+    }
+)
 
 JsonValue: TypeAlias = (
     str | int | float | bool | None | list["JsonValue"] | dict[str, "JsonValue"]
@@ -53,11 +84,43 @@ InvocationStatus: TypeAlias = Literal[
     "completed", "timed_out", "unavailable", "not_invoked"
 ]
 
+_SECRET_KEYWORD = (
+    r"(?:api[\s_-]?key|access[\s_-]?token|refresh[\s_-]?token|auth[\s_-]?token|"
+    r"token|password|passwd|secret|prompt|body)"
+)
+_SECRET_SEPARATOR = (
+    r"(?:\s*[:=]\s*|\s+(?:(?:is|was|are|were)\s+set\s+to|set\s+to|"
+    r"is|was|are|were|equals)\s+)"
+)
+_SECRET_VALUE = r"(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s,;]+)"
 _SECRET_ASSIGNMENT = re.compile(
-    r"(?i)(api[_-]?key|token|password|secret)(\s*[:=]\s*)\S+"
+    rf"(?i)\b({_SECRET_KEYWORD})({_SECRET_SEPARATOR}){_SECRET_VALUE}"
 )
 _BEARER = re.compile(r"(?i)bearer\s+\S+")
+_TOKEN_LIKE = re.compile(
+    r"\b(?:sk-|pk-|epk1_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|xox[baprs]-|AKIA)"
+    r"[A-Za-z0-9_-]+"
+)
+_DSN = re.compile(
+    r"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|redis|rediss|sqlite)://[^\s\"'<>]+"
+)
 _URL = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+_IP_ADDRESS = re.compile(
+    r"(?<![\w:])(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|::1|(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4})(?=:[0-9]{1,5}\b|[^\w:]|$)",
+    re.IGNORECASE,
+)
+_HOST_PORT = re.compile(
+    r"\b(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?\.)+[A-Z]{2,63}(?::[0-9]{1,5})?\b",
+    re.IGNORECASE,
+)
+
+
+def _redact_ip_address(match: re.Match[str]) -> str:
+    try:
+        ipaddress.ip_address(match.group(0))
+    except ValueError:
+        return match.group(0)
+    return "<address-redacted>"
 
 
 @dataclass(frozen=True)
@@ -106,14 +169,20 @@ class ComparisonArguments(argparse.Namespace):
     target_class: str
 
 
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    return text.encode("utf-8", "replace")[:max_bytes].decode("utf-8", "ignore")
+
+
 def _bounded_text(value: str) -> str:
     text = " ".join(value.replace("\x00", " ").split())
     text = _BEARER.sub("Bearer <redacted>", text)
     text = _SECRET_ASSIGNMENT.sub(r"\1\2<redacted>", text)
-    text = re.sub(r"\bsk-[A-Za-z0-9_-]+", "<redacted>", text)
-    text = re.sub(r"\bepk1_[A-Za-z0-9_-]+", "<redacted>", text)
+    text = _TOKEN_LIKE.sub("<redacted>", text)
+    text = _DSN.sub("<dsn-redacted>", text)
     text = _URL.sub("<url-redacted>", text)
-    return text.encode("utf-8", "replace")[:MAX_STRING_BYTES].decode("utf-8", "replace")
+    text = _IP_ADDRESS.sub(_redact_ip_address, text)
+    text = _HOST_PORT.sub("<host-redacted>", text)
+    return _truncate_utf8(text, MAX_STRING_BYTES)
 
 
 def _absolute_path(path: Path) -> Path:
@@ -289,9 +358,56 @@ def _invoke_runner(
     return RunnerExecution("completed", result.returncode, report)
 
 
+def _token_metric_key(key: str) -> bool:
+    words = [word for word in re.split(r"[^a-z0-9]+", key.casefold()) if word]
+    if not words:
+        return False
+    if "tokens" in words:
+        return all(
+            word == "tokens" or word in TOKEN_METRIC_WORDS or word.isdigit()
+            for word in words
+        )
+    if len(words) >= 2 and words[-2:] == ["token", "count"]:
+        return all(word in TOKEN_METRIC_WORDS or word.isdigit() for word in words[:-2])
+    return False
+
+
 def _sensitive_key(key: str) -> bool:
+    if _token_metric_key(key):
+        return False
     normalized = re.sub(r"[^a-z0-9]", "", key.casefold())
+    if "token" in normalized or "prompt" in normalized:
+        return True
     return any(part in normalized for part in SENSITIVE_KEY_PARTS)
+
+
+def _bounded_key(key: str) -> str:
+    bounded = _bounded_text(key)
+    raw = key.encode("utf-8", "replace")
+    if bounded == key and len(raw) <= MAX_STRING_BYTES:
+        return bounded
+    digest = hashlib.sha256(raw).hexdigest()[:16]
+    suffix = f"~{digest}"
+    prefix = _truncate_utf8(bounded, MAX_STRING_BYTES - len(suffix))
+    return f"{prefix}{suffix}"
+
+
+def _unique_bounded_key(key: str, used: set[str]) -> str:
+    candidate = _bounded_key(key)
+    if candidate not in used:
+        used.add(candidate)
+        return candidate
+    raw = key.encode("utf-8", "replace")
+    counter = 0
+    while True:
+        material = raw if counter == 0 else raw + f"\x00{counter}".encode()
+        suffix = f"~{hashlib.sha256(material).hexdigest()[:16]}"
+        prefix = _truncate_utf8(candidate, MAX_STRING_BYTES - len(suffix))
+        alternative = f"{prefix}{suffix}"
+        if alternative not in used:
+            used.add(alternative)
+            return alternative
+        counter += 1
 
 
 def _sanitize_json(value: object, depth: int = 0) -> JsonValue:
@@ -309,11 +425,19 @@ def _sanitize_json(value: object, depth: int = 0) -> JsonValue:
     if isinstance(value, dict):
         entries = cast("dict[object, object]", value)
         safe: dict[str, JsonValue] = {}
+        used_keys: set[str] = set()
         for key, item in list(entries.items())[:MAX_JSON_ITEMS]:
             if isinstance(key, str) and not _sensitive_key(key):
-                safe[_bounded_text(key)] = _sanitize_json(item, depth + 1)
+                safe[_unique_bounded_key(key, used_keys)] = _sanitize_json(
+                    item, depth + 1
+                )
         return safe
     return None
+
+
+def sanitize_json(value: object) -> JsonValue:
+    """Bound, redact, and validate an external value before publication."""
+    return _sanitize_json(value)
 
 
 def _contains_number(value: JsonValue) -> bool:

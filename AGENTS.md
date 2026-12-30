@@ -30,7 +30,8 @@ providers/transport → `deep-dive-providers.md`; reload/restart →
   package version, `server/` thin HTTP adapters, `coordinator/` +
   `coordinator/streaming/` (`coordinator.rs`, `execution.rs`, `terminal.rs`,
   `timeout.rs`, `types.rs`, `diagnostics.rs` behind `mod.rs`) request lifecycle,
-  `request/` admission,
+  `coordination/` shared multi-instance coordination ports and their
+  PostgreSQL implementation, `request/` admission,
   `wire/` protocol codecs, `routing/` + `accounts/` +
   `catalog/` + `quota/` + `health/` selection, `model_router.rs` affinity,
   `identity.rs` + `web_session.rs` + `user_budget.rs` + `instance_budget.rs` +
@@ -55,7 +56,11 @@ providers/transport → `deep-dive-providers.md`; reload/restart →
   settlement record, and delivery (the `public-paid` boundary),
   `runtime_lifecycle/` generations + `reload.rs` +
   `task_supervisor.rs` + `security_events.rs`, `operations/` local lifecycle, `db/` +
-  `rust/assets/db/migrations/` v1–v87 immutable.
+  `rust/assets/db/migrations/` v1–v91 immutable +
+  `rust/assets/db/postgres/` frozen v87 baseline, the PostgreSQL-only v88
+  coordination schema, the paired v89 security-event CHECK migration, the
+  paired v90 payment-replay migration, and the paired v91 capacity-policy
+  migration.
 - Reusable policy crates: `rust/crates/eggpool-model-routing/` (neutral validation/compilation only; selector execution and affinity cache stay in `rust/src/`), `rust/crates/eggpool-client-config/` (portable Codex/OpenCode projection, profiles, `epc1` tokens, V1/V2 renderers, TOML/JSONC-preserving mutation; EggPool `Config`/catalog/DB/key/endpoint/CLI/file IO stays in `rust/src/operations/integrations.rs`), `rust/crates/eggpool-provider-profile/` (secret-free sans-I/O provider-profile contract plus the canonical bundled asset at `assets/_provider_profiles.toml`; `rust/src/provider_profile.rs` is the only EggPool reader), `rust/crates/eggpool-wire/` (neutral sans-I/O wire kernel; execution stays in `rust/src/`), `rust/crates/eggpool-connect/` (narrow `eggpool-connect` binary: plan/install/verify/backups/restore/remove with byte-exact backups, atomic writes, automatic rollback; no Axum/SQLite/Eggress, no proxy/agent/daemon).
 - Tooling only (never a runtime fallback): repo-root `pyproject.toml`, `scripts/`, `tests/tooling/`. `scripts/qualification_sbc.py` is the sole physical-SBC runner (loopback-only, aggregate-only, non-CI). `scripts/qualification_public_candidate_comparison.py` is non-shipping comparison tooling that drives that runner twice, refuses any config fixture that does not declare `[deployment].capacity = "public"`, and reports paired observed facts without a verdict; it authorizes no production change, and M009 ran the comparison and closed with a negative outcome, so the shipped runtime flavour and transport ceilings are unchanged. Native tests live in `rust/tests/` (serial; there is no `coordinator_c012`; streaming files are `coordinator.rs`, `execution.rs`, `terminal.rs`, `timeout.rs`, `types.rs`, `diagnostics.rs`).
 - Config resolution: `--config` > `$EGGPOOL_CONFIG` > `~/.config/eggpool/config.toml` > `./config.toml`. Provider/upstream keys come from environment/`.env`, never committed; the server key lives under `[server]` (`api_key` via `eggpool newkey`, or `api_key_env`). Examples: `rust/config.example.toml`, `rust/config.local.example.toml`, `rust/config.sbc.example.toml`.
@@ -131,20 +136,85 @@ dir, then `serve` (it daemonizes), curl, `stop`.
 - Operator routing policy lives in SQLite (v69), not configuration: a stored
   row overrides, absence inherits the config baseline and then the upstream
   fact, and an unreadable snapshot fails closed. `models.expose_mode` stays
-  parseable but inert; the stored mode drives discovery. Do not add rank,
-  window, or capacity columns without their milestone.
+  parseable but inert; the stored mode drives discovery. Capacity caps are
+  v90 rows (`key_kind` provider / provider_model / account) with
+  `max_concurrent`, `queue_depth`, `wait_budget_ms`, and `enabled`; a
+  disabled or zero cap contributes no permit, and every applicable key
+  intersects. Do not add rank, window, or new capacity columns without
+  their milestone.
+- `routing-policy-capacity` M003 owns the closed `provider`, `provider_model`,
+  and `account` cap vocabulary. Single-mode caps remain process-owned in
+  `rust/src/routing/capacity.rs`; multi-mode enforcement also uses lease-backed
+  PostgreSQL v88 coordination permits from that same vocabulary. The router
+  acquires the canonical shared set after local admission and the probe check,
+  before shared quota; the live node lease fences shared usage and failures
+  fail closed. M003's process-owned queue/wait/overflow and metrics remain
+  unchanged; no shared queue or new refusal is introduced. Do not add a cap
+  kind, queue, refusal, schema, configuration leaf, or routing score. Do not
+  add a semaphore to `providers/client_pool.rs` or reuse
+  `routing.inflight_penalty` as a cap.
 
+- The shared persistence contract lives in `rust/src/db/contract/` and the
+  schema authority is `rust/assets/db/schema_manifest.json` validated by
+  `db::schema_manifest`; domain modules call typed operations, and only
+  `rust/src/db/` adapters may import a driver or embed SQL. `tests/tooling/test_persistence_boundary.py`
+  enforces the shrinking unported-module allowance. Existing `Database`
+  compatibility wrappers stay through the M003-M005 domain ports. Never change
+  schema, migrations, or the trigger-effect manifest without the ADR-0042
+  paired-migration rule. PostgreSQL is a default-on `postgres` feature behind
+  the same contract; `rust/src/db/postgres.rs` owns the bounded pool/TLS/lease
+  and `db/sql.rs` the narrow adapter (no SQL transpiler or automatic SQL
+  translation). SQLite v1–v91 and `rust/assets/db/migrations/checksums.json`
+  are immutable; the v87 PostgreSQL baseline and
+  `rust/assets/db/postgres/checksums.json` are generated only by
+  `scripts/generate_postgres_schema.py --write`. SQLite-only maintenance and
+  backup commands must type-refuse under PostgreSQL, `[database].url_env` names
+  the environment variable (never the URL), and `[database].backend` is
+  restart-required with no SQLite fallback. `[cluster].mode = "multi"` is a
+  separate restart-required selection, valid only with an operator-public
+  profile, `[database].backend = "postgres"`, and the compiled `postgres`
+  feature; never silently downgrade it to single mode or SQLite. Shared SQL
+  must stay portable to both backends: boolean aggregates use
+  `SUM(CASE WHEN ... THEN 1 ELSE 0 END)` and nullable filter parameters carry
+  `CAST(?N AS TEXT)`; `tests/tooling/test_postgres_sql_portability.py` guards
+  both classes and `postgres_read_compatibility` executes the affected reads
+  on both backends. PostgreSQL shared-coordination transactions acquire each
+  operation's sorted, deduplicated session advisory locks before `BEGIN` so
+  the `SERIALIZABLE` snapshot is taken after the lock wait; keep the
+  in-transaction advisory locks as reentrant defense, unlock in reverse order on
+  every exit, and discard the pooled lease on any partial-acquire or unlock
+  failure. PostgreSQL coordination hot paths keep the M025/M026 boundaries:
+  lock keys normalize sorted/deduplicated with exclusive dominating shared;
+  non-node keys stay exclusive, only hot operations share the node key, and
+  `renew_node_lease` is the sole node-lease writer under the exclusive node
+  lock (30 s TTL, 10 s renewal due cadence; missing/expired lease fails closed,
+  with `consume_token_rate`'s documented point-in-time exception). Hot
+  operations verify the live lease read-only, active reads filter expiry, and
+  bounded `prune_expired` is the sole reclaimer; do not restore per-request
+  lease writes or broad expiry DELETEs. Each physical connection owns its
+  bounded prepared-statement cache (dropped with the connection), and
+  `last_insert_rowid()` resolves `eggpool_lastval()` lazily and fallibly. Only
+  PostgreSQL `DatabaseError::BackendBusy` on a direct publication/finalization
+  path maps to `EndpointError::BackendBusy` (HTTP `503`, `Retry-After: 5`,
+  stable `service_busy` code, secret-free body); generic database errors, SQLite
+  busy, and `PublicationError::Compensation` stay non-overload. Transport
+  ceilings (1,024 connections and 1,024 in-flight requests), the
+  `current_thread` runtime, PostgreSQL pool range/timeout, finalization
+  supervisor capacity 256, raw-body budgets, and fairness defaults remain
+  operating boundaries; see `docs/deployment.md` ("Scaling and overload
+  guidance") and `architecture/deep-dive-database.md`.
 - `rust/src/config_reload_policy.rs::classify_transition` is the only
   reload-vs-restart authority. Mutation paths classify before atomic replace;
   server `rehash` reclassifies before publication. Mixed changes are wholly
   restart-required; diagnostics stay secret-free. `[integrations].advertise_base_url`
   is live-reloadable profile output only and never changes the listen socket;
   do not overload `[server].host` for client advertisement.
-- An `accounts.*` leaf that carries an authorization fact must pin a suffix
-  rule inside `config_reload_policy::disposition_for`. The `accounts.` prefix
-  arm is `Live`, and an exact `FIELD_DISPOSITIONS` row can never match a path
-  that carries an account id, so the redistribution attestation leaf is
-  classified there instead.
+- Account identity carries no legal attestation. The retired
+  `redistribution_approved` key is tolerated for one release as an ignored,
+  unserialized `Option<bool>` on `AccountConfig`; operator-public profiles
+  require at least one enabled upstream account, and upstream terms compliance
+  is the operator's responsibility. Reload policy carries no row for the
+  retired key.
 - The public site is gated twice: the router mounts `/site` only under an
   operator-public deployment profile, and `server/middleware.rs::authenticate`
   returns early for a public path before the access-state read. Do not add

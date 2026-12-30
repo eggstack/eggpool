@@ -76,6 +76,14 @@ impl TryFrom<&str> for BackoffReason {
     }
 }
 
+impl std::str::FromStr for BackoffReason {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 /// Failure category used by health state; retry decisions belong to routing.
 pub type FailureCategory = BackoffReason;
 

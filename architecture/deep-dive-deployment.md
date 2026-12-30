@@ -40,6 +40,77 @@ not depend on the CLI runtime adapter. The CLI adapter in
 `rust/src/runtime.rs` retains prompts, human output, and exit-code mapping.
 `eggpool serve` runs detached by default; `--verbose` selects foreground mode.
 
+## Server startup and database prerequisite
+
+Every server entry path runs the shared startup database preparation before
+coordination, lease acquisition, background-task setup, or serving. The normal
+`run_with_digest` path opens and validates the configured database, runs and
+validates migrations, then binds its listener; a database/schema/migration
+failure aborts before that bind and never falls back to SQLite. The embedded
+`serve_listener` paths receive an already-open database and a caller-owned,
+already-bound listener, then run the same migration preparation before
+coordination/tasks or accepting traffic; they cannot order the caller's prior
+bind.
+
+A valid multi-mode instance (operator-public profile, PostgreSQL backend, and
+compiled `postgres` feature) also uses the existing v88 coordination store for
+shared capacity permits. The router acquires a shared permit set after M003's
+local lease and the probe check, before shared hard-quota reservation and
+upstream submission. Permit usage is tied to the current unexpired node lease
+and fencing epoch; database-time expiry, renewal, and bounded cleanup recover
+permits after failure. A store or lease failure fails closed for new attempts,
+while an already-admitted stream may drain during lease loss. Single mode and
+SQLite retain the process-owned in-memory registry and run no shared capacity
+SQL.
+
+Global background tasks use a separate fenced PostgreSQL leader lease per
+task kind, with one code-owned 60-second database-time TTL and a derived
+TTL/3 (20-second) renewal cadence in the coordination owner; no schema or
+configuration leaf carries the cadence. The supervisor renews during an active
+callback, aborts the callback and reports `LeaderUnavailable` on renewal
+failure, and aborts/awaits the renewal task on every callback exit. A follower
+can acquire only after database-time expiry and a stale holder cannot renew,
+release the new holder, or commit a fenced write. Failover is bounded by the
+lease window only while database time and the scheduler are healthy; an outage
+or host stall prevents both renewal and takeover. Mixed-version fleets may
+observe different TTLs until all nodes are upgraded together. The same leader owns the
+fenced `billing_delivery` callback's bounded duties (plan-period expiry,
+settlement delivery, top-up delivery, and billing diagnostic summary refresh),
+so only one node advances or publishes the diagnostic snapshot at a time. The
+snapshot is derived diagnostic state; strict money and auth state is never
+lease-cached, and no request handler scans full billing history.
+
+Shared admission fairness and raw-body reservation coordination use
+namespace-scoped hashed advisory keys (M032). Independent principals do not
+serialize behind one global coordination lock, while a configured exact global
+fairness limit still serializes its own global token bucket by contract. A
+new tracked fairness or raw-body principal takes a narrow namespace gate so
+concurrent first-time principals cannot exceed `max_tracked_principals`;
+existing-principal operations do not take that gate. The gate pre-lock is
+acquired before `BEGIN`, so the serializable snapshot still follows every
+lock wait. Lock keys carry namespace + hash, not raw principal identifiers.
+Limits, refusals, retry-after values, node-lease fencing, the five-second
+`lock_timeout`, and residual-lock cleanup are unchanged; this is a lock-scope
+correction, not a capacity claim.
+
+Shared authentication throttles follow the same keyed-lock discipline (M036):
+login account/IP, registration, and personal-token operations lock hashed
+namespace keys instead of one global auth lock, while exact limits, windows,
+bucket capacity, oldest-row eviction, typed verdicts, HTTP statuses, CSRF and
+cookie behavior, and `Retry-After` stay unchanged. New or expired keys take
+only the narrow login-bucket or registration-bucket namespace gate before
+`BEGIN`; existing active keys do not. Shared throttle state remains fenced by
+the live node lease and fails closed, and single mode/SQLite keeps the
+process-local throttle. Each serving process also owns one Argon2 hash/verify
+worker budget derived from available CPU parallelism, clamped to 2–8 workers
+with roughly 19 MiB per active worker (at most about 152 MiB at the ceiling)
+and a bounded five-second permit wait that returns the existing typed refusal
+when saturated. There is no configuration or environment knob, permits stay
+owned by the blocking worker across caller cancellation, and no capacity
+envelope is claimed; representative hardware measurement remains M038's job.
+A mixed-version fleet keeps the same throttle rows and policy, but upgrading
+all nodes together is needed for uniform lock scope and worker budgets.
+
 ## Installation
 
 ### `scripts/install.sh`
@@ -88,6 +159,38 @@ ThinLTO is an ephemeral comparison only; it is not enabled in the Cargo release
 profile without reproducible size/runtime benefit and complete supported-target
 qualification. SBC characterization is descriptive, not hardware-CI or a
 release threshold.
+
+The separate `scripts/qualification_public_scale.py` runner is tooling-only: it
+records a three-topology finite/paced-stream matrix and failure scenarios, runs
+the bounded functional smoke, and owns the additive M038 capacity-audit mode.
+`--functional-only` checks rendered fixtures with the shipped parser and only
+starts a local SQLite health smoke; PostgreSQL stops after parser validation so
+no non-disposable database is contacted. `--capacity-audit` renders the M038
+SQLite or PostgreSQL multi-node fixture to private temporary paths with unique
+loopback ports, starts the shipped binary and controlled loopback provider and
+billing fixtures, and exercises the six cross-surface scenarios (admission
+coordination and node-lease loss, settlement/top-up drain and leader failover,
+operator/billing reads, public surfaces, authentication throttles and hash
+workers, and financial write concurrency) with machine-readable correctness
+audits. Representative mode also runs the existing 51-cell matrix against the
+operator-supplied PostgreSQL endpoint for PostgreSQL cells.
+
+Capacity evidence is classified only from observed host, PostgreSQL probe,
+database-environment-name, clean-commit, and binary facts; the report validator
+recomputes the class and rejects a forged or inconsistent report. The mode
+writes schema `qualification-public-production-capacity.v1` under
+`artifacts/qualification/public-production-m038/` by default, uses the shared
+fail-closed sanitizer/validator before publication, reaps every child with
+bounded teardown, aborts without a report on cleanup or validation failure, and
+withholds a scenario capacity fact on any failed correctness audit. A
+developer/functional run stays `functional_only`/`qualification_failed` with
+`qualification_evidence: false`; representative execution requires Linux host
+facts, a real PostgreSQL service, and a clean commit, and remains an operator
+step. Measured limits, residual degradation, and explicit unmeasured surfaces
+will be recorded in `docs/deployment.md` only from the retained representative
+report. Missing capacity evidence stays blocked/not-run. This tool does not
+replace `qualification_sbc.py` or weaken its physical Linux/aarch64 refusal;
+see the retained [M009 result](../artifacts/qualification/public-production-m009/README.md).
 
 ## Desktop helper release pipeline
 
@@ -322,3 +425,4 @@ Automatic backup task (zip archives):
 - `eggpool connect`/`logout` don't silently restart
 - Daemon mode is default for `eggpool serve`
 - `--verbose` for foreground mode
+- The single fenced `billing_delivery` tick drains bounded settlement and top-up pages concurrently under fixed code-owned in-flight/page limits and per-duty shares, and advances at most one bounded diagnostic-summary page per incomplete scan; the bounds are not configuration leaves and imply no throughput or delivery-latency guarantee. Ambiguous deadline/cancellation/lease-loss sends remain pending and retry under the same idempotency key, and a complete diagnostic snapshot is published only when all three scans of one pass finish.

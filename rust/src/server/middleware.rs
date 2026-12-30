@@ -1,6 +1,8 @@
-use super::inference::{error_body_response, surface_for_path};
+use super::inference::{
+    endpoint_error_response_with_detail, error_body_response, surface_for_path,
+};
 use super::*;
-use crate::coordinator::endpoint_error_body;
+use crate::coordinator::{endpoint_error_body, endpoint_error_body_for};
 
 struct InferenceAdmissionSeed {
     lease: std::sync::Arc<crate::runtime_lifecycle::GenerationLease>,
@@ -111,8 +113,18 @@ pub(super) async fn authenticate(
         );
         return unauthorized("Invalid or missing API key");
     }
-    if token_candidate.is_some() && !crate::web_session::personal_token_attempt_allowed(token_peer)
-    {
+    let personal_token_allowed = if token_candidate.is_some() {
+        match state.coordination.as_ref() {
+            Some(coordination) => match coordination.personal_token_allowed(token_peer).await {
+                Ok(allowed) => allowed,
+                Err(_) => return auth_unavailable(),
+            },
+            None => crate::web_session::personal_token_attempt_allowed(token_peer),
+        }
+    } else {
+        true
+    };
+    if token_candidate.is_some() && !personal_token_allowed {
         state.record_security_event(
             crate::security_events::SecurityEventCode::AgentTokenThrottled,
             crate::security_events::SecurityEventOutcome::Throttled,
@@ -139,65 +151,35 @@ pub(super) async fn authenticate(
             None,
             lease.generation().capacity().is_declared_public(),
         );
-        let limiter = state.admission_fairness.clone();
+        let limiter = state
+            .coordination
+            .is_none()
+            .then(|| state.admission_fairness.clone());
         let token = token_candidate.map(str::to_owned);
         let required_scope = crate::identity::required_agent_scope(&path);
         let accounting = state.server.accounting_enabled();
-        let read = state
-            .database
-            .call_with_read_kind(
-                crate::db::ReadKind::CredentialAdmission,
-                move |connection| {
-                    let (access_state, principal) =
-                        crate::identity::access_state_and_principal_with(
-                            connection,
-                            token.as_deref(),
-                            |access_state| !legacy_server_key_allowed(Some(access_state)),
-                        )?;
-                    let may_admit = principal.as_ref().is_some_and(|principal| {
-                        principal.user_id.is_some()
-                            && required_scope.is_none_or(|scope| principal.has_scope(scope))
-                    });
-                    let mut admission_facts = None;
-                    let mut admission_read_failed = false;
-                    if may_admit && let Some(service) = model_policy_service.as_ref() {
-                        let certified =
-                            limiter.certify_global_refusal(fairness_policy, Instant::now());
-                        if certified.is_none() {
-                            match crate::request::admission_facts::read_with_connection(
-                                connection,
-                                service,
-                                routing_policy_service.as_ref(),
-                                principal
-                                    .as_ref()
-                                    .and_then(|principal| principal.user_id.as_deref())
-                                    .unwrap_or_default(),
-                                accounting,
-                            ) {
-                                Ok(facts) => admission_facts = Some(facts),
-                                Err(_) => admission_read_failed = true,
-                            }
-                        }
-                    }
-                    Ok((
-                        access_state,
-                        principal,
-                        admission_facts,
-                        admission_read_failed,
-                    ))
-                },
-            )
-            .await;
+        let read = crate::db::domains::admission::credential_admission(
+            &state.database,
+            token,
+            required_scope,
+            model_policy_service,
+            routing_policy_service,
+            fairness_policy,
+            limiter,
+            accounting,
+            |access_state| !legacy_server_key_allowed(Some(access_state)),
+        )
+        .await;
         match read {
-            Ok((access_state, principal, facts, admission_read_failed)) => {
-                prepublication_facts = facts;
-                if admission_read_failed {
+            Ok(read) => {
+                prepublication_facts = read.admission_facts;
+                if read.admission_read_failed {
                     return policy_snapshot_error_response(
                         surface_for_path(&path),
                         crate::coordinator::EndpointError::Internal,
                     );
                 }
-                (access_state, principal)
+                (read.access_state, read.principal)
             }
             Err(_) => return auth_unavailable(),
         }
@@ -290,7 +272,17 @@ pub(super) async fn authenticate(
             crate::security_events::SecurityPrincipalKind::AgentToken,
             None,
         );
-        crate::web_session::record_personal_token_failure(token_peer);
+        if let Some(coordination) = state.coordination.as_ref() {
+            if coordination
+                .record_personal_token_failure(token_peer)
+                .await
+                .is_err()
+            {
+                return auth_unavailable();
+            }
+        } else {
+            crate::web_session::record_personal_token_failure(token_peer);
+        }
     }
     if personal_credential_allowed(&path) && path != "/api/user-budget" {
         if token_candidate.is_none() {
@@ -835,6 +827,16 @@ pub(super) async fn admit_inference_body(
             }
         },
     };
+    if let Err(error) = lease
+        .generation()
+        .inference()
+        .router_handle()
+        .refresh_shared_visibility()
+        .await
+    {
+        tracing::warn!(%error, "shared visibility refresh failed");
+        return coordination_unavailable_response(surface);
+    }
     let Ok(limit) = usize::try_from(lease.generation().config().server.max_request_body_bytes)
     else {
         return error_body_response(
@@ -883,9 +885,20 @@ pub(super) async fn admit_inference_body(
                 None,
                 lease.generation().capacity().is_declared_public(),
             );
-            let certified = state
-                .admission_fairness
-                .certify_global_refusal(global_policy, Instant::now());
+            let certified = match state.coordination.as_ref() {
+                Some(coordination) => {
+                    match coordination
+                        .certify_fairness_global_refusal(global_policy)
+                        .await
+                    {
+                        Ok(certified) => certified,
+                        Err(_) => return coordination_unavailable_response(surface),
+                    }
+                }
+                None => state
+                    .admission_fairness
+                    .certify_global_refusal(global_policy, Instant::now()),
+            };
             if let Some(crate::request::AdmissionFairnessDecision::Limited {
                 retry_after_seconds,
                 scope,
@@ -938,11 +951,17 @@ pub(super) async fn admit_inference_body(
                 lease.generation().config().deployment_profile(),
             ),
         ));
-        admission.token_rate = Some(
-            state
-                .token_rate
-                .with_max_tracked_principals(active_fairness.max_tracked_principals),
-        );
+        admission.token_rate = Some(match state.coordination.as_ref() {
+            Some(coordination) => crate::request::TokenRateAdmission::Shared {
+                max_tracked_principals: active_fairness.max_tracked_principals,
+                node_id: coordination.node_id().to_owned(),
+            },
+            None => crate::request::TokenRateAdmission::Local(
+                state
+                    .token_rate
+                    .with_max_tracked_principals(active_fairness.max_tracked_principals),
+            ),
+        });
         admission.routing_policy = facts.routing_policy;
         // The rate buckets follow the source that will most likely fund the
         // request. It is a prediction only: money and concurrency are decided by
@@ -956,9 +975,20 @@ pub(super) async fn admit_inference_body(
             None,
             lease.generation().capacity().is_declared_public(),
         );
-        let certified = state
-            .admission_fairness
-            .certify_global_refusal(global_policy, Instant::now());
+        let certified = match state.coordination.as_ref() {
+            Some(coordination) => {
+                match coordination
+                    .certify_fairness_global_refusal(global_policy)
+                    .await
+                {
+                    Ok(certified) => certified,
+                    Err(_) => return coordination_unavailable_response(surface),
+                }
+            }
+            None => state
+                .admission_fairness
+                .certify_global_refusal(global_policy, Instant::now()),
+        };
         if let Some(crate::request::AdmissionFairnessDecision::Limited {
             retry_after_seconds,
             scope,
@@ -989,11 +1019,21 @@ pub(super) async fn admit_inference_body(
         profile_minute_rate,
         lease.generation().capacity().is_declared_public(),
     );
-    let fairness_headers = match state.admission_fairness.admit_at(
-        fairness_policy,
-        principal_id.as_deref(),
-        Instant::now(),
-    ) {
+    let fairness_decision = match state.coordination.as_ref() {
+        Some(coordination) => match coordination
+            .admit_fairness(fairness_policy, principal_id.as_deref())
+            .await
+        {
+            Ok(decision) => decision,
+            Err(_) => return coordination_unavailable_response(surface),
+        },
+        None => state.admission_fairness.admit_at(
+            fairness_policy,
+            principal_id.as_deref(),
+            Instant::now(),
+        ),
+    };
+    let fairness_headers = match fairness_decision {
         crate::request::AdmissionFairnessDecision::Disabled => None,
         crate::request::AdmissionFairnessDecision::Allowed { remaining, scope } => {
             Some((remaining, scope))
@@ -1035,12 +1075,21 @@ pub(super) async fn admit_inference_body(
         .map(|length| length.min(INITIAL_RESERVATION_BYTES))
         .unwrap_or(INITIAL_RESERVATION_BYTES);
     let mut reservation =
-        match crate::request::resource_budget::RawBodyReservation::try_acquire_for_request(
+        match crate::request::resource_budget::RawBodyReservation::acquire_for_request(
             initial_reservation,
             &body_budget_context,
-        ) {
+            state.coordination.as_ref(),
+        )
+        .await
+        {
             Ok(reservation) => reservation,
-            Err(refusal) => return backpressure_response(surface, refusal),
+            Err(crate::request::resource_budget::RawBodyAdmissionError::Refused(refusal)) => {
+                return backpressure_response(surface, refusal);
+            }
+            Err(crate::request::resource_budget::RawBodyAdmissionError::Coordination(error)) => {
+                tracing::warn!(%error, "shared raw-body admission coordination failed");
+                return coordination_unavailable_response(surface);
+            }
         };
     let body = std::mem::replace(request.body_mut(), Body::empty());
     // Stream the body in frames, growing the process budget incrementally so
@@ -1066,8 +1115,18 @@ pub(super) async fn admit_inference_body(
                 }
                 if total > accounted {
                     let need = total - accounted;
-                    if let Err(refusal) = reservation.try_grow_for_request(need) {
-                        return backpressure_response(surface, refusal);
+                    if let Err(error) = reservation.try_grow_for_request_async(need).await {
+                        return match error {
+                            crate::request::resource_budget::RawBodyGrowthError::Refused(
+                                refusal,
+                            ) => backpressure_response(surface, refusal),
+                            crate::request::resource_budget::RawBodyGrowthError::Coordination(
+                                error,
+                            ) => {
+                                tracing::warn!(%error, "shared raw-body growth coordination failed");
+                                coordination_unavailable_response(surface)
+                            }
+                        };
                     }
                     accounted = total;
                 }
@@ -1089,6 +1148,11 @@ pub(super) async fn admit_inference_body(
     request.extensions_mut().insert(Arc::new(reservation));
     request.extensions_mut().insert(admission);
     *request.body_mut() = Body::from(collected);
+    // The handler extracts `Bytes`, whose Axum default body limit is 2 MiB
+    // independently of this generation's live limit. The body above already
+    // passed that live limit, so raise the extractor ceiling to the same
+    // value instead of letting a second, unrelated limit reject it.
+    axum::extract::DefaultBodyLimit::max(limit).apply(&mut request);
     let mut response = next.run(request).await;
     if let Some((remaining, scope)) = fairness_headers {
         let headers = response.headers_mut();
@@ -1113,11 +1177,12 @@ fn policy_snapshot_error_response(
     surface: crate::wire::ir::ClientSurface,
     error: crate::coordinator::EndpointError,
 ) -> Response {
-    error_body_response(
-        error.status(),
-        surface,
-        endpoint_error_body(surface, "Member policy unavailable"),
-    )
+    let detail = if error.retry_after_seconds().is_some() {
+        endpoint_error_body_for(surface, &error)
+    } else {
+        endpoint_error_body(surface, "Member policy unavailable")
+    };
+    endpoint_error_response_with_detail(surface, &error, detail, None)
 }
 
 pub(super) fn is_inference_path(path: &str) -> bool {
@@ -1128,6 +1193,17 @@ pub(super) fn is_inference_path(path: &str) -> bool {
             | "/v1/messages"
             | "/v1/responses"
             | "/v1/responses/compact"
+    )
+}
+
+/// Shared coordination storage is required in multi mode. A database failure
+/// fails closed with the existing service-unavailable mapping; no in-memory
+/// limiter fallback is permitted.
+fn coordination_unavailable_response(surface: crate::wire::ir::ClientSurface) -> Response {
+    error_body_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        surface,
+        endpoint_error_body(surface, "Coordination service unavailable"),
     )
 }
 
@@ -1200,7 +1276,14 @@ fn fairness_limited_response(
 }
 
 pub(super) fn validate_server_key(config: &Config) -> Result<(), ServerError> {
-    let key = config.resolved_server_api_key();
+    validate_server_key_near(config, None)
+}
+
+pub(super) fn validate_server_key_near(
+    config: &Config,
+    config_path: Option<&std::path::Path>,
+) -> Result<(), ServerError> {
+    let key = config.resolved_server_api_key_near(config_path);
     if key.as_deref().is_some_and(|value| !valid_key_shape(value)) {
         return Err(ServerError::InvalidApiKey);
     }
@@ -1211,8 +1294,18 @@ pub(super) fn validate_server_access(
     config: &Config,
     access_state: &str,
 ) -> Result<(), ServerError> {
-    validate_server_key(config)?;
-    if access_state == "fresh_uninitialized" && config.resolved_server_api_key().is_none() {
+    validate_server_access_near(config, access_state, None)
+}
+
+pub(super) fn validate_server_access_near(
+    config: &Config,
+    access_state: &str,
+    config_path: Option<&std::path::Path>,
+) -> Result<(), ServerError> {
+    validate_server_key_near(config, config_path)?;
+    if access_state == "fresh_uninitialized"
+        && config.resolved_server_api_key_near(config_path).is_none()
+    {
         return Err(ServerError::StartupConflict {
             detail: "fresh database requires local administrator bootstrap before serving"
                 .to_owned(),
@@ -1220,7 +1313,7 @@ pub(super) fn validate_server_access(
     }
     if access_state == "legacy_unmigrated"
         && !is_loopback_host(&config.server.host)
-        && config.resolved_server_api_key().is_none()
+        && config.resolved_server_api_key_near(config_path).is_none()
     {
         return Err(ServerError::InvalidApiKey);
     }
@@ -1316,6 +1409,30 @@ mod tests {
     use crate::server::ServerState;
     use axum::http::{HeaderMap, HeaderValue, header};
     use std::time::Instant;
+
+    #[test]
+    fn server_access_validation_reads_the_key_from_the_adjacent_env_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let config_path = root.join("config.toml");
+        let env_name = format!("EGGPOOL_CYCLE17_MIDDLEWARE_KEY_{}", std::process::id());
+        std::fs::write(
+            root.join(".env"),
+            format!("{env_name}=server-key-from-file\n"),
+        )
+        .expect("env file writes");
+        let mut config = crate::Config::default();
+        config.server.api_key_env = env_name;
+        assert!(
+            super::validate_server_access(&config, "fresh_uninitialized").is_err(),
+            "without the env file the fresh database has no server key"
+        );
+        assert!(
+            super::validate_server_access_near(&config, "fresh_uninitialized", Some(&config_path))
+                .is_ok(),
+            "the adjacent env file supplies a valid server key"
+        );
+    }
 
     #[test]
     fn global_server_key_is_valid_only_before_identity_cutover() {
@@ -1446,6 +1563,7 @@ mod tests {
         let public = ServerState {
             api_key: Some("test-server-key-12345678".to_owned()),
             deployment_profile: DeploymentProfile::Local,
+            cluster_mode: crate::config::ClusterMode::Single,
             accounting_enabled: false,
             payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
@@ -1623,5 +1741,86 @@ mod tests {
         ] {
             assert!(!is_public_site_path(path), "{path} is not a public path");
         }
+    }
+}
+
+#[cfg(test)]
+mod overload_policy_snapshot_tests {
+    use super::{backpressure_response, fairness_limited_response, policy_snapshot_error_response};
+    use crate::coordinator::EndpointError;
+    use crate::request::resource_budget::RawBodyBudgetRefusal;
+    use crate::wire::ir::ClientSurface;
+    use axum::http::{StatusCode, header::RETRY_AFTER};
+    use serde_json::Value;
+
+    async fn inspect(
+        response: axum::response::Response,
+    ) -> (StatusCode, axum::http::HeaderMap, Value) {
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("response body reads");
+        let value: Value = serde_json::from_slice(&bytes).expect("response body is JSON");
+        (status, headers, value)
+    }
+
+    #[tokio::test]
+    async fn policy_snapshot_busy_returns_overload_with_retry_after_and_code() {
+        let response = policy_snapshot_error_response(
+            ClientSurface::ChatCompletions,
+            EndpointError::BackendBusy,
+        );
+        let (status, headers, value) = inspect(response).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            headers
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("5")
+        );
+        assert_eq!(value["error"]["code"], "service_busy");
+        assert_eq!(value["error"]["message"], "Service temporarily busy");
+    }
+
+    #[tokio::test]
+    async fn policy_snapshot_internal_error_keeps_existing_body_and_no_retry_after() {
+        let response =
+            policy_snapshot_error_response(ClientSurface::ChatCompletions, EndpointError::Internal);
+        let (status, headers, value) = inspect(response).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(headers.get(RETRY_AFTER).is_none());
+        assert_eq!(value["error"]["message"], "Member policy unavailable");
+        assert!(value["error"].get("code").is_none());
+    }
+
+    #[tokio::test]
+    async fn existing_429_backpressure_and_fairness_responses_are_unchanged() {
+        let backpressure =
+            backpressure_response(ClientSurface::ChatCompletions, RawBodyBudgetRefusal::Global);
+        let (status, headers, _value) = inspect(backpressure).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            headers
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("1")
+        );
+        assert_eq!(
+            headers.get("x-eggpool-admission-scope").unwrap(),
+            "body_global"
+        );
+
+        let fairness = fairness_limited_response(ClientSurface::ChatCompletions, 3, "global");
+        let (status, headers, value) = inspect(fairness).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            headers
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("3")
+        );
+        assert_eq!(headers.get("x-eggpool-admission-scope").unwrap(), "global");
+        assert_eq!(value["error"]["code"], "short_window_rate_limited");
     }
 }

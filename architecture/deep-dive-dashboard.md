@@ -184,6 +184,26 @@ a one-time token a canonical would either drop or publish, and the favicon fallb
 code-owned digest on the same route as an operator icon because `img-src 'self'` would refuse
 an embedded one.
 
+### Bounded operator reads and billing diagnostic states
+
+`/admin/users` and `/admin/plans` issue a constant number of database operations
+independent of the bounded row count instead of awaiting per-row detail reads.
+User facts are fetched in grouped batch operations (spend preferences, budget
+rules, credentials, stored upstream grants, bindings, and profile assignments)
+through the owning repositories, and plan details are fetched through one
+`CommercialPlanService::details` call; ordering, the 500-user page limit, form
+fields, authorization, and degraded error text are unchanged.
+
+`/admin/billing` replaces request-time full-history aggregates with the bounded
+diagnostic summary read and explicit state labels. An unavailable or
+not-yet-computed summary renders an explicit unknown warning, an active refresh
+renders its completed-scan progress, a stale snapshot renders its completion
+timestamp and is labelled as the last complete snapshot rather than current
+zeros, and a truncated findings list names the total mismatched bucket count.
+The page also keeps its existing bounded 200-row settlements and balances lists.
+No handler in `dashboard/billing.rs` or `health.rs` may call
+`delivery_counts`, `unbillable_request_count`, or `reconciliation`.
+
 ### Plan authoring in the console
 
 `/admin/plans` is the primary authoring surface for a plan. Its create and edit forms post to
@@ -261,8 +281,15 @@ Public presentation rules:
   and only the standalone prompt carries `.site-block-link`.
 - **Display names.** `published_model_label` returns a display name only for
   an identifier in the current published offering and otherwise returns the
-  identifier. The directory, model page, comparison page, statistics
-  leaderboard, and pricing rates read it, and the published set never changes.
+  identifier. The directory, model page, comparison page's fact row,
+  statistics leaderboard, statistics daily-chart aligned table headers, legend
+  names, tooltip lines, and bucket aria-label descriptions, and pricing rates
+  read the same published display name, and the published set never changes.
+  The chart and comparison selector keep raw identifiers for series matching,
+  segment classes, ordering, and selection keys.
+- **Scrollable rows.** `.site-nav` scrolls horizontally and uses a thin
+  scrollbar gutter, so the public and member navigation rows stay compact on
+  classic-scrollbar hosts while every destination remains a 44px target.
 
 Legacy auth posture: `[dashboard].public` defaults to `true`, so ordinary
 pages and non-sensitive stats data in `legacy_unmigrated` deployments render
@@ -330,9 +357,14 @@ page, not a fragment.
   My account, My models, Usage, and Password. An administrator viewing those
   same pages keeps the operator set.
 - **Table chrome.** The stylesheet scopes the table chrome to `table.data`.
-  Every table the renderers emit is opened through `DASHBOARD_TABLE_OPEN` or
-  `DASHBOARD_TABLE_OPEN_COMPACT`, and a source-level guard fails if a table is
-  opened any other way.
+  Every emitted dashboard table — including the `/admin/registration` summary
+  table — is opened through `DASHBOARD_TABLE_OPEN` or
+  `DASHBOARD_TABLE_OPEN_COMPACT` inside a `.table-scroll` region, or handed to
+  `scroll_table`, which supplies that region. A source-level guard scans all 16
+  dashboard markup sources, checks both the shared opening markers and raw
+  `<table` opening literals, and fails on a table outside a scroll region or a
+  table opened any other way; only the two shared-constant declarations are
+  exempt from the raw-opening scan.
 - **Status pills.** The pill foregrounds are theme-derived: `--pill-neutral`,
   `--pill-success`, `--pill-info`, `--pill-warning`, `--pill-sparse` and
   `--pill-error` are computed in `theme_variables()` from the theme's own
@@ -444,7 +476,7 @@ A dashboard fact that two surfaces report is derived once and consumed by
 both. The milestone that reconciled them is
 `plans/implementation/dashboard/013-observation-projection-derivation-reconciliation.md`.
 
-**Transcoding.** `TranscodingSummary` in `rust/src/db/repositories.rs` is the
+**Transcoding.** `TranscodingSummary` in `rust/src/db/domains/dashboard.rs` is the
 only owner of the transcoding derivation. `eggpool stats transcoding` and
 `/api/stats/transcoding` both read it, so the two surfaces report the same
 counts and the same `client→upstream` breakdown. The population is the

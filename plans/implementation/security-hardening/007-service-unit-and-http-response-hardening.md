@@ -1,6 +1,6 @@
 # Security Hardening Milestone 007 — Service-unit and HTTP response hardening
 
-Status: active
+Status: implemented
 
 Repository baseline: `dcbd820e9b978d47bd43d237eded1f488d3449ee`
 

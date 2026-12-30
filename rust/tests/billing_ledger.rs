@@ -73,6 +73,7 @@ async fn open_period(database: &Database, reference: Option<&str>) -> ledger::Pl
             period_start: "2020-01-01 00:00:00",
             period_end: "2999-01-01 00:00:00",
             rail_reference: reference,
+            rail_amount_microdollars: None,
         },
     )
     .await
@@ -102,6 +103,7 @@ async fn a_grant_posts_once_and_a_replayed_reference_posts_nothing() {
             period_start: "2020-02-01 00:00:00",
             period_end: "2999-01-01 00:00:00",
             rail_reference: None,
+            rail_amount_microdollars: None,
         },
     )
     .await;
@@ -1033,5 +1035,70 @@ async fn the_machine_readable_tariff_listing_keeps_priced_free_and_unpriced_dist
             .all(|row| row["revision"].as_i64() == Some(revision)),
         "every row is read at the same revision"
     );
+    let _ = database.close().await;
+}
+
+#[test]
+fn adjustment_dollars_cover_signed_bounds_and_refuse_overflow() {
+    assert_eq!(
+        ledger::adjustment_dollars_to_microdollars(-2).expect("negative debit converts"),
+        -2_000_000
+    );
+    assert_eq!(
+        ledger::adjustment_dollars_to_microdollars(10_000).expect("positive bound converts"),
+        10_000_000_000
+    );
+    assert_eq!(
+        ledger::adjustment_dollars_to_microdollars(-10_000).expect("negative bound converts"),
+        -10_000_000_000
+    );
+    for invalid in [0, 10_001, -10_001, i64::MIN] {
+        assert!(
+            matches!(
+                ledger::adjustment_dollars_to_microdollars(invalid),
+                Err(BillingError::InvalidAmount)
+            ),
+            "{invalid} must be refused"
+        );
+    }
+}
+
+#[test]
+fn threshold_dollars_allow_zero_and_refuse_negative_or_overflow() {
+    assert_eq!(
+        ledger::threshold_dollars_to_microdollars(0).expect("a zero threshold converts"),
+        0
+    );
+    assert_eq!(
+        ledger::threshold_dollars_to_microdollars(100_000).expect("the upper bound converts"),
+        100_000_000_000
+    );
+    for invalid in [-1, 100_001, i64::MIN, i64::MAX] {
+        assert!(
+            matches!(
+                ledger::threshold_dollars_to_microdollars(invalid),
+                Err(BillingError::InvalidAmount)
+            ),
+            "{invalid} must be refused"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_adjustment_rejects_i64_min_without_overflowing() {
+    let directory = tempdir().expect("temporary directory");
+    let database = open_migrated_database(&directory.path().join("ledger.sqlite3")).await;
+    seed(&database).await;
+
+    let result = ledger::apply_adjustment(
+        &database,
+        "user-1",
+        ledger::Bucket::Prepaid,
+        i64::MIN,
+        "admin-1",
+        "overflow probe",
+    )
+    .await;
+    assert!(matches!(result, Err(BillingError::InvalidAmount)));
     let _ = database.close().await;
 }

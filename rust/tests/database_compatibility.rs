@@ -78,7 +78,8 @@ async fn security_event_vocabulary_extension_preserves_existing_aggregates() {
     assert_eq!(
         state.applied_this_run,
         vec![
-            68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87
+            68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
+            90, 91
         ]
     );
 
@@ -106,6 +107,18 @@ async fn security_event_vocabulary_extension_preserves_existing_aggregates() {
         .await
         .expect("old and new event codes are both accepted");
     assert_eq!(event_counts, (7, 1));
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO security_events \
+                 (window_start, event_code, outcome, principal_kind, user_id, event_count) \
+                 VALUES (0, 'payment_grant_rejected', 'denied', 'operator_service', NULL, 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the payment-boundary event code and principal are accepted");
     database.close().await.expect("database closes");
     fs::remove_file(&path).expect("temporary database removed");
 }
@@ -118,8 +131,8 @@ async fn fresh_database_migrates_idempotently_and_preserves_pragmas() {
         .run()
         .await
         .expect("migrations apply");
-    assert_eq!(first.applied_versions.len(), 87);
-    assert_eq!(first.applied_this_run.len(), 87);
+    assert_eq!(first.applied_versions.len(), 91);
+    assert_eq!(first.applied_this_run.len(), 91);
     let default_member_profile: Option<String> = database
         .call(|connection| {
             connection.query_row(
@@ -348,7 +361,7 @@ async fn python_historical_fixture_upgrades_and_repositories_round_trip() {
         .await
         .expect("current migrations apply");
     assert_eq!(state.applied_this_run.first(), Some(&12));
-    assert_eq!(state.applied_this_run.last(), Some(&87));
+    assert_eq!(state.applied_this_run.last(), Some(&91));
     let account = AccountRepository::new(&database)
         .get_by_name("historical-account")
         .await
@@ -559,6 +572,67 @@ async fn second_connection_reports_bounded_busy_contention() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn sql_call_reports_sqlite_busy_as_busy_not_backend_busy() {
+    let path = temporary_database_path("sql-call-busy");
+    let first = open_database(&path).await;
+    MigrationRunner::new(&first)
+        .run()
+        .await
+        .expect("migrations apply");
+    let second = Database::open(DatabaseConfig {
+        path: path.to_string_lossy().into_owned(),
+        busy_timeout_ms: 20,
+        ..DatabaseConfig::default()
+    })
+    .await
+    .expect("second connection opens");
+
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = first.clone();
+    let task = tokio::spawn(async move {
+        holder
+            .with_transaction(move |connection| {
+                connection.execute(
+                    "INSERT INTO accounts (name, api_key_env) VALUES (?1, ?2)",
+                    ("sql-call-busy-holder", "TEST"),
+                )?;
+                locked_tx
+                    .send(())
+                    .expect("holder signals the acquired write lock");
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("holder receives the release signal");
+                Ok(())
+            })
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), locked_rx)
+        .await
+        .expect("holder signals within the bound")
+        .expect("holder acquired the SQLite write lock");
+    let error = second
+        .sql_call(|connection| {
+            connection.execute(
+                "INSERT INTO accounts (name, api_key_env) \
+                 VALUES ('sql-call-busy-contender', 'TEST')",
+                (),
+            )
+        })
+        .await
+        .expect_err("locked sql_call is rejected after the configured bound");
+    assert!(
+        matches!(error, eggpool::db::DatabaseError::Busy { .. }),
+        "expected SQLite Busy, got {error:?}"
+    );
+    release_tx.send(()).expect("release the holder");
+    task.await.expect("holder joins").expect("holder commits");
+    first.close().await.expect("first database closes");
+    second.close().await.expect("second database closes");
+    fs::remove_file(&path).expect("temporary database removed");
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn current_database_can_be_opened_read_only_without_writes() {
     let path = temporary_database_path("readonly");
     let database = open_database(&path).await;
@@ -716,14 +790,14 @@ async fn schema54_image_upgrades_with_legacy_state_preserved() {
         .archive;
     BackupService::validate_archive(&archive).expect("pre-upgrade archive validates");
 
-    // Forward-only production upgrade: migrations 55 through 87 inclusive.
+    // Forward-only production upgrade.
     let state = MigrationRunner::new(&database)
         .run()
         .await
         .expect("production upgrade applies");
     assert_eq!(state.applied_this_run.first(), Some(&55));
-    assert_eq!(state.applied_this_run.last(), Some(&87));
-    assert_eq!(state.applied_this_run.len(), 33);
+    assert_eq!(state.applied_this_run.last(), Some(&91));
+    assert_eq!(state.applied_this_run.len(), 37);
     database
         .quick_check()
         .await
@@ -1172,8 +1246,8 @@ async fn the_v64_migration_removes_the_legacy_rows_and_constrains_the_null_scope
     );
     assert_eq!(
         state.applied_versions.last(),
-        Some(&87),
-        "the migration chain is contiguous and ends at v87"
+        Some(&91),
+        "the migration chain is contiguous and ends at v91"
     );
 
     database
@@ -1325,7 +1399,9 @@ async fn the_ledger_migrations_upgrade_a_populated_74_database_in_place() {
         .expect("the ledger and payment-boundary migrations apply");
     assert_eq!(
         state.applied_this_run,
-        vec![75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87]
+        vec![
+            75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91
+        ]
     );
 
     let preserved = database
@@ -1379,6 +1455,7 @@ async fn the_ledger_migrations_upgrade_a_populated_74_database_in_place() {
             period_start: "2020-01-01 00:00:00",
             period_end: "2999-01-01 00:00:00",
             rail_reference: None,
+            rail_amount_microdollars: None,
         },
     )
     .await

@@ -15,18 +15,45 @@ use argon2::{
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::Semaphore;
-use tokio_rusqlite::rusqlite::OptionalExtension;
 
 use crate::db::Database;
+use crate::db::domains::identity as persistence;
 
-const MAX_PASSWORD_BYTES: usize = 1024;
+pub(crate) const MAX_PASSWORD_BYTES: usize = 1024;
 const MIN_PASSWORD_BYTES: usize = 12;
-const HASH_CONCURRENCY: usize = 2;
+/// Minimum concurrent Argon2 workers kept available even on a one-core host.
+const HASH_WORKER_FLOOR: usize = 2;
+/// Hard ceiling for concurrent Argon2 workers. Each active worker holds the
+/// fixed ~19 MiB Argon2id working set, so eight workers bound the process
+/// hashing footprint to roughly 152 MiB without exposing a tuning knob.
+const HASH_WORKER_CEILING: usize = 8;
 
 /// Longest a caller waits for a hashing permit before the refusal is typed.
 const HASH_PERMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 static HASH_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+/// Code-owned hash worker budget derived from available CPU parallelism.
+///
+/// Unavailable or zero parallelism falls back to the floor, and both extremes
+/// clamp to `HASH_WORKER_FLOOR..=HASH_WORKER_CEILING`. No configuration leaf or
+/// environment override exists.
+fn hash_worker_budget(available_parallelism: Option<usize>) -> usize {
+    available_parallelism
+        .unwrap_or(HASH_WORKER_FLOOR)
+        .clamp(HASH_WORKER_FLOOR, HASH_WORKER_CEILING)
+}
+
+fn hash_worker_slots() -> Arc<Semaphore> {
+    HASH_SLOTS
+        .get_or_init(|| {
+            let parallelism = std::thread::available_parallelism()
+                .ok()
+                .map(|value| value.get());
+            Arc::new(Semaphore::new(hash_worker_budget(parallelism)))
+        })
+        .clone()
+}
 static FAILED_TOKEN_DIGESTS: OnceLock<Mutex<VecDeque<(String, Instant)>>> = OnceLock::new();
 static DUMMY_PASSWORD_HASH: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
 const DUMMY_PASSWORD: &str = "eggpool-invalid-login-dummy-password";
@@ -147,73 +174,8 @@ pub async fn recent_user_requests(
     limit: usize,
     cursor: Option<(String, i64)>,
 ) -> Result<Vec<UserRequestSummary>, IdentityError> {
-    let user_id = user_id.to_owned();
     let limit = limit.clamp(1, 500) as i64;
-    database
-        .call(move |connection| {
-            let sql = if cursor.is_some() {
-                r#"SELECT r.id, r.proxy_request_id, r.model_id, user_credentials.label,
-                          r.status, r.status_code, r.error_class, r.started_at,
-                          COALESCE(r.input_tokens, 0), COALESCE(r.output_tokens, 0),
-                          COALESCE(r.cost_microdollars, 0), r.upstream_latency_ms,
-                          r.first_byte_ms, r.streamed, r.retry_count, r.principal_kind
-                   FROM requests AS r
-                   LEFT JOIN user_credentials
-                     ON user_credentials.id = r.credential_id
-                    AND user_credentials.user_id = r.user_id
-                   WHERE r.user_id = ?1 AND r.request_kind = 'logical'
-                     AND (r.started_at < ?2 OR (r.started_at = ?3 AND r.id < ?4))
-                   ORDER BY r.started_at DESC, r.id DESC LIMIT ?5"#
-            } else {
-                r#"SELECT r.id, r.proxy_request_id, r.model_id, user_credentials.label,
-                          r.status, r.status_code, r.error_class, r.started_at,
-                          COALESCE(r.input_tokens, 0), COALESCE(r.output_tokens, 0),
-                          COALESCE(r.cost_microdollars, 0), r.upstream_latency_ms,
-                          r.first_byte_ms, r.streamed, r.retry_count, r.principal_kind
-                   FROM requests AS r
-                   LEFT JOIN user_credentials
-                     ON user_credentials.id = r.credential_id
-                    AND user_credentials.user_id = r.user_id
-                   WHERE r.user_id = ?1 AND r.request_kind = 'logical'
-                   ORDER BY r.started_at DESC, r.id DESC LIMIT ?2"#
-            };
-            let mut statement = connection.prepare(sql)?;
-            let map_row = |row: &tokio_rusqlite::rusqlite::Row<'_>|
-                -> tokio_rusqlite::rusqlite::Result<UserRequestSummary> {
-                Ok(UserRequestSummary {
-                    id: row.get(0)?,
-                    proxy_request_id: row.get(1)?,
-                    model_id: row.get(2)?,
-                    credential_label: row.get(3)?,
-                    status: row.get(4)?,
-                    status_code: row.get(5)?,
-                    error_class: row.get(6)?,
-                    started_at: row.get(7)?,
-                    input_tokens: row.get(8)?,
-                    output_tokens: row.get(9)?,
-                    cost_microdollars: row.get(10)?,
-                    upstream_latency_ms: row.get(11)?,
-                    first_byte_ms: row.get(12)?,
-                    streamed: row.get(13)?,
-                    retry_count: row.get(14)?,
-                    principal_kind: row.get(15)?,
-                })
-            };
-            let rows = match cursor {
-                Some((cursor_started_at, cursor_id)) => statement.query_map(
-                    (
-                        user_id,
-                        cursor_started_at.as_str(),
-                        cursor_started_at.as_str(),
-                        cursor_id,
-                        limit,
-                    ),
-                    map_row,
-                )?,
-                None => statement.query_map((user_id, limit), map_row)?,
-            };
-            rows.collect::<Result<Vec<_>, _>>()
-        })
+    persistence::recent_user_requests(database, user_id.to_owned(), limit, cursor)
         .await
         .map_err(IdentityError::Database)
 }
@@ -319,7 +281,7 @@ pub fn normalize_audit_limit(limit: u32) -> Result<u32, &'static str> {
     }
 }
 
-fn bounded_reason_code(value: Option<String>) -> Option<String> {
+pub(crate) fn bounded_reason_code(value: Option<String>) -> Option<String> {
     let value = value?;
     if (1..=64).contains(&value.len())
         && value
@@ -340,71 +302,7 @@ pub async fn gateway_audit_export(
 ) -> Result<GatewayAuditExport, IdentityError> {
     let limit = normalize_audit_limit(limit).map_err(|_| IdentityError::InvalidAuditLimit)?;
     let fetch = i64::from(limit) + 1;
-    database
-        .call(move |connection| {
-            let mut administration_statement = connection.prepare(
-                "SELECT actor_id, action, target_kind, target_id, created_at FROM ( \
-                   SELECT actor_id, action, target_kind, target_id, created_at, id AS row_id \
-                   FROM user_admin_audit \
-                   UNION ALL \
-                   SELECT actor_id, action, 'budget_rule' AS target_kind, CAST(user_id AS TEXT), \
-                          created_at, id AS row_id FROM user_budget_rule_audit \
-                 ) ORDER BY created_at DESC, row_id DESC LIMIT ?1",
-            )?;
-            let administration_rows = administration_statement
-                .query_map([fetch], |row| {
-                    Ok(GatewayAuditAdministration {
-                        schema_version: GATEWAY_AUDIT_SCHEMA_VERSION,
-                        kind: "administration",
-                        actor_id: row.get(0)?,
-                        action: row.get(1)?,
-                        target_kind: row.get(2)?,
-                        target_id: row.get(3)?,
-                        created_at: row.get(4)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut inference_statement = connection.prepare(
-                "SELECT proxy_request_id, user_id, credential_id, model_id, \
-                        COALESCE(protocol, 'openai'), status, \
-                        COALESCE(input_tokens, 0), COALESCE(output_tokens, 0), \
-                        COALESCE(CAST(ROUND(upstream_latency_ms) AS INTEGER), 0), \
-                        error_class, started_at \
-                 FROM requests WHERE request_kind = 'logical' \
-                 ORDER BY started_at DESC, id DESC LIMIT ?1",
-            )?;
-            let inference_rows = inference_statement
-                .query_map([fetch], |row| {
-                    let reason_code: Option<String> = row.get(9)?;
-                    Ok(GatewayAuditInference {
-                        schema_version: GATEWAY_AUDIT_SCHEMA_VERSION,
-                        kind: "inference",
-                        proxy_request_id: row.get(0)?,
-                        user_id: row.get(1)?,
-                        credential_id: row.get(2)?,
-                        model_id: row.get(3)?,
-                        protocol: row.get(4)?,
-                        status: row.get(5)?,
-                        input_tokens: row.get(6)?,
-                        output_tokens: row.get(7)?,
-                        latency_ms: row.get(8)?,
-                        reason_code: bounded_reason_code(reason_code),
-                        started_at: row.get(10)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            let administration_truncated = administration_rows.len() > limit as usize;
-            let inference_truncated = inference_rows.len() > limit as usize;
-            Ok(GatewayAuditExport {
-                administration: administration_rows
-                    .into_iter()
-                    .take(limit as usize)
-                    .collect(),
-                inference: inference_rows.into_iter().take(limit as usize).collect(),
-                truncated: administration_truncated || inference_truncated,
-                limit,
-            })
-        })
+    persistence::gateway_audit_export(database, limit, fetch)
         .await
         .map_err(IdentityError::Database)
 }
@@ -570,77 +468,36 @@ pub async fn bootstrap_admin(
     let secret = random_hex(32)?;
     let token = format!("epk1_{selector}_{secret}");
     let digest = digest(&token);
-    let username_for_db = username.clone();
-    let id_for_db = id.clone();
-    let selector_for_db = selector.clone();
-    let password_hash_for_db = password_hash.clone();
-
-    let transaction_result = database
-        .with_transaction(move |connection| {
-            let user_count: i64 = connection.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))?;
-            if user_count != 0 {
-                return Err(tokio_rusqlite::rusqlite::Error::QueryReturnedNoRows);
-            }
-            connection.execute(
-                "INSERT INTO users(id, username, normalized_username, role, password_hash) VALUES (?1, ?2, ?3, 'admin', ?4)",
-                (&id_for_db, &username_for_db, username_for_db.to_ascii_lowercase(), &password_hash_for_db),
-            )?;
-            connection.execute(
-                "INSERT INTO user_credentials(id, user_id, label, selector, digest, scopes) VALUES (?1, ?2, 'initial admin client', ?3, ?4, 'inference,discovery,integrations')",
-                (&credential_id, &id_for_db, &selector_for_db, &digest),
-            )?;
-            connection.execute(
-                "UPDATE user_access_state SET state = 'admin_initialized', updated_at = CURRENT_TIMESTAMP WHERE singleton = 1",
-                [],
-            )?;
-            Ok(())
-        })
-        .await;
-    if let Err(error) = transaction_result {
-        let initialized = database
-            .call(|connection| {
-                connection.query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |row| {
-                    row.get::<_, bool>(0)
-                })
-            })
-            .await
-            .unwrap_or(false);
-        if initialized {
-            return Err(IdentityError::AdminAlreadyInitialized);
+    match persistence::bootstrap_admin(
+        database,
+        id.clone(),
+        credential_id,
+        username.clone(),
+        password_hash,
+        selector,
+        digest,
+    )
+    .await
+    .map_err(IdentityError::Database)?
+    {
+        persistence::BootstrapAdminOutcome::Created => Ok((
+            UserSummary {
+                id: id.clone(),
+                username,
+                role: "admin".to_owned(),
+                state: "active".to_owned(),
+                must_change_password: false,
+            },
+            IssuedCredential { user_id: id, token },
+        )),
+        persistence::BootstrapAdminOutcome::AlreadyInitialized => {
+            Err(IdentityError::AdminAlreadyInitialized)
         }
-        return Err(IdentityError::Database(error));
     }
-
-    Ok((
-        UserSummary {
-            id: id.clone(),
-            username,
-            role: "admin".to_owned(),
-            state: "active".to_owned(),
-            must_change_password: false,
-        },
-        IssuedCredential { user_id: id, token },
-    ))
 }
 
 pub async fn list_users(database: &Database) -> Result<Vec<UserSummary>, IdentityError> {
-    database
-        .call(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT id, username, role, state, must_change_password FROM users \
-                 ORDER BY username COLLATE NOCASE, id LIMIT 500",
-            )?;
-            let rows = statement.query_map([], |row| {
-                Ok(UserSummary {
-                    id: row.get(0)?,
-                    username: row.get(1)?,
-                    role: row.get(2)?,
-                    state: row.get(3)?,
-                    must_change_password: row.get::<_, i64>(4)? != 0,
-                })
-            })?;
-            rows.collect()
-        })
+    persistence::list_users(database)
         .await
         .map_err(IdentityError::Database)
 }
@@ -649,26 +506,7 @@ pub async fn get_user_by_name(
     database: &Database,
     username: &str,
 ) -> Result<Option<UserSummary>, IdentityError> {
-    let username = username.to_owned();
-    database
-        .call(move |connection| {
-            connection
-                .query_row(
-                    "SELECT id, username, role, state, must_change_password FROM users \
-                     WHERE normalized_username = ?1",
-                    [username.to_ascii_lowercase()],
-                    |row| {
-                        Ok(UserSummary {
-                            id: row.get(0)?,
-                            username: row.get(1)?,
-                            role: row.get(2)?,
-                            state: row.get(3)?,
-                            must_change_password: row.get::<_, i64>(4)? != 0,
-                        })
-                    },
-                )
-                .optional()
-        })
+    persistence::get_user_by_name(database, username.to_owned())
         .await
         .map_err(IdentityError::Database)
 }
@@ -798,90 +636,27 @@ async fn create_member_with_fence(
     let username = validate_username(username)?;
     let password_hash = hash_password(temporary_password).await?;
     let id = random_hex(16)?;
-    let actor_id = actor_id.to_owned();
     let normalized = username.to_ascii_lowercase();
-    let session_fence = session_fence.clone();
-    let profile_id = profile_id.map(str::to_owned);
-    let outcome = database
-        .with_transaction(move |connection| {
-            let actor_is_admin = if let Some(fence) = session_fence.as_ref() {
-                fence.validates_actor(connection, &actor_id, true)?
-            } else {
-                connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND role = 'admin' AND state = 'active')",
-                    [&actor_id],
-                    |row| row.get(0),
-                )?
-            };
-            if !actor_is_admin {
-                return Ok(AdminMutation::Forbidden);
-            }
-            let taken: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM users WHERE normalized_username = ?1)",
-                [&normalized],
-                |row| row.get(0),
-            )?;
-            if taken {
-                return Ok(AdminMutation::Conflict);
-            }
-            let transition = transition_to_managed(connection)?;
-            if transition == ManagedTransition::Invalid {
-                return Ok(AdminMutation::InvalidTransition);
-            }
-            if transition == ManagedTransition::Changed {
-                connection.execute(
-                    "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                     VALUES (?1, 'enable_managed', 'instance', 'singleton')",
-                    [&actor_id],
-                )?;
-            }
-            let selected_profile_id = if profile_id.is_some() {
-                profile_id.clone()
-            } else if use_default_profile {
-                connection.query_row(
-                    "SELECT default_member_profile_id FROM policy_state WHERE singleton = 1",
-                    [],
-                    |row| row.get::<_, Option<String>>(0),
-                )?
-            } else {
-                None
-            };
-            connection.execute(
-                "INSERT INTO users(id, username, normalized_username, role, password_hash, must_change_password) \
-                 VALUES (?1, ?2, ?3, 'member', ?4, 1)",
-                (&id, &username, &normalized, &password_hash),
-            )?;
-            connection.execute(
-                "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                 VALUES (?1, 'create_user', 'user', ?2)",
-                (&actor_id, &id),
-            )?;
-            if let Some(profile_id) = selected_profile_id.as_ref() {
-                connection.execute(
-                    "INSERT INTO user_profile_assignments(user_id, profile_id, assigned_by) \
-                     VALUES (?1, ?2, ?3)",
-                    (&id, profile_id, &actor_id),
-                )?;
-                connection.execute(
-                    "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                     VALUES (?1, 'assign_profile', 'user', ?2)",
-                    (&actor_id, &id),
-                )?;
-            }
-            Ok(AdminMutation::User(UserSummary {
-                id,
-                username,
-                role: "member".to_owned(),
-                state: "active".to_owned(),
-                must_change_password: true,
-            }))
-        })
-        .await?;
-    match outcome {
-        AdminMutation::User(user) => Ok(user),
-        AdminMutation::Forbidden => Err(IdentityError::AdministratorRequired),
-        AdminMutation::Conflict => Err(IdentityError::UsernameConflict),
-        AdminMutation::InvalidTransition => Err(IdentityError::InvalidAccessTransition),
+    match persistence::create_member_with_fence(
+        database,
+        id,
+        actor_id.to_owned(),
+        username,
+        normalized,
+        password_hash,
+        session_fence,
+        profile_id.map(str::to_owned),
+        use_default_profile,
+    )
+    .await
+    .map_err(IdentityError::Database)?
+    {
+        persistence::IdentityMutation::Done(user) => Ok(user),
+        persistence::IdentityMutation::Forbidden => Err(IdentityError::AdministratorRequired),
+        persistence::IdentityMutation::Conflict => Err(IdentityError::UsernameConflict),
+        persistence::IdentityMutation::InvalidTransition => {
+            Err(IdentityError::InvalidAccessTransition)
+        }
         _ => Err(IdentityError::UserNotFound),
     }
 }
@@ -920,74 +695,20 @@ async fn set_user_enabled_with_fence(
     enabled: bool,
     session_fence: Option<crate::web_session::SessionFence>,
 ) -> Result<(), IdentityError> {
-    let actor_id = actor_id.to_owned();
-    let target_id = target_id.to_owned();
-    let session_fence = session_fence.clone();
-    let outcome = database
-        .with_transaction(move |connection| {
-            let actor_is_admin = if let Some(fence) = session_fence.as_ref() {
-                fence.validates_actor(connection, &actor_id, true)?
-            } else {
-                connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND role = 'admin' AND state = 'active')",
-                    [&actor_id],
-                    |row| row.get(0),
-                )?
-            };
-            if !actor_is_admin {
-                return Ok(AdminMutation::Forbidden);
-            }
-            let target: Option<(String, String)> = connection
-                .query_row(
-                    "SELECT role, state FROM users WHERE id = ?1",
-                    [&target_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            let Some((role, current_state)) = target else {
-                return Ok(AdminMutation::Missing);
-            };
-            let next_state = if enabled { "active" } else { "disabled" };
-            if current_state == next_state {
-                return Ok(AdminMutation::Done);
-            }
-            if !enabled && role == "admin" {
-                let active_admins: i64 = connection.query_row(
-                    "SELECT COUNT(*) FROM users WHERE role = 'admin' AND state = 'active'",
-                    [],
-                    |row| row.get(0),
-                )?;
-                if active_admins <= 1 {
-                    return Ok(AdminMutation::LastAdmin);
-                }
-            }
-            connection.execute(
-                "UPDATE users SET state = ?1, auth_epoch = auth_epoch + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2",
-                (next_state, &target_id),
-            )?;
-            if !enabled {
-                connection.execute(
-                    "UPDATE user_credentials SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = ?1 AND revoked_at IS NULL",
-                    [&target_id],
-                )?;
-                connection.execute(
-                    "UPDATE web_sessions SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = ?1 AND revoked_at IS NULL",
-                    [&target_id],
-                )?;
-                crate::personal_upstream::withdraw_user_bindings(connection, &target_id)?;
-            }
-            connection.execute(
-                "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) VALUES (?1, ?2, 'user', ?3)",
-                (&actor_id, if enabled { "reactivate_user" } else { "disable_user" }, &target_id),
-            )?;
-            Ok(AdminMutation::Done)
-        })
-        .await?;
-    match outcome {
-        AdminMutation::Done | AdminMutation::User(_) => Ok(()),
-        AdminMutation::Forbidden => Err(IdentityError::AdministratorRequired),
-        AdminMutation::LastAdmin => Err(IdentityError::LastAdminProtected),
-        AdminMutation::Missing => Err(IdentityError::UserNotFound),
+    match persistence::set_user_enabled_with_fence(
+        database,
+        actor_id.to_owned(),
+        target_id.to_owned(),
+        enabled,
+        session_fence,
+    )
+    .await
+    .map_err(IdentityError::Database)?
+    {
+        persistence::IdentityMutation::Done(()) => Ok(()),
+        persistence::IdentityMutation::Forbidden => Err(IdentityError::AdministratorRequired),
+        persistence::IdentityMutation::LastAdmin => Err(IdentityError::LastAdminProtected),
+        persistence::IdentityMutation::Missing => Err(IdentityError::UserNotFound),
         _ => Err(IdentityError::UsernameConflict),
     }
 }
@@ -1027,49 +748,19 @@ async fn admin_reset_password_with_fence(
     session_fence: Option<crate::web_session::SessionFence>,
 ) -> Result<(), IdentityError> {
     let password_hash = hash_password(temporary_password).await?;
-    let actor_id = actor_id.to_owned();
-    let target_id = target_id.to_owned();
-    let session_fence = session_fence.clone();
-    let outcome = database
-        .with_transaction(move |connection| {
-            let actor_is_admin = if let Some(fence) = session_fence.as_ref() {
-                fence.validates_actor(connection, &actor_id, true)?
-            } else {
-                connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND role = 'admin' AND state = 'active')",
-                    [&actor_id],
-                    |row| row.get(0),
-                )?
-            };
-            if !actor_is_admin {
-                return Ok(AdminMutation::Forbidden);
-            }
-            let changed = connection.execute(
-                "UPDATE users SET password_hash = ?1, must_change_password = 1, auth_epoch = auth_epoch + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2 AND state = 'active'",
-                (&password_hash, &target_id),
-            )?;
-            if changed == 0 {
-                return Ok(AdminMutation::Missing);
-            }
-            connection.execute(
-                "UPDATE user_credentials SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = ?1 AND revoked_at IS NULL",
-                [&target_id],
-            )?;
-            connection.execute(
-                "UPDATE web_sessions SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = ?1 AND revoked_at IS NULL",
-                [&target_id],
-            )?;
-            connection.execute(
-                "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) VALUES (?1, 'reset_password', 'user', ?2)",
-                (&actor_id, &target_id),
-            )?;
-            Ok(AdminMutation::Done)
-        })
-        .await?;
-    match outcome {
-        AdminMutation::Done | AdminMutation::User(_) => Ok(()),
-        AdminMutation::Forbidden => Err(IdentityError::AdministratorRequired),
-        AdminMutation::Missing => Err(IdentityError::UserNotFound),
+    match persistence::admin_reset_password_with_fence(
+        database,
+        actor_id.to_owned(),
+        target_id.to_owned(),
+        password_hash,
+        session_fence,
+    )
+    .await
+    .map_err(IdentityError::Database)?
+    {
+        persistence::IdentityMutation::Done(()) => Ok(()),
+        persistence::IdentityMutation::Forbidden => Err(IdentityError::AdministratorRequired),
+        persistence::IdentityMutation::Missing => Err(IdentityError::UserNotFound),
         _ => Err(IdentityError::UserNotFound),
     }
 }
@@ -1078,25 +769,15 @@ pub async fn list_user_credentials(
     database: &Database,
     user_id: &str,
 ) -> Result<Vec<CredentialSummary>, IdentityError> {
-    let user_id = user_id.to_owned();
-    database
-        .call(move |connection| {
-            let mut statement = connection.prepare(
-                "SELECT id, label, created_at, last_used_at, expires_at FROM user_credentials \
-                 WHERE user_id = ?1 AND revoked_at IS NULL ORDER BY created_at DESC, id DESC LIMIT 100",
-            )?;
-            statement
-                .query_map([user_id], |row| {
-                    Ok(CredentialSummary {
-                        id: row.get(0)?,
-                        label: row.get(1)?,
-                        created_at: row.get(2)?,
-                        last_used_at: row.get(3)?,
-                        expires_at: row.get(4)?,
-                    })
-                })?
-                .collect()
-        })
+    persistence::list_user_credentials(database, user_id.to_owned())
+        .await
+        .map_err(IdentityError::Database)
+}
+
+pub async fn admin_user_credentials(
+    database: &Database,
+) -> Result<std::collections::BTreeMap<String, Vec<CredentialSummary>>, IdentityError> {
+    persistence::admin_user_credentials(database)
         .await
         .map_err(IdentityError::Database)
 }
@@ -1133,65 +814,21 @@ async fn revoke_user_credential_with_fence(
     credential_id: &str,
     session_fence: Option<crate::web_session::SessionFence>,
 ) -> Result<(), IdentityError> {
-    let actor_id = actor_id.to_owned();
-    let user_id = user_id.to_owned();
-    let credential_id = credential_id.to_owned();
-    let session_fence = session_fence.clone();
-    let outcome = database
-        .with_transaction(move |connection| {
-            let authorized = if let Some(fence) = session_fence.as_ref() {
-                fence.validates_actor(connection, &actor_id, actor_id != user_id)?
-                    && connection.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND state = 'active')",
-                        [&user_id],
-                        |row| row.get(0),
-                    )?
-            } else {
-                connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM users actor JOIN users target \
-                     ON actor.id = ?1 AND actor.state = 'active' AND target.id = ?2 AND target.state = 'active' \
-                     WHERE actor.role = 'admin' OR actor.id = target.id)",
-                    (&actor_id, &user_id),
-                    |row| row.get(0),
-                )?
-            };
-            if !authorized {
-                return Ok(AdminMutation::Forbidden);
-            }
-            let changed = connection.execute(
-                "UPDATE user_credentials SET revoked_at = CURRENT_TIMESTAMP \
-                 WHERE id = ?1 AND user_id = ?2 AND revoked_at IS NULL",
-                (&credential_id, &user_id),
-            )?;
-            if changed == 0 {
-                return Ok(AdminMutation::Missing);
-            }
-            connection.execute(
-                "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                 VALUES (?1, 'revoke_token', 'credential', ?2)",
-                (&actor_id, &credential_id),
-            )?;
-            Ok(AdminMutation::Done)
-        })
-        .await?;
-    match outcome {
-        AdminMutation::Done | AdminMutation::User(_) => Ok(()),
-        AdminMutation::Forbidden => Err(IdentityError::AdministratorRequired),
-        AdminMutation::Missing => Err(IdentityError::CredentialNotFound),
+    match persistence::revoke_user_credential_with_fence(
+        database,
+        actor_id.to_owned(),
+        user_id.to_owned(),
+        credential_id.to_owned(),
+        session_fence,
+    )
+    .await
+    .map_err(IdentityError::Database)?
+    {
+        persistence::IdentityMutation::Done(()) => Ok(()),
+        persistence::IdentityMutation::Forbidden => Err(IdentityError::AdministratorRequired),
+        persistence::IdentityMutation::Missing => Err(IdentityError::CredentialNotFound),
         _ => Err(IdentityError::CredentialNotFound),
     }
-}
-
-#[derive(Debug)]
-enum AdminMutation {
-    Done,
-    User(UserSummary),
-    TokenCount(u64),
-    Forbidden,
-    LastAdmin,
-    Missing,
-    Conflict,
-    InvalidTransition,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1201,58 +838,12 @@ pub(crate) enum ManagedTransition {
     Invalid,
 }
 
-pub(crate) fn transition_to_managed(
-    connection: &tokio_rusqlite::rusqlite::Connection,
-) -> Result<ManagedTransition, tokio_rusqlite::rusqlite::Error> {
-    let changed = connection.execute(
-        "UPDATE user_access_state SET state = 'managed', updated_at = CURRENT_TIMESTAMP \
-         WHERE singleton = 1 AND state = 'admin_initialized' \
-         AND EXISTS (SELECT 1 FROM users WHERE role = 'admin' AND state = 'active')",
-        [],
-    )?;
-    if changed == 1 {
-        return Ok(ManagedTransition::Changed);
-    }
-    let state: String = connection.query_row(
-        "SELECT state FROM user_access_state WHERE singleton = 1",
-        [],
-        |row| row.get(0),
-    )?;
-    Ok(if state == "managed" {
-        ManagedTransition::AlreadyManaged
-    } else {
-        ManagedTransition::Invalid
-    })
-}
-
 pub async fn admin_audit(
     database: &Database,
     limit: usize,
 ) -> Result<Vec<AdminAuditEntry>, IdentityError> {
     let limit = limit.clamp(1, 500) as i64;
-    database
-        .call(move |connection| {
-            let mut statement = connection.prepare(
-                "SELECT actor_id, action, target_kind, target_id, created_at FROM ( \
-                   SELECT actor_id, action, target_kind, target_id, created_at, id AS row_id \
-                   FROM user_admin_audit \
-                   UNION ALL \
-                   SELECT actor_id, action, 'budget_rule' AS target_kind, CAST(user_id AS TEXT), \
-                          created_at, id AS row_id FROM user_budget_rule_audit \
-                 ) ORDER BY created_at DESC, row_id DESC LIMIT ?1",
-            )?;
-            statement
-                .query_map([limit], |row| {
-                    Ok(AdminAuditEntry {
-                        actor_id: row.get(0)?,
-                        action: row.get(1)?,
-                        target_kind: row.get(2)?,
-                        target_id: row.get(3)?,
-                        created_at: row.get(4)?,
-                    })
-                })?
-                .collect()
-        })
+    persistence::admin_audit(database, limit)
         .await
         .map_err(IdentityError::Database)
 }
@@ -1264,58 +855,8 @@ pub(crate) async fn security_event_audit(
     database: &Database,
     limit: usize,
 ) -> Result<Vec<SecurityEventAuditEntry>, IdentityError> {
-    use crate::security_events::{SecurityEventCode, SecurityEventOutcome, SecurityPrincipalKind};
-    use tokio_rusqlite::rusqlite::types::Type;
-
     let limit = limit.clamp(1, 500) as i64;
-    database
-        .call(move |connection| {
-            let mut statement = connection.prepare(
-                "SELECT strftime('%Y-%m-%d %H:%M:00', event.window_start, 'unixepoch'), \
-                        event.event_code, event.outcome, event.principal_kind, \
-                        event.event_count, users.username \
-                 FROM security_events AS event \
-                 LEFT JOIN users ON users.id = event.user_id \
-                 ORDER BY event.window_start DESC, event.id DESC LIMIT ?1",
-            )?;
-            statement
-                .query_map([limit], |row| {
-                    let code_text: String = row.get(1)?;
-                    let event_code = SecurityEventCode::parse(&code_text).ok_or_else(|| {
-                        tokio_rusqlite::rusqlite::Error::InvalidColumnType(
-                            1,
-                            "event_code".to_owned(),
-                            Type::Text,
-                        )
-                    })?;
-                    let outcome_text: String = row.get(2)?;
-                    let outcome = SecurityEventOutcome::parse(&outcome_text).ok_or_else(|| {
-                        tokio_rusqlite::rusqlite::Error::InvalidColumnType(
-                            2,
-                            "outcome".to_owned(),
-                            Type::Text,
-                        )
-                    })?;
-                    let principal_text: String = row.get(3)?;
-                    let principal_kind =
-                        SecurityPrincipalKind::parse(&principal_text).ok_or_else(|| {
-                            tokio_rusqlite::rusqlite::Error::InvalidColumnType(
-                                3,
-                                "principal_kind".to_owned(),
-                                Type::Text,
-                            )
-                        })?;
-                    Ok(SecurityEventAuditEntry {
-                        window_start: row.get(0)?,
-                        event_code,
-                        outcome,
-                        principal_kind,
-                        event_count: row.get(4)?,
-                        username: row.get(5)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()
-        })
+    persistence::security_event_audit(database, limit)
         .await
         .map_err(IdentityError::Database)
 }
@@ -1336,46 +877,21 @@ async fn issue_api_token_as(
     let secret = random_hex(32)?;
     let token = format!("epk1_{selector}_{secret}");
     let digest = digest(&token);
-    let actor_id = actor_id.to_owned();
-    let user_id = user_id.to_owned();
-    let returned_user_id = user_id.clone();
-    let session_fence = session_fence.clone();
-    let outcome = database
-        .with_transaction(move |connection| {
-            let authorized = if let Some(fence) = session_fence.as_ref() {
-                fence.validates_actor(connection, &actor_id, actor_id != user_id)?
-                    && connection.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND state = 'active')",
-                        [&user_id],
-                        |row| row.get(0),
-                    )?
-            } else {
-                connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM users actor JOIN users target \
-                     ON actor.id = ?1 AND actor.state = 'active' AND target.id = ?2 AND target.state = 'active' \
-                     WHERE actor.role = 'admin' OR actor.id = target.id)",
-                    (&actor_id, &user_id),
-                    |row| row.get(0),
-                )?
-            };
-            if !authorized {
-                return Ok(AdminMutation::Forbidden);
-            }
-            connection.execute(
-                "INSERT INTO user_credentials(id, user_id, label, selector, digest, scopes) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'inference,discovery,integrations')",
-                (&id, &user_id, &label, &selector, &digest),
-            )?;
-            connection.execute(
-                "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                 VALUES (?1, 'issue_token', 'credential', ?2)",
-                (&actor_id, &id),
-            )?;
-            Ok(AdminMutation::Done)
-        })
-        .await?;
-    match outcome {
-        AdminMutation::Done => Ok(IssuedCredential {
+    let returned_user_id = user_id.to_owned();
+    match persistence::issue_api_token_as(
+        database,
+        id,
+        actor_id.to_owned(),
+        returned_user_id.clone(),
+        label,
+        selector,
+        digest,
+        session_fence,
+    )
+    .await
+    .map_err(IdentityError::Database)?
+    {
+        persistence::IdentityMutation::Done(()) => Ok(IssuedCredential {
             user_id: returned_user_id,
             token,
         }),
@@ -1436,101 +952,25 @@ async fn revoke_user_api_tokens_with_fence(
     user_id: &str,
     session_fence: Option<crate::web_session::SessionFence>,
 ) -> Result<u64, IdentityError> {
-    let actor_id = actor_id.to_owned();
-    let user_id = user_id.to_owned();
-    let session_fence = session_fence.clone();
-    let outcome = database
-        .with_transaction(move |connection| {
-            let authorized = if let Some(fence) = session_fence.as_ref() {
-                fence.validates_actor(connection, &actor_id, true)?
-                    && connection.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND state = 'active')",
-                        [&user_id],
-                        |row| row.get(0),
-                    )?
-            } else {
-                connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM users actor JOIN users target \
-                     ON actor.id = ?1 AND actor.role = 'admin' AND actor.state = 'active' \
-                        AND target.id = ?2 AND target.state = 'active')",
-                    (&actor_id, &user_id),
-                    |row| row.get(0),
-                )?
-            };
-            if !authorized {
-                return Ok(AdminMutation::Forbidden);
-            }
-            let revoked = connection.execute(
-                "UPDATE user_credentials SET revoked_at = CURRENT_TIMESTAMP \
-                 WHERE user_id = ?1 AND revoked_at IS NULL",
-                [&user_id],
-            )? as u64;
-            connection.execute(
-                "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                 VALUES (?1, 'revoke_user_tokens', 'user', ?2)",
-                (&actor_id, &user_id),
-            )?;
-            Ok(AdminMutation::TokenCount(revoked))
-        })
-        .await?;
-    match outcome {
-        AdminMutation::TokenCount(count) => Ok(count),
-        AdminMutation::Forbidden => Err(IdentityError::AdministratorRequired),
+    match persistence::revoke_user_api_tokens_with_fence(
+        database,
+        actor_id.to_owned(),
+        user_id.to_owned(),
+        session_fence,
+    )
+    .await
+    .map_err(IdentityError::Database)?
+    {
+        persistence::IdentityMutation::Done(count) => Ok(count),
+        persistence::IdentityMutation::Forbidden => Err(IdentityError::AdministratorRequired),
         _ => Err(IdentityError::UserNotFound),
     }
 }
 
 pub async fn access_state(database: &Database) -> Result<String, IdentityError> {
-    database
-        .call(|connection| {
-            connection.query_row(
-                "SELECT state FROM user_access_state WHERE singleton = 1",
-                [],
-                |row| row.get(0),
-            )
-        })
+    persistence::access_state(database)
         .await
         .map_err(IdentityError::Database)
-}
-
-/// The access state and, when the caller allows it, the personal credential,
-/// read in one gate acquisition.
-///
-/// The legacy shared key is a server-layer policy: the caller decides
-/// whether the access state it reads permits a personal credential, so this
-/// module never learns which access state means legacy and never widens a
-/// credential check on its own. A caller that must not verify a credential
-/// passes no token, and a caller whose access state refuses one has its
-/// token left unverified exactly as it was before.
-///
-/// The credential keeps its own throttle and failure bookkeeping: a token
-/// that does not resolve is remembered in the failure cache here, in the
-/// same place the standalone verification remembers it.
-/// Read access state and an optional personal credential using a connection
-/// owned by the request-path composer. The caller keeps the acquisition; this
-/// owner keeps the access and credential statements and failure bookkeeping.
-pub(crate) fn access_state_and_principal_with(
-    connection: &mut tokio_rusqlite::rusqlite::Connection,
-    token: Option<&str>,
-    may_verify_credential: impl Fn(&str) -> bool,
-) -> Result<(String, Option<AuthenticatedPrincipal>), tokio_rusqlite::rusqlite::Error> {
-    let candidate = token.and_then(personal_token_candidate);
-    let access_state: String = connection.query_row(
-        "SELECT state FROM user_access_state WHERE singleton = 1",
-        [],
-        |row| row.get(0),
-    )?;
-    let principal = match candidate {
-        Some((selector, expected)) if may_verify_credential(&access_state) => {
-            if failed_token_recently_seen(&expected) {
-                None
-            } else {
-                verify_api_token_principal_with(connection, &selector, &expected)?
-            }
-        }
-        _ => None,
-    };
-    Ok((access_state, principal))
 }
 
 pub async fn access_state_and_principal(
@@ -1538,59 +978,31 @@ pub async fn access_state_and_principal(
     token: Option<&str>,
     may_verify_credential: impl Fn(&str) -> bool + Send + 'static,
 ) -> Result<(String, Option<AuthenticatedPrincipal>), IdentityError> {
-    let token = token.map(str::to_owned);
-    database
-        .call_with_read_kind(crate::db::ReadKind::Credential, move |connection| {
-            access_state_and_principal_with(connection, token.as_deref(), may_verify_credential)
-        })
-        .await
-        .map_err(IdentityError::Database)
+    persistence::access_state_and_principal(
+        database,
+        token.map(str::to_owned),
+        may_verify_credential,
+    )
+    .await
+    .map_err(IdentityError::Database)
 }
 
 pub async fn enable_managed(database: &Database, actor_id: &str) -> Result<(), IdentityError> {
-    let actor_id = actor_id.to_owned();
-    let outcome = database
-        .with_transaction(move |connection| {
-            let actor_is_admin: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?1 AND role = 'admin' AND state = 'active')",
-                [&actor_id],
-                |row| row.get(0),
-            )?;
-            if !actor_is_admin {
-                return Ok(AdminMutation::Forbidden);
-            }
-            let transition = transition_to_managed(connection)?;
-            match transition {
-                ManagedTransition::Changed => {
-                    connection.execute(
-                        "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) \
-                         VALUES (?1, 'enable_managed', 'instance', 'singleton')",
-                        [&actor_id],
-                    )?;
-                    Ok(AdminMutation::Done)
-                }
-                ManagedTransition::AlreadyManaged => Ok(AdminMutation::Done),
-                ManagedTransition::Invalid => Ok(AdminMutation::InvalidTransition),
-            }
-        })
-        .await?;
-    match outcome {
-        AdminMutation::Done => Ok(()),
-        AdminMutation::Forbidden => Err(IdentityError::AdministratorRequired),
-        AdminMutation::InvalidTransition => Err(IdentityError::InvalidAccessTransition),
+    match persistence::enable_managed(database, actor_id.to_owned())
+        .await
+        .map_err(IdentityError::Database)?
+    {
+        persistence::IdentityMutation::Done(()) => Ok(()),
+        persistence::IdentityMutation::Forbidden => Err(IdentityError::AdministratorRequired),
+        persistence::IdentityMutation::InvalidTransition => {
+            Err(IdentityError::InvalidAccessTransition)
+        }
         _ => Err(IdentityError::InvalidAccessTransition),
     }
 }
 
 pub async fn mark_fresh_uninitialized(database: &Database) -> Result<(), IdentityError> {
-    database
-        .with_transaction(|connection| {
-            connection.execute(
-                "UPDATE user_access_state SET state = 'fresh_uninitialized', updated_at = CURRENT_TIMESTAMP WHERE singleton = 1 AND state = 'legacy_unmigrated' AND NOT EXISTS (SELECT 1 FROM users)",
-                [],
-            )?;
-            Ok(())
-        })
+    persistence::mark_fresh_uninitialized(database)
         .await
         .map_err(IdentityError::Database)
 }
@@ -1627,42 +1039,20 @@ async fn reset_password_with_fence(
 ) -> Result<(), IdentityError> {
     let normalized = validate_username(username)?.to_ascii_lowercase();
     let password_hash = hash_password(password).await?;
-    let normalized_for_error = normalized.clone();
-    let session_fence = session_fence.clone();
-    let result = database
-        .with_transaction(move |connection| {
-            let changed = if let Some(fence) = session_fence.as_ref() {
-                if !fence.validates_current_session(connection, fence.user_id())? {
-                    return Err(tokio_rusqlite::rusqlite::Error::QueryReturnedNoRows);
-                }
-                connection.execute(
-                    "UPDATE users SET password_hash = ?1, must_change_password = 0, auth_epoch = auth_epoch + 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2 AND normalized_username = ?3 AND state = 'active'",
-                    (&password_hash, fence.user_id(), &normalized),
-                )?
-            } else {
-                connection.execute(
-                    "UPDATE users SET password_hash = ?1, must_change_password = 0, auth_epoch = auth_epoch + 1, updated_at = CURRENT_TIMESTAMP WHERE normalized_username = ?2 AND state = 'active'",
-                    (&password_hash, &normalized),
-                )?
-            };
-            if changed == 0 {
-                return Err(tokio_rusqlite::rusqlite::Error::QueryReturnedNoRows);
-            }
-            connection.execute(
-                "UPDATE user_credentials SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = (SELECT id FROM users WHERE normalized_username = ?1) AND revoked_at IS NULL",
-                [&normalized],
-            )?;
-            connection.execute(
-                "UPDATE web_sessions SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = (SELECT id FROM users WHERE normalized_username = ?1) AND revoked_at IS NULL",
-                [&normalized],
-            )?;
-            Ok(())
-        })
-        .await;
-    match result {
+    match persistence::reset_password_with_fence(
+        database,
+        normalized.clone(),
+        password_hash,
+        session_fence,
+    )
+    .await
+    {
         Ok(()) => Ok(()),
         Err(error) => {
-            if active_user_exists(database, normalized_for_error).await? {
+            if persistence::active_user_exists(database, normalized)
+                .await
+                .map_err(IdentityError::Database)?
+            {
                 Err(IdentityError::Database(error))
             } else {
                 Err(IdentityError::UserNotFound)
@@ -1687,35 +1077,23 @@ pub async fn issue_api_token(
     let token = format!("epk1_{selector}_{secret}");
     let digest = digest(&token);
     let scopes = "inference,discovery,integrations".to_owned();
-    let (id, user_id) = (id.clone(), normalized.clone());
-    let normalized_for_error = normalized.clone();
-    match database
-        .with_transaction(move |connection| {
-            let user_id: Option<String> = connection
-                .query_row(
-                    "SELECT id FROM users WHERE normalized_username = ?1 AND state = 'active'",
-                    [&user_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let Some(user_id) = user_id else {
-                return Err(tokio_rusqlite::rusqlite::Error::QueryReturnedNoRows);
-            };
-            connection.execute(
-                "INSERT INTO user_credentials(id, user_id, label, selector, digest, scopes) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                (&id, &user_id, &label, &selector, &digest, &scopes),
-            )?;
-            connection.execute(
-                "INSERT INTO user_admin_audit(actor_id, action, target_kind, target_id) VALUES (?1, 'issue_token', 'credential', ?2)",
-                (&user_id, &id),
-            )?;
-            Ok(user_id)
-        })
-        .await
+    match persistence::issue_api_token(
+        database,
+        id,
+        normalized.clone(),
+        label,
+        selector,
+        digest,
+        scopes,
+    )
+    .await
     {
         Ok(user_id) => Ok(IssuedCredential { user_id, token }),
         Err(error) => {
-            if active_user_exists(database, normalized_for_error).await? {
+            if persistence::active_user_exists(database, normalized)
+                .await
+                .map_err(IdentityError::Database)?
+            {
                 Err(IdentityError::Database(error))
             } else {
                 Err(IdentityError::UserNotFound)
@@ -1726,50 +1104,19 @@ pub async fn issue_api_token(
 
 pub async fn revoke_api_tokens(database: &Database, username: &str) -> Result<u64, IdentityError> {
     let normalized = validate_username(username)?.to_ascii_lowercase();
-    let normalized_for_error = normalized.clone();
-    match database
-        .with_transaction(move |connection| {
-            let exists: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM users WHERE normalized_username = ?1)",
-                [&normalized],
-                |row| row.get(0),
-            )?;
-            if !exists {
-                return Err(tokio_rusqlite::rusqlite::Error::QueryReturnedNoRows);
-            }
-            let changed = connection.execute(
-                "UPDATE user_credentials SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = (SELECT id FROM users WHERE normalized_username = ?1) AND revoked_at IS NULL",
-                [&normalized],
-            )?;
-            Ok(changed as u64)
-        })
-        .await
-    {
+    match persistence::revoke_api_tokens(database, normalized.clone()).await {
         Ok(count) => Ok(count),
         Err(error) => {
-            if active_user_exists(database, normalized_for_error).await? {
+            if persistence::active_user_exists(database, normalized)
+                .await
+                .map_err(IdentityError::Database)?
+            {
                 Err(IdentityError::Database(error))
             } else {
                 Err(IdentityError::UserNotFound)
             }
         }
     }
-}
-
-async fn active_user_exists(
-    database: &Database,
-    normalized: String,
-) -> Result<bool, IdentityError> {
-    database
-        .call(move |connection| {
-            connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM users WHERE normalized_username = ?1 AND state = 'active')",
-                [&normalized],
-                |row| row.get(0),
-            )
-        })
-        .await
-        .map_err(IdentityError::Database)
 }
 
 pub async fn verify_password(
@@ -1785,25 +1132,13 @@ pub async fn verify_password(
         .await?
         .clone();
     let normalized = validate_username(username)?.to_ascii_lowercase();
-    let account: Option<(String, UserSummary)> = database.call(move |connection| {
-        connection.query_row(
-            "SELECT id, username, role, state, must_change_password, password_hash FROM users WHERE normalized_username = ?1",
-            [&normalized],
-            |row| {
-                let summary = UserSummary {
-                    id: row.get(0)?, username: row.get(1)?, role: row.get(2)?, state: row.get(3)?,
-                    must_change_password: row.get::<_, i64>(4)? != 0,
-                };
-                Ok((row.get(5)?, summary))
-            },
-        ).optional()
-    }).await.map_err(IdentityError::Database)?;
+    let account = persistence::load_password_account(database, normalized)
+        .await
+        .map_err(IdentityError::Database)?;
     let (password_hash, user) = account
         .map(|(password_hash, user)| (password_hash, Some(user)))
         .unwrap_or((dummy_hash, None));
-    let slots = HASH_SLOTS
-        .get_or_init(|| Arc::new(Semaphore::new(HASH_CONCURRENCY)))
-        .clone();
+    let slots = hash_worker_slots();
     let password = password.to_owned();
     let verified = run_hash_worker(slots, move || {
         let parsed = PasswordHash::new(&password_hash).map_err(|_| IdentityError::InvalidHash)?;
@@ -1842,11 +1177,7 @@ pub async fn verify_api_token_principal(
     if failed_token_recently_seen(&expected) {
         return Ok(None);
     }
-    let selector_for_db = selector.clone();
-    database
-        .call(move |connection| {
-            verify_api_token_principal_with(connection, &selector_for_db, &expected)
-        })
+    persistence::verify_personal_token(database, selector, expected)
         .await
         .map_err(IdentityError::Database)
 }
@@ -1856,7 +1187,7 @@ pub async fn verify_api_token_principal(
 /// The parse is pure: it consults no cache and writes none, so a caller may
 /// decide whether the credential is worth verifying before the token's
 /// failure history is read.
-fn personal_token_candidate(token: &str) -> Option<(String, String)> {
+pub(crate) fn personal_token_candidate(token: &str) -> Option<(String, String)> {
     let rest = token.strip_prefix("epk1_")?;
     let (selector, _secret) = rest.split_once('_')?;
     if selector.len() != 16
@@ -1868,50 +1199,7 @@ fn personal_token_candidate(token: &str) -> Option<(String, String)> {
     Some((selector.to_owned(), digest(token)))
 }
 
-/// The credential verification itself, over a connection the caller holds.
-///
-/// The caller owns the acquisition, so this module keeps the statement and
-/// the failure bookkeeping but never opens a gate of its own.
-fn verify_api_token_principal_with(
-    connection: &mut tokio_rusqlite::rusqlite::Connection,
-    selector: &str,
-    expected_digest: &str,
-) -> Result<Option<AuthenticatedPrincipal>, tokio_rusqlite::rusqlite::Error> {
-    let stored: Option<(String, String, String, String, i64)> = connection
-        .query_row(
-            "SELECT c.digest, c.id, c.user_id, c.scopes, u.auth_epoch FROM user_credentials c JOIN users u ON u.id = c.user_id WHERE c.selector = ?1 AND c.revoked_at IS NULL AND (c.expires_at IS NULL OR c.expires_at > CURRENT_TIMESTAMP) AND u.state = 'active'",
-            [selector],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-        )
-        .optional()?;
-    let Some((stored, credential_id, user_id, scopes, auth_epoch)) = stored else {
-        remember_failed_token(expected_digest);
-        return Ok(None);
-    };
-    let matches = constant_time_equal(stored.as_bytes(), expected_digest.as_bytes());
-    if matches {
-        connection.execute("UPDATE user_credentials SET last_used_at = CURRENT_TIMESTAMP WHERE selector = ?1 AND (last_used_at IS NULL OR last_used_at < datetime('now', '-15 minutes'))", [selector])?;
-        let scopes = scopes
-            .split(',')
-            .map(str::trim)
-            .filter(|scope| !scope.is_empty())
-            .map(str::to_owned)
-            .collect();
-        Ok(Some(AuthenticatedPrincipal {
-            user_id: Some(user_id),
-            credential_id: Some(credential_id),
-            role: Some("agent".to_owned()),
-            scopes,
-            auth_epoch: Some(auth_epoch),
-            kind: PrincipalKind::AgentToken,
-        }))
-    } else {
-        remember_failed_token(expected_digest);
-        Ok(None)
-    }
-}
-
-fn failed_token_recently_seen(token_digest: &str) -> bool {
+pub(crate) fn failed_token_recently_seen(token_digest: &str) -> bool {
     let now = Instant::now();
     let mut cache = FAILED_TOKEN_DIGESTS
         .get_or_init(|| Mutex::new(VecDeque::new()))
@@ -1921,7 +1209,7 @@ fn failed_token_recently_seen(token_digest: &str) -> bool {
     cache.iter().any(|(cached, _)| cached == token_digest)
 }
 
-fn remember_failed_token(token_digest: &str) {
+pub(crate) fn remember_failed_token(token_digest: &str) {
     let now = Instant::now();
     let mut cache = FAILED_TOKEN_DIGESTS
         .get_or_init(|| Mutex::new(VecDeque::new()))
@@ -1952,9 +1240,7 @@ pub(crate) async fn hash_password(password: &str) -> Result<String, IdentityErro
     if !(MIN_PASSWORD_BYTES..=MAX_PASSWORD_BYTES).contains(&password.len()) {
         return Err(IdentityError::InvalidPassword);
     }
-    let slots = HASH_SLOTS
-        .get_or_init(|| Arc::new(Semaphore::new(HASH_CONCURRENCY)))
-        .clone();
+    let slots = hash_worker_slots();
     let password = password.to_owned();
     run_hash_worker(slots, move || {
         let mut salt = [0_u8; 16];
@@ -1977,9 +1263,21 @@ where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
+    run_hash_worker_waiting(slots, HASH_PERMIT_WAIT, operation).await
+}
+
+async fn run_hash_worker_waiting<T, F>(
+    slots: Arc<Semaphore>,
+    wait: Duration,
+    operation: F,
+) -> Result<T, IdentityError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
     // A saturated pool must refuse within a bounded wait instead of parking an
-    // unauthenticated request indefinitely behind the two sign-in permits.
-    let permit = tokio::time::timeout(HASH_PERMIT_WAIT, slots.acquire_owned())
+    // unauthenticated request indefinitely behind the bounded worker permits.
+    let permit = tokio::time::timeout(wait, slots.acquire_owned())
         .await
         .map_err(|_| IdentityError::HashWorker)?
         .map_err(|_| IdentityError::HashWorker)?;
@@ -1998,7 +1296,6 @@ fn random_hex(length: usize) -> Result<String, IdentityError> {
     getrandom::fill(&mut bytes).map_err(|_| IdentityError::Entropy)?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
-
 fn digest(value: &str) -> String {
     Sha256::digest(value.as_bytes())
         .iter()
@@ -2007,12 +1304,39 @@ fn digest(value: &str) -> String {
 }
 
 fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
-    let mut difference = (left.len() ^ right.len()) as u8;
+    let mut difference = left.len() ^ right.len();
     for index in 0..left.len().max(right.len()) {
-        difference |=
-            left.get(index).copied().unwrap_or(0) ^ right.get(index).copied().unwrap_or(0);
+        difference |= usize::from(
+            left.get(index).copied().unwrap_or(0) ^ right.get(index).copied().unwrap_or(0),
+        );
     }
     difference == 0
+}
+
+pub(crate) fn credential_digest_matches(stored: &str, expected: &str) -> bool {
+    constant_time_equal(stored.as_bytes(), expected.as_bytes())
+}
+
+pub(crate) fn agent_principal_from_stored(
+    user_id: String,
+    credential_id: String,
+    scopes: &str,
+    auth_epoch: i64,
+) -> AuthenticatedPrincipal {
+    let scopes = scopes
+        .split(',')
+        .map(str::trim)
+        .filter(|scope| !scope.is_empty())
+        .map(str::to_owned)
+        .collect();
+    AuthenticatedPrincipal {
+        user_id: Some(user_id),
+        credential_id: Some(credential_id),
+        role: Some("agent".to_owned()),
+        scopes,
+        auth_epoch: Some(auth_epoch),
+        kind: PrincipalKind::AgentToken,
+    }
 }
 
 #[cfg(test)]
@@ -2054,5 +1378,106 @@ mod hash_worker_tests {
         .expect("released hash slot admits bounded follow-up work")
         .expect("follow-up hash worker succeeds");
         assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[test]
+    fn constant_time_equality_rejects_different_lengths_beyond_u8() {
+        assert!(constant_time_equal(b"digest", b"digest"));
+        assert!(!constant_time_equal(b"digest", b"digesT"));
+        let mut padded = b"digest".to_vec();
+        padded.resize(262, 0);
+        // 262 ^ 6 == 256, which used to truncate to zero as u8.
+        assert!(!constant_time_equal(b"digest", &padded));
+    }
+
+    #[test]
+    fn derived_hash_worker_budget_is_clamped_code_owned_and_preserves_argon2() {
+        assert_eq!(HASH_WORKER_FLOOR, 2);
+        assert_eq!(HASH_WORKER_CEILING, 8);
+        for (parallelism, expected) in [
+            (None, 2),
+            (Some(0), 2),
+            (Some(1), 2),
+            (Some(2), 2),
+            (Some(3), 3),
+            (Some(8), 8),
+            (Some(9), 8),
+            (Some(64), 8),
+            (Some(usize::MAX), 8),
+        ] {
+            assert_eq!(hash_worker_budget(parallelism), expected, "{parallelism:?}");
+        }
+        assert_eq!(HASH_PERMIT_WAIT, Duration::from_secs(5));
+        let source = include_str!("identity.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod hash_worker_tests")
+            .next()
+            .expect("test module follows production source");
+        assert!(!production.contains("HASH_CONCURRENCY"));
+        assert!(production.contains("fn hash_worker_slots() -> Arc<Semaphore>"));
+        assert!(production.contains("Semaphore::new(hash_worker_budget(parallelism))"));
+        assert!(production.contains("Params::new(19_456, 2, 1, None)"));
+        assert!(production.contains("parsed.algorithm.as_str() != \"argon2id\""));
+        assert!(production.contains("parsed.version != Some(19)"));
+        assert!(production.contains("parsed.params.get_decimal(\"m\") != Some(19_456)"));
+        assert!(production.contains("parsed.params.get_decimal(\"t\") != Some(2)"));
+        assert!(production.contains("parsed.params.get_decimal(\"p\") != Some(1)"));
+        assert!(production.contains(".unwrap_or((dummy_hash, None))"));
+        assert!(production.contains("DUMMY_PASSWORD_HASH"));
+        assert!(!production.contains("env::var"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn saturated_derived_budget_refuses_after_bounded_wait_and_keeps_runtime_responsive() {
+        let parallelism = std::thread::available_parallelism()
+            .ok()
+            .map(|value| value.get());
+        let budget = hash_worker_budget(parallelism);
+        let slots = Arc::new(Semaphore::new(budget));
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let mut releases = Vec::new();
+        let mut tasks = Vec::new();
+        for _ in 0..budget {
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            releases.push(release_tx);
+            let started = started_tx.clone();
+            let worker_slots = Arc::clone(&slots);
+            tasks.push(tokio::spawn(async move {
+                run_hash_worker(worker_slots, move || {
+                    let _ = started.send(());
+                    release_rx
+                        .recv()
+                        .expect("test releases the bounded hash worker");
+                })
+                .await
+            }));
+        }
+        for _ in 0..budget {
+            tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+                .await
+                .expect("hash worker starts within a bounded interval")
+                .expect("started channel stays open");
+        }
+        assert_eq!(slots.available_permits(), 0);
+        let independent =
+            tokio::time::timeout(Duration::from_secs(1), tokio::spawn(async { 7_u8 }))
+                .await
+                .expect("current-thread runtime services independent work while hashing saturates")
+                .expect("independent task completes");
+        assert_eq!(independent, 7);
+        let refused =
+            run_hash_worker_waiting(Arc::clone(&slots), Duration::from_millis(50), || 0_u8).await;
+        assert!(matches!(refused, Err(IdentityError::HashWorker)));
+        for release in releases {
+            release.send(()).expect("hash worker is waiting");
+        }
+        for task in tasks {
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("hash worker caller finishes within a bounded interval")
+                .expect("hash worker caller joins")
+                .expect("hash worker succeeds");
+        }
+        assert_eq!(slots.available_permits(), budget);
     }
 }

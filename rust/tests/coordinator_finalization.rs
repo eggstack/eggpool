@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Barrier,
         atomic::{AtomicBool, Ordering},
@@ -12,16 +12,24 @@ use eggpool::{
     Config,
     accounts::{AccountRegistry, CredentialStore},
     catalog::{ModelCatalogCache, ModelInput, ProtocolResolutionStatus},
+    config::{AccountConfig, ProviderAuthConfig, ProviderConfig},
     coordinator::{
-        CoordinatorFaultInjector, CrashFaultPoint, DurableFinalizer, EffectLedger,
-        FailureObservation, FinalizationCommand, FinalizationData, FinalizationDrainError,
-        FinalizationError, FinalizationOutcome, FinalizationSupervisor, PublicationFaultInjector,
-        PublicationInput, PublicationOutcome, PublicationService, PublicationStage, RetryPolicy,
-        classify,
+        AttemptBuilder, CoordinatorFaultInjector, CrashFaultPoint, CrashReconciler,
+        DurableFinalizer, EffectLedger, FailureObservation, FinalizationCommand, FinalizationData,
+        FinalizationDrainError, FinalizationError, FinalizationOutcome, FinalizationSupervisor,
+        FiniteCoordinator, FiniteRequest, PublicationFaultInjector, PublicationInput,
+        PublicationOutcome, PublicationService, PublicationStage, RetryPolicy, StreamRequest,
+        StreamingCoordinator, WireResolver, WireResolverConfig, classify,
     },
     db::{Account, Database, DatabaseConfig, MigrationRunner},
+    providers::ProviderClientPool,
     quota::{AccountQuota, QuotaEstimator},
+    request::StaticRoutingFacts,
     routing::{ClaimTransition, EligibilityPolicy, RoutingRequestFacts, RoutingRouter},
+    wire::{
+        ConfiguredWireProfile, WireCodecId, WireProfileDefinition, WireRuntime, WireSurface,
+        ir::ClientSurface,
+    },
 };
 
 struct Fixture {
@@ -237,6 +245,21 @@ async fn request_status(fixture: &Fixture, request_id: i64) -> String {
         .expect("request status")
 }
 
+async fn request_status_for_proxy_id(fixture: &Fixture, proxy_request_id: &str) -> String {
+    let proxy_request_id = proxy_request_id.to_owned();
+    fixture
+        .database
+        .call(move |connection| {
+            connection.query_row(
+                "SELECT status FROM requests WHERE proxy_request_id = ?1",
+                [proxy_request_id],
+                |row| row.get::<_, String>(0),
+            )
+        })
+        .await
+        .expect("request status by proxy id")
+}
+
 #[tokio::test]
 async fn request_finalization_converges_rows_and_runtime_once() {
     let fixture = fixture().await;
@@ -401,6 +424,370 @@ async fn retained_supervisor_shares_duplicate_job_and_is_bounded() {
     assert!(second.is_ok());
     supervisor.drain().await;
     assert_eq!(supervisor.snapshot().active_jobs, 0);
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finite_and_streaming_drop_handoffs_use_captured_runtime_without_current_context() {
+    let fixture = fixture().await;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("local provider listener binds");
+    let provider_base_url = format!(
+        "http://{}/v1",
+        listener.local_addr().expect("listener address")
+    );
+    let provider = tokio::spawn(async move {
+        let error_body =
+            br#"{"error":{"message":"fixture rejection","type":"invalid_request_error"}}"#;
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await.expect("provider request arrives");
+            let mut request = [0_u8; 8192];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request)
+                .await
+                .expect("provider request reads");
+            let response_head = format!(
+                "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n",
+                error_body.len()
+            );
+            tokio::io::AsyncWriteExt::write_all(&mut socket, response_head.as_bytes())
+                .await
+                .expect("provider response headers write");
+            tokio::io::AsyncWriteExt::write_all(&mut socket, error_body)
+                .await
+                .expect("provider response body writes");
+        }
+    });
+
+    let mut config = Config::default();
+    let mut providers = BTreeMap::new();
+    for (provider_id, account_name) in [("provider-a", "account-a"), ("provider-b", "account-b")] {
+        let mut provider = ProviderConfig {
+            id: provider_id.into(),
+            base_url: provider_base_url.clone(),
+            protocols: vec!["openai".into()],
+            auth: ProviderAuthConfig {
+                mode: "none".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        provider.accounts.push(AccountConfig {
+            name: account_name.into(),
+            ..Default::default()
+        });
+        config
+            .providers
+            .insert(provider_id.into(), provider.clone());
+        providers.insert(provider_id.into(), provider);
+    }
+    config
+        .validate()
+        .expect("drop-path provider config validates");
+    let profile = ConfiguredWireProfile {
+        definition: WireProfileDefinition {
+            surface: WireSurface::OpenaiChatCompletions,
+            request_codec: WireCodecId::OpenaiChat,
+            response_codec: WireCodecId::OpenaiChat,
+            stream_codec: WireCodecId::OpenaiChatSse,
+        },
+        path_template: "/v1/{model}/dispatch".into(),
+        stream_path_template: Some("/v1/{model}/stream".into()),
+        priority: 0,
+    };
+    let provider_profiles = BTreeMap::from([
+        ("provider-a".into(), vec![profile.clone()]),
+        ("provider-b".into(), vec![profile]),
+    ]);
+    let wire = WireRuntime::embedded().expect("wire runtime builds");
+    let supervisor = FinalizationSupervisor::new(DurableFinalizer::new(fixture.database.clone()));
+    let finite = FiniteCoordinator::new(
+        fixture.router.clone(),
+        PublicationService::new(fixture.database.clone()),
+        AttemptBuilder::new(
+            ProviderClientPool::from_config(&config).expect("finite provider pool"),
+            wire.clone(),
+        ),
+        wire.clone(),
+        WireResolver::new(WireResolverConfig::default()),
+        provider_profiles.clone(),
+        providers.clone(),
+        CredentialStore::default(),
+        supervisor.clone(),
+        RetryPolicy::default(),
+    );
+    let streaming = StreamingCoordinator::new(
+        fixture.router.clone(),
+        PublicationService::new(fixture.database.clone()),
+        AttemptBuilder::new(
+            ProviderClientPool::from_config(&config).expect("stream provider pool"),
+            wire.clone(),
+        ),
+        wire,
+        WireResolver::new(WireResolverConfig::default()),
+        provider_profiles,
+        providers,
+        CredentialStore::default(),
+        supervisor.clone(),
+        RetryPolicy::default(),
+    );
+    let routing_facts = || StaticRoutingFacts {
+        known_provider_ids: BTreeSet::new(),
+        requested_protocol: None,
+        transcode_protocols: Vec::new(),
+        catalog_stale_after_s: None,
+        capability_policy: BTreeMap::new(),
+        now: 0,
+    };
+
+    let finite_proxy_request_id = "c014-finite-drop-no-runtime";
+    let finite_execution = finite
+        .execute(
+            FiniteRequest::new(
+                finite_proxy_request_id,
+                bytes::Bytes::from_static(
+                    br#"{"model":"model-a","messages":[{"role":"user","content":"hi"}]}"#,
+                ),
+                http::HeaderMap::new(),
+                ClientSurface::ChatCompletions,
+                routing_facts(),
+            )
+            .expect("finite request admits"),
+        )
+        .await
+        .expect("finite provider rejection returns a terminal execution");
+    std::thread::spawn(move || {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        drop(finite_execution);
+    })
+    .join()
+    .expect("finite execution drops without a runtime context");
+    supervisor
+        .drain_with_timeout(Duration::from_secs(5))
+        .await
+        .expect("finite drop re-drives on the captured runtime");
+    assert_eq!(
+        request_status_for_proxy_id(&fixture, finite_proxy_request_id).await,
+        "error"
+    );
+
+    let stream_proxy_request_id = "c014-stream-drop-no-runtime";
+    let stream_execution = streaming
+        .execute(
+            StreamRequest::new(
+                stream_proxy_request_id,
+                bytes::Bytes::from_static(
+                    br#"{"model":"model-a","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+                ),
+                http::HeaderMap::new(),
+                ClientSurface::ChatCompletions,
+                routing_facts(),
+            )
+            .expect("stream request admits"),
+        )
+        .await
+        .expect("stream provider rejection returns a terminal execution");
+    assert!(!stream_execution.is_stream());
+    std::thread::spawn(move || {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        drop(stream_execution);
+    })
+    .join()
+    .expect("stream execution drops without a runtime context");
+    supervisor
+        .drain_with_timeout(Duration::from_secs(5))
+        .await
+        .expect("stream drop re-drives on the captured runtime");
+    assert_eq!(
+        request_status_for_proxy_id(&fixture, stream_proxy_request_id).await,
+        "error"
+    );
+    tokio::time::timeout(Duration::from_secs(5), provider)
+        .await
+        .expect("both provider responses are served")
+        .expect("provider task completes");
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn reconcile_once_redrives_retained_work_before_reporting_an_empty_snapshot() {
+    let fixture = fixture().await;
+    let attempt = published(&fixture, "c014-reconcile-retained").await;
+    let request_id = attempt.identity.db_request_id;
+    let command = FinalizationCommand::Request {
+        identity: attempt.identity,
+        data: FinalizationData {
+            outcome: FinalizationOutcome::Completed,
+            release_reason: Some("completed".into()),
+            ..FinalizationData::default()
+        },
+        claim: Some(attempt.claim),
+    };
+    // Construct and retain without any runtime. `reconcile_once` must find the
+    // queued command, attach to the caller's runtime, and either keep it visible
+    // or finish its durable write before reporting an empty snapshot.
+    let database = fixture.database.clone();
+    let supervisor = std::thread::spawn(move || {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let supervisor = FinalizationSupervisor::new(DurableFinalizer::new(database));
+        supervisor.retain(command).expect("command is retained");
+        assert_eq!(supervisor.snapshot().active_jobs, 0);
+        assert_eq!(supervisor.snapshot().waiting_registrations, 1);
+        supervisor
+    })
+    .join()
+    .expect("retained command setup completes outside a runtime");
+
+    let snapshot = supervisor.reconcile_once().await;
+    let status = request_status(&fixture, request_id).await;
+    assert!(
+        snapshot.active_jobs + snapshot.waiting_registrations > 0 || status == "completed",
+        "an empty snapshot must follow durable convergence, not a scheduling yield"
+    );
+    supervisor
+        .drain_with_timeout(Duration::from_secs(5))
+        .await
+        .expect("retained work converges");
+    assert_eq!(request_status(&fixture, request_id).await, "completed");
+    let settled = supervisor.snapshot();
+    assert_eq!(settled.active_jobs, 0);
+    assert_eq!(settled.waiting_registrations, 0);
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn reconcile_once_returns_a_truthful_empty_snapshot_when_no_work_is_retained() {
+    let fixture = fixture().await;
+    let supervisor = FinalizationSupervisor::new(DurableFinalizer::new(fixture.database.clone()));
+    let snapshot = supervisor.reconcile_once().await;
+    assert_eq!(snapshot.active_jobs, 0);
+    assert_eq!(snapshot.waiting_registrations, 0);
+    assert_eq!(snapshot.capacity_waits, 0);
+    assert_eq!(snapshot.abandoned_registrations, 0);
+    assert_eq!(snapshot.refused_registrations, 0);
+    assert_eq!(snapshot.failed_jobs, 0);
+    assert_eq!(snapshot.last_failure, None);
+    assert_eq!(pending_request_count(&fixture).await, 0);
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unadmitted_finalization_survives_runtime_shutdown_for_crash_reconciliation() {
+    let fixture = fixture().await;
+    let attempt = published(&fixture, "c014-runtime-shutdown-unadmitted").await;
+    let (request_id, attempt_id, reservation_id) = (
+        attempt.identity.db_request_id,
+        attempt.identity.attempt_id,
+        attempt.identity.reservation_id,
+    );
+    let command = FinalizationCommand::Request {
+        identity: attempt.identity,
+        data: FinalizationData {
+            outcome: FinalizationOutcome::Completed,
+            release_reason: Some("completed".into()),
+            ..FinalizationData::default()
+        },
+        claim: Some(attempt.claim),
+    };
+    let (supervisor, before_shutdown) = std::thread::spawn({
+        let database = fixture.database.clone();
+        move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("isolated runtime builds");
+            let supervisor = FinalizationSupervisor::new(DurableFinalizer::new(database));
+            {
+                // Enter captures a valid handle, but the current-thread runtime
+                // is never driven, so the retained command cannot be admitted.
+                let _entered = runtime.enter();
+                supervisor
+                    .retain(command)
+                    .expect("unadmitted command is retained");
+            }
+            let snapshot = supervisor.snapshot();
+            runtime.shutdown_background();
+            (supervisor, snapshot)
+        }
+    })
+    .join()
+    .expect("runtime shuts down with command unadmitted");
+    assert_eq!(before_shutdown.active_jobs, 0);
+    assert_eq!(before_shutdown.waiting_registrations, 1);
+    assert_eq!(supervisor.snapshot().waiting_registrations, 1);
+
+    let before_recovery = fixture
+        .database
+        .call(move |connection| {
+            Ok((
+                connection.query_row(
+                    "SELECT status FROM requests WHERE id = ?1",
+                    [request_id],
+                    |row| row.get::<_, String>(0),
+                )?,
+                connection.query_row(
+                    "SELECT completed_at IS NULL, error_class FROM request_attempts WHERE id = ?1",
+                    [attempt_id],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
+                )?,
+                connection.query_row(
+                    "SELECT status FROM reservations WHERE id = ?1",
+                    [reservation_id],
+                    |row| row.get::<_, String>(0),
+                )?,
+            ))
+        })
+        .await
+        .expect("durable attempt survives runtime shutdown");
+    assert_eq!(before_recovery.0, "pending");
+    assert_eq!(before_recovery.1, (1, None));
+    assert_eq!(before_recovery.2, "active");
+    // Dropping the dead supervisor releases only process-local ownership. A
+    // fresh startup reconciler, not the old handoff, owns durable convergence.
+    drop(supervisor);
+    let report = CrashReconciler::new(fixture.database.clone())
+        .reconcile_once()
+        .await
+        .expect("fresh crash reconciler converges durable rows");
+    assert_eq!(report.requests_interrupted, 1);
+    assert_eq!(report.attempts_terminalized, 1);
+    assert_eq!(report.reservations_released, 1);
+    assert!(report.bounded);
+    let after_recovery = fixture
+        .database
+        .call(move |connection| {
+            Ok((
+                connection.query_row(
+                    "SELECT status FROM requests WHERE id = ?1",
+                    [request_id],
+                    |row| row.get::<_, String>(0),
+                )?,
+                connection.query_row(
+                    "SELECT completed_at IS NOT NULL, error_class FROM request_attempts WHERE id = ?1",
+                    [attempt_id],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
+                )?,
+                connection.query_row(
+                    "SELECT status, release_reason FROM reservations WHERE id = ?1",
+                    [reservation_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                        ))
+                    },
+                )?,
+            ))
+        })
+        .await
+        .expect("startup reconciliation state");
+    assert_eq!(after_recovery.0, "interrupted");
+    assert_eq!(after_recovery.1, (1, Some("process_interrupted".into())));
+    assert_eq!(
+        after_recovery.2,
+        ("released".into(), Some("crash_recovery".into()))
+    );
     fixture.database.close().await.expect("database closes");
 }
 
@@ -999,6 +1386,24 @@ async fn capacity_handoff_finalizes_the_waiting_completion() {
     while !entered.load(Ordering::Acquire) {
         tokio::task::yield_now().await;
     }
+    // The held worker is parked inside `pause_at`; release the barrier on
+    // unwinding too so a failed assertion reports instead of leaving the
+    // runtime drop waiting for a parked worker.
+    struct BarrierGuard {
+        barrier: Arc<Barrier>,
+        armed: bool,
+    }
+    impl Drop for BarrierGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                self.barrier.wait();
+            }
+        }
+    }
+    let mut barrier_guard = BarrierGuard {
+        barrier: Arc::clone(&barrier),
+        armed: true,
+    };
     assert_eq!(supervisor.snapshot().active_jobs, 1);
 
     let waiting = published(&fixture, "c006-capacity-waiting").await;
@@ -1020,7 +1425,11 @@ async fn capacity_handoff_finalizes_the_waiting_completion() {
     // The waiting registration is the observable boundary: the second
     // completion parks until the held worker releases its slot.
     tokio::time::timeout(Duration::from_secs(5), async {
-        while supervisor.snapshot().waiting_registrations == 0 {
+        loop {
+            let snapshot = supervisor.snapshot();
+            if snapshot.waiting_registrations == 1 && snapshot.capacity_waits == 1 {
+                break;
+            }
             tokio::task::yield_now().await;
         }
     })
@@ -1037,6 +1446,7 @@ async fn capacity_handoff_finalizes_the_waiting_completion() {
     // neither deleted nor partially terminalized.
     assert_eq!(request_status(&fixture, waiting_request).await, "pending");
 
+    barrier_guard.armed = false;
     barrier.wait();
     held_handle.wait().await.expect("held job completes");
     waiting_task
@@ -1067,13 +1477,22 @@ async fn capacity_handoff_finalizes_the_waiting_completion() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancelled_waiting_registration_releases_its_claim_and_keeps_the_durable_attempt() {
+async fn cancelled_waiting_registration_is_redriven_to_convergence() {
     // A caller that stops waiting cannot cancel the accepted completion's
-    // durable convergence, and the abandoned registration must release the
-    // account's active-request count instead of consuming it for the life of
-    // the process.
+    // durable convergence. The supervisor re-drives its own command instead
+    // of dropping its claim and leaving the request pending for startup
+    // reconciliation.
+    struct ReleaseBarrier(Option<Arc<Barrier>>);
+    impl Drop for ReleaseBarrier {
+        fn drop(&mut self) {
+            if let Some(barrier) = self.0.take() {
+                barrier.wait();
+            }
+        }
+    }
     let fixture = fixture().await;
     let barrier = Arc::new(Barrier::new(2));
+    let mut barrier_guard = ReleaseBarrier(Some(Arc::clone(&barrier)));
     let entered = Arc::new(AtomicBool::new(false));
     let supervisor =
         FinalizationSupervisor::with_capacity(DurableFinalizer::new(fixture.database.clone()), 1)
@@ -1117,7 +1536,11 @@ async fn cancelled_waiting_registration_releases_its_claim_and_keeps_the_durable
         }
     });
     tokio::time::timeout(Duration::from_secs(5), async {
-        while supervisor.snapshot().waiting_registrations == 0 {
+        loop {
+            let snapshot = supervisor.snapshot();
+            if snapshot.waiting_registrations == 1 && snapshot.capacity_waits == 1 {
+                break;
+            }
             tokio::task::yield_now().await;
         }
     })
@@ -1130,29 +1553,52 @@ async fn cancelled_waiting_registration_releases_its_claim_and_keeps_the_durable
         waiting_task.await.is_err(),
         "the waiting registration was cancelled"
     );
+    assert!(
+        supervisor.snapshot().waiting_registrations >= 1,
+        "the re-drive stays visible to drain across the handoff gap"
+    );
 
+    // The supervisor keeps owning the cancelled completion and re-enters the
+    // wait queue on its own; the account's active count is not released and
+    // the re-drive counts as a second capacity wait.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshot = supervisor.snapshot();
+            if snapshot.capacity_waits == 2 && snapshot.waiting_registrations == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the cancelled completion is re-driven into the wait queue");
     let cancelled = supervisor.snapshot();
     assert_eq!(cancelled.abandoned_registrations, 1);
-    assert_eq!(cancelled.waiting_registrations, 0);
-    // Only the held completion keeps its claim; the cancelled wait released
-    // its own.
-    assert_eq!(fixture.router.active_request_count("account-a"), 1);
+    assert_eq!(cancelled.waiting_registrations, 1);
+    assert_eq!(cancelled.capacity_waits, 2);
+    assert_eq!(fixture.router.active_request_count("account-a"), 2);
+    assert_eq!(request_status(&fixture, abandoned_request).await, "pending");
+
+    barrier_guard.0 = None;
+    barrier.wait();
+    held_handle.wait().await.expect("held job completes");
+    supervisor
+        .drain_with_timeout(Duration::from_secs(5))
+        .await
+        .expect("re-driven completion converges");
+
+    assert_eq!(
+        request_status(&fixture, abandoned_request).await,
+        "completed"
+    );
+    assert_eq!(fixture.router.active_request_count("account-a"), 0);
     assert!(
         matches!(
             abandoned_claim.release_active_claim(),
             Ok(ClaimTransition::AlreadyTransitioned)
         ),
-        "the cancelled registration released its claim"
+        "the re-driven completion released its claim once"
     );
-    // The durable request is untouched and stays reconcilable.
-    assert_eq!(request_status(&fixture, abandoned_request).await, "pending");
-
-    barrier.wait();
-    held_handle.wait().await.expect("held job completes");
-    supervisor.drain().await;
-    assert_eq!(supervisor.snapshot().active_jobs, 0);
-    assert_eq!(fixture.router.active_request_count("account-a"), 0);
-    assert_eq!(request_status(&fixture, abandoned_request).await, "pending");
     fixture.database.close().await.expect("database closes");
 }
 
@@ -1188,6 +1634,24 @@ async fn drain_reports_waiting_completions_instead_of_claiming_quiescence() {
     while !entered.load(Ordering::Acquire) {
         tokio::task::yield_now().await;
     }
+    // The held worker is parked inside `pause_at`; release the barrier on
+    // unwinding too so a failed assertion reports instead of leaving the
+    // runtime drop waiting for a parked worker.
+    struct BarrierGuard {
+        barrier: Arc<Barrier>,
+        armed: bool,
+    }
+    impl Drop for BarrierGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                self.barrier.wait();
+            }
+        }
+    }
+    let mut barrier_guard = BarrierGuard {
+        barrier: Arc::clone(&barrier),
+        armed: true,
+    };
     let waiting = published(&fixture, "c006-drain-waiting").await;
     let waiting_task = tokio::spawn({
         let supervisor = supervisor.clone();
@@ -1203,7 +1667,11 @@ async fn drain_reports_waiting_completions_instead_of_claiming_quiescence() {
         }
     });
     tokio::time::timeout(Duration::from_secs(5), async {
-        while supervisor.snapshot().waiting_registrations == 0 {
+        loop {
+            let snapshot = supervisor.snapshot();
+            if snapshot.waiting_registrations == 1 && snapshot.capacity_waits == 1 {
+                break;
+            }
             tokio::task::yield_now().await;
         }
     })
@@ -1225,6 +1693,7 @@ async fn drain_reports_waiting_completions_instead_of_claiming_quiescence() {
         other => panic!("unexpected drain failure: {other:?}"),
     }
 
+    barrier_guard.armed = false;
     barrier.wait();
     held_handle.wait().await.expect("held job completes");
     waiting_task
@@ -1274,6 +1743,24 @@ async fn above_capacity_burst_completes_without_leaking_job_entries() {
     while !entered.load(Ordering::Acquire) {
         tokio::task::yield_now().await;
     }
+    // The held job is parked inside `pause_at` on a worker thread. Release
+    // the barrier on unwinding too, so a failed assertion below reports
+    // instead of leaving the runtime drop waiting for a parked worker.
+    struct BarrierGuard {
+        barrier: Arc<Barrier>,
+        armed: bool,
+    }
+    impl Drop for BarrierGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                self.barrier.wait();
+            }
+        }
+    }
+    let mut barrier_guard = BarrierGuard {
+        barrier: Arc::clone(&barrier),
+        armed: true,
+    };
 
     let mut waiting_tasks = Vec::new();
     for index in 0..4 {
@@ -1287,7 +1774,11 @@ async fn above_capacity_burst_completes_without_leaking_job_entries() {
         }));
     }
     tokio::time::timeout(Duration::from_secs(5), async {
-        while supervisor.snapshot().waiting_registrations < 4 {
+        loop {
+            let snapshot = supervisor.snapshot();
+            if snapshot.waiting_registrations >= 4 && snapshot.capacity_waits >= 4 {
+                break;
+            }
             tokio::task::yield_now().await;
         }
     })
@@ -1298,6 +1789,7 @@ async fn above_capacity_burst_completes_without_leaking_job_entries() {
     assert_eq!(pressure.waiting_registrations, 4);
     assert_eq!(pressure.capacity_waits, 4);
 
+    barrier_guard.armed = false;
     barrier.wait();
     held_handle.wait().await.expect("held completion finalizes");
     for task in waiting_tasks {

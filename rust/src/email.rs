@@ -13,6 +13,7 @@
 //!   connection authenticates, and never appears in a Debug rendering.
 
 use std::fmt;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -210,6 +211,16 @@ impl EmailSettings {
     /// registration module decides whether that is a refusal, and a closed
     /// profile never looks at the section at all.
     pub fn from_config(config: &EmailConfig) -> Result<Option<Self>, EmailError> {
+        Self::from_config_near(config, None)
+    }
+
+    /// Resolve the configuration, or report that email is not usable,
+    /// resolving an environment-backed password from the process environment
+    /// and the config-adjacent env file.
+    pub fn from_config_near(
+        config: &EmailConfig,
+        config_path: Option<&Path>,
+    ) -> Result<Option<Self>, EmailError> {
         if !config.is_configured() {
             return Ok(None);
         }
@@ -222,7 +233,9 @@ impl EmailSettings {
                 Some(trimmed.to_owned())
             }
         };
-        let password = config.resolved_password().map(SecretString::from);
+        let password = config
+            .resolved_password_near(config_path)
+            .map(SecretString::from);
         if username.is_some() != password.is_some() {
             return Err(EmailError::InvalidConfiguration);
         }
@@ -361,7 +374,16 @@ impl Mailer for SmtpMailer {
 /// None, and every caller treats None as "no mail is attempted": a send is
 /// never a request-time failure.
 pub fn build_mailer(config: &EmailConfig) -> (Option<Arc<dyn Mailer>>, Option<EmailError>) {
-    match EmailSettings::from_config(config) {
+    build_mailer_near(config, None)
+}
+
+/// Build the mail boundary, resolving an environment-backed password from the
+/// process environment and the config-adjacent env file.
+pub fn build_mailer_near(
+    config: &EmailConfig,
+    config_path: Option<&Path>,
+) -> (Option<Arc<dyn Mailer>>, Option<EmailError>) {
+    match EmailSettings::from_config_near(config, config_path) {
         Ok(None) => (None, None),
         Ok(Some(settings)) => match SmtpMailer::new(&settings) {
             Ok(mailer) => (Some(Arc::new(mailer)), None),
@@ -537,5 +559,38 @@ mod tests {
         assert_eq!(settings.from_address(), "noreply@example.test");
         assert_eq!(settings.tls(), TlsMode::None);
         assert_eq!(settings.timeout(), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn email_settings_and_mailer_read_the_password_from_the_adjacent_env_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let config_path = root.join("config.toml");
+        let env_name = format!("EGGPOOL_CYCLE17_EMAIL_SETTINGS_{}", std::process::id());
+        std::fs::write(
+            root.join(".env"),
+            format!("{env_name}=smtp-file-password\n"),
+        )
+        .expect("env file writes");
+        let config = EmailConfig {
+            enabled: true,
+            host: "127.0.0.1".to_owned(),
+            tls: "none".to_owned(),
+            username: "operator".to_owned(),
+            password_env: env_name,
+            from_address: "noreply@example.test".to_owned(),
+            ..EmailConfig::default()
+        };
+        assert_eq!(
+            EmailSettings::from_config(&config).unwrap_err(),
+            EmailError::InvalidConfiguration
+        );
+        let settings = EmailSettings::from_config_near(&config, Some(&config_path))
+            .expect("valid")
+            .expect("configured");
+        assert_eq!(settings.from_address(), "noreply@example.test");
+        let (mailer, error) = build_mailer_near(&config, Some(&config_path));
+        assert!(mailer.is_some(), "the env-file password builds a mailer");
+        assert!(error.is_none());
     }
 }

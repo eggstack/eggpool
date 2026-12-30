@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Multi-mode concurrency caps now use shared lease-backed permits.** In
+  multi mode, the router acquires an atomic PostgreSQL permit set for the
+  existing provider, provider-model, and account cap keys after local
+  admission and the probe check, before shared hard-quota reservation and
+  upstream submission. The permits are fenced by the live node lease, renewed
+  using database time, and fail closed if coordination is unavailable. Single
+  mode retains process-owned caps and M003's local queue/overflow behavior;
+  no shared queue, new cap kind, refusal, schema, or configuration leaf was
+  added.
+
 - **A declared public capacity posture states its own admission-rate
   scenario.** An instance that declared `[deployment].capacity = "public"`
   now prints one informational line in `eggpool check-config` and in the
@@ -513,19 +523,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   declarations hold and otherwise refuses with the named prerequisite, which
   retires `DeploymentProfileError::Unimplemented`; `local` and `public-invited`
   write no row and add no query to their request path.
-- **Upstream redistribution attestation.** An operator-public deployment profile
-  now declares a prerequisite: at least one enabled upstream account the
-  operator has attested may be redistributed to people the operator did not
-  create offline. `redistribution_approved` is a per-account configuration fact
-  that is absent by default, so absence means not approved, and it is inert
-  under `local`. An unattested operator-public configuration is refused at
-  load and by `eggpool check-config` with a message that names the profile and
-  the exact configuration path but never an account, a key, or an environment
-  value. Under an operator-public policy an unattested account is never offered
-  as a routing candidate and is excluded with `redistribution_unattested`,
-  which is an authorization decision rather than a health signal. The
-  attestation is restart-required, `eggpool check-config` prints the attested
-  account count, and `/accounts` shows the per-account attestation state.
+- **Upstream redistribution attestation is retired.** Operator-public profiles
+  require at least one enabled upstream account; redistribution attestation is
+  not an eligibility requirement. `redistribution_approved` is a retired key,
+  tolerated and ignored for 0.9.0, and rejected from 0.9.1. Operators remain
+  responsible for compliance with upstream terms.
 - **Deployment profile selection.** An additive `[deployment]` section names
   the deployment posture. `profile = "local"` is the default and the posture
   every existing installation already runs; `public-invited` and `public-paid`
@@ -620,8 +622,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   another pair. Both routes exist only under an operator-public deployment
   profile and reuse the existing disclosure limits.
 
+- **Concurrency caps wait briefly and then overflow to another candidate.**
+  Operators can now cap concurrent upstream work per provider, per
+  provider-model pair, and per account from the routing policy page
+  (`/routing/policy`), with a bounded queue and a wait budget for each cap.
+  Every applicable cap intersects; an absent row inherits uncapped, and a
+  disabled row or a zero cap contributes no permit. A request acquires every
+  applicable permit synchronously with its selection claim, in one canonical
+  order, and a request that meets a full cap waits outside the selection
+  lock and outside any claim for at most the smallest wait budget before it
+  is excluded for that attempt and another eligible candidate is selected.
+  A full queue or a zero wait budget overflows immediately, and a queue
+  wait delays the old generation's retirement by at most the wait budget.
+  The registry is process-owned: caps bound one serving process, are not
+  shared across nodes, and add no cross-process coordination or adaptive
+  capping. `GET /api/status` and `eggpool runtime-status --json` report
+  active permits, the observed maximum, queue depth, wait distribution, and
+  overflow counts per key. Migration 90 adds the `capacity_policy` table
+  (PostgreSQL 091); no configuration leaf or public protocol shape
+  changes.
+
 ### Changed
 
+- **PostgreSQL TLS and startup fail closed.** TCP connections require
+  `sslmode=require` and a server certificate chaining to the bundled WebPKI
+  roots; `disable`, `prefer`, and the unspecified/default mode are refused.
+  `sslmode=disable` is accepted only for a Unix socket. The CLI validates and
+  migrates the database before listener bind, and server paths migrate before
+  coordination and background-task setup; schema or migration failure stops
+  startup without a SQLite fallback.
+- **Payment replay and settlement respect account and hold scope.** Replay keys
+  are scoped by account and purpose, so an operator reference can be reused
+  independently across accounts and between top-up and plan grant. A request
+  settles only against an active, unexpired split; expired holds do not count
+  toward user or instance budgets.
 - **`database.worker_threads` is retired, and the documents stop promising a
   read-only stats connection the instance never had.** The leaf was parsed,
   validated, classified as restart-required, and documented as "Read-only

@@ -11,6 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 FACTS = ROOT / "rust" / "src" / "public_model_facts.rs"
 PUBLIC_SITE = ROOT / "rust" / "src" / "server" / "public_site.rs"
+PUBLIC_READ_MODELS = ROOT / "rust" / "src" / "db" / "domains" / "public_read_models.rs"
 
 
 def _region(source: str, start: str, end: str) -> str:
@@ -100,11 +101,11 @@ def test_the_directory_line_carries_no_benchmark_read() -> None:
     assert "public_benchmarks" not in directory, (
         "the directory must not read benchmark rows"
     )
-    benchmarks = _region(
-        site,
-        "fn read_published_benchmarks(",
-        "/// Read the published model set",
-    )
-    assert "read_public_benchmarks_on_connection(" in benchmarks
+    read_models = PUBLIC_READ_MODELS.read_text(encoding="utf-8")
+    benchmarks = _region(read_models, "fn read_benchmarks(", "\n}")
+    assert (
+        "PublishedRead::Directory | PublishedRead::Sitemap => return None" in benchmarks
+    ), "directory and sitemap reads must not fetch benchmark rows"
+    assert "public_stats::read_benchmark_inputs_on_connection(" in benchmarks
     assert "PublicBenchmarkInputs::new(" in benchmarks
     assert "model_ids" in benchmarks

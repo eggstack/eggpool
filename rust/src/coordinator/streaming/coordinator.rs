@@ -20,7 +20,7 @@ const MAX_CLIENT_ERROR_BYTES: usize = 512;
 use crate::{
     accounts::CredentialStore,
     config::ProviderConfig,
-    routing::{RoutingRouter, SelectionClaim},
+    routing::{CapacityWaitResolution, RoutingRouter, SelectionClaim, SelectionOutcome},
     wire::ir::{CanonicalUsage, ClientSurface},
     wire::{ConfiguredWireProfile, WireRuntime, WireRuntimeContext, WireSurface},
 };
@@ -29,8 +29,8 @@ use super::{
     ActiveStream, AttemptStreamFacts, LastUpstream, OUTCOME_FIRST_BYTE_TIMEOUT,
     OUTCOME_RESPONSE_HEADER_TIMEOUT, PendingStreamFinalization, StreamClientHeaders,
     StreamDiagnostics, StreamDiagnosticsSnapshot, StreamPhase, StreamRequest, StreamTimeoutPolicy,
-    StreamingCoordinatorError, StreamingExecution, bounded_i64, bounded_request_id, bounded_usize,
-    cache_status, category_label, duration_i64, is_event_stream, protocol_for_surface,
+    StreamingCoordinatorError, StreamingExecution, apply_usage_fields, bounded_request_id,
+    bounded_usize, category_label, duration_i64, is_event_stream, protocol_for_surface,
     provider_error_signal,
 };
 use crate::coordinator::{
@@ -38,7 +38,7 @@ use crate::coordinator::{
     FailureDecisionEngine, FailureEffects, FailureObservation, FailureSource, FinalizationCommand,
     FinalizationData, FinalizationIdentity, FinalizationOutcome, FinalizationResult,
     FinalizationSupervisor, NextAction, PublicationError, PublicationInput, PublicationOutcome,
-    PublicationService, PublishedAttempt, RetryPolicy, RetryScope, WireResolver,
+    PublicationService, PublishedAttemptGuard, RetryPolicy, RetryScope, WireResolver,
     budget_proof_for_claim, filter_response_headers, retry_after_from_headers,
 };
 
@@ -261,14 +261,31 @@ impl StreamingCoordinator {
         let request_bytes = request.raw_body.len();
 
         loop {
-            let claim = if let Some(account_name) = preferred_account.as_deref() {
-                self.router
-                    .select_and_claim_for_account(&request.routing_facts, account_name)
-                    .await?
-            } else {
-                self.router
-                    .select_and_claim(&request.routing_facts, &excluded_accounts)
-                    .await?
+            let claim = loop {
+                let outcome = if let Some(account_name) = preferred_account.as_deref() {
+                    self.router
+                        .select_and_claim_for_account_outcome(&request.routing_facts, account_name)
+                        .await?
+                } else {
+                    self.router
+                        .select_and_claim_outcome(&request.routing_facts, &excluded_accounts)
+                        .await?
+                };
+                match outcome {
+                    SelectionOutcome::Claimed(claim) => break Some(claim),
+                    SelectionOutcome::NoCandidate => break None,
+                    SelectionOutcome::Queued(wait) => match self
+                        .router
+                        .resolve_capacity_wait(&request.routing_facts, wait)
+                        .await?
+                    {
+                        CapacityWaitResolution::Claimed(claim) => break Some(*claim),
+                        CapacityWaitResolution::Excluded { account_name } => {
+                            excluded_accounts.insert(account_name);
+                            preferred_account = None;
+                        }
+                    },
+                }
             };
             let Some(claim) = claim else {
                 if let (Some(identity), Some(last)) = (last_identity.clone(), last_upstream.clone())
@@ -383,6 +400,14 @@ impl StreamingCoordinator {
                 };
             };
 
+            if claim.capacity_lease_lost() {
+                // A failed shared permit renewal fences new upstream attempts;
+                // an already-admitted stream keeps draining on its own path.
+                claim.rollback_claim()?;
+                return Err(StreamingCoordinatorError::Claim(
+                    crate::routing::ClaimError::CoordinationUnavailable,
+                ));
+            }
             let provider_id = claim.provider_id().to_owned();
             let Some(provider) = self.providers.get(&provider_id) else {
                 claim.rollback_claim()?;
@@ -445,20 +470,31 @@ impl StreamingCoordinator {
             publication_input.prepaid_rate_tier = budget.prepaid_rate_tier;
             publication_input.predicted_source = budget.predicted_source;
             publication_input.token_rate = budget.token_rate.clone();
-            let published = match self
+            let published_attempt = match self
                 .publication
                 .publish_attributed(claim, publication_input, attribution.clone())
-                .await?
+                .await
             {
-                PublicationOutcome::Published(value) => value,
-                PublicationOutcome::AlreadyPublished(_) => {
+                Ok(PublicationOutcome::Published(value)) => value,
+                Ok(PublicationOutcome::AlreadyPublished(_)) => {
                     return Err(StreamingCoordinatorError::Publication(
                         PublicationError::DuplicateConflict {
                             proxy_request_id: request.proxy_request_id,
                         },
                     ));
                 }
+                Err(PublicationError::PostCommit { interruption }) => match interruption.resume() {
+                    Ok(attempt) => Box::new(attempt),
+                    Err(interruption) => {
+                        return Err(StreamingCoordinatorError::Publication(
+                            PublicationError::PostCommit { interruption },
+                        ));
+                    }
+                },
+                Err(error) => return Err(StreamingCoordinatorError::Publication(error)),
             };
+            let mut published =
+                PublishedAttemptGuard::new(self.finalization.clone(), *published_attempt);
             last_identity = Some(published.identity.clone());
             let identity = published.identity.clone();
             let attempt_input = AttemptPreparation {
@@ -497,9 +533,10 @@ impl StreamingCoordinator {
                         error_class,
                         request_bytes,
                     );
+                    let (identity, claim) = published.into_parts();
                     return Ok(self.pending_terminal(
-                        published.identity,
-                        Some(published.claim),
+                        identity,
+                        Some(claim),
                         headers,
                         Some(self.error_body(
                             request.client_surface,
@@ -521,7 +558,7 @@ impl StreamingCoordinator {
                     Ok(Err(error)) => {
                         let error = self
                             .pre_handoff_transport_terminal(
-                                &published,
+                                &mut published,
                                 &identity,
                                 &candidate.profile,
                                 attempt_number,
@@ -545,7 +582,7 @@ impl StreamingCoordinator {
                     Err(_) => {
                         let error = self
                             .pre_handoff_timeout_terminal(
-                                &published,
+                                &mut published,
                                 &identity,
                                 &candidate.profile,
                                 attempt_number,
@@ -573,7 +610,7 @@ impl StreamingCoordinator {
                     Err(error) => {
                         let error = self
                             .pre_handoff_transport_terminal(
-                                &published,
+                                &mut published,
                                 &identity,
                                 &candidate.profile,
                                 attempt_number,
@@ -599,7 +636,7 @@ impl StreamingCoordinator {
             if filter_response_headers(&upstream.headers, false).is_none() {
                 let failure = self
                     .pre_handoff_content_coding_terminal(
-                        &published,
+                        &mut published,
                         &identity,
                         &candidate.profile,
                         attempt_number,
@@ -633,7 +670,7 @@ impl StreamingCoordinator {
                     Err(error) => {
                         let error = self
                             .pre_handoff_transport_terminal(
-                                &published,
+                                &mut published,
                                 &identity,
                                 &candidate.profile,
                                 attempt_number,
@@ -679,6 +716,7 @@ impl StreamingCoordinator {
                                 Instant::now(),
                             );
                             self.router.record_success(&published.claim);
+                            self.router.record_durable_success(&published.claim).await;
                             let client_body = decoded
                                 .client_body
                                 .as_ref()
@@ -704,7 +742,7 @@ impl StreamingCoordinator {
                             );
                             return Ok(self.pending_terminal(
                                 identity,
-                                Some(published.claim),
+                                Some(published.into_claim()),
                                 headers,
                                 Some(client_body),
                                 data,
@@ -755,7 +793,7 @@ impl StreamingCoordinator {
                                     headers_elapsed: upstream.headers_elapsed,
                                 });
                                 self.cleanup_failed_attempt(
-                                    &published,
+                                    &mut published,
                                     self.retry_cleanup_data(
                                         &identity,
                                         upstream_protocol,
@@ -815,7 +853,7 @@ impl StreamingCoordinator {
                             }
                             return Ok(self.pending_terminal(
                                 identity,
-                                Some(published.claim),
+                                Some(published.into_claim()),
                                 headers,
                                 Some(body),
                                 data,
@@ -853,7 +891,7 @@ impl StreamingCoordinator {
                             );
                             return Ok(self.pending_terminal(
                                 identity,
-                                Some(published.claim),
+                                Some(published.into_claim()),
                                 headers,
                                 Some(self.error_body(
                                     request.client_surface,
@@ -878,9 +916,10 @@ impl StreamingCoordinator {
                             "ResponseAdaptation",
                             request_bytes,
                         );
+                        let (identity, claim) = published.into_parts();
                         return Ok(self.pending_terminal(
-                            published.identity,
-                            Some(published.claim),
+                            identity,
+                            Some(claim),
                             headers,
                             Some(self.error_body(
                                 request.client_surface,
@@ -919,7 +958,7 @@ impl StreamingCoordinator {
                     {
                         match self
                             .pre_handoff_timeout_terminal(
-                                &published,
+                                &mut published,
                                 &identity,
                                 &candidate.profile,
                                 attempt_number,
@@ -962,7 +1001,7 @@ impl StreamingCoordinator {
                         Some(Err(error)) => {
                             match self
                                 .pre_handoff_transport_terminal(
-                                    &published,
+                                    &mut published,
                                     &identity,
                                     &candidate.profile,
                                     attempt_number,
@@ -1035,9 +1074,10 @@ impl StreamingCoordinator {
                         "StreamUnavailable",
                         request_bytes,
                     );
+                    let (identity, claim) = published.into_parts();
                     return Ok(self.pending_terminal(
-                        published.identity,
-                        Some(published.claim),
+                        identity,
+                        Some(claim),
                         headers,
                         Some(self.error_body(
                             request.client_surface,
@@ -1072,7 +1112,7 @@ impl StreamingCoordinator {
             );
             return Ok(self.pending_stream(
                 identity,
-                Some(published.claim),
+                Some(published.into_claim()),
                 headers,
                 data,
                 ActiveStream {
@@ -1113,7 +1153,7 @@ impl StreamingCoordinator {
     #[allow(clippy::too_many_arguments)]
     async fn pre_handoff_content_coding_terminal(
         &self,
-        published: &PublishedAttempt,
+        published: &mut PublishedAttemptGuard,
         identity: &FinalizationIdentity,
         profile: &ConfiguredWireProfile,
         attempt_number: u32,
@@ -1191,7 +1231,7 @@ impl StreamingCoordinator {
         );
         Ok(Some(self.pending_terminal(
             identity.clone(),
-            Some(published.claim.clone()),
+            Some(published.hand_off()),
             headers,
             Some(self.error_body(request.client_surface, effects.client_outcome.as_str())),
             data,
@@ -1205,7 +1245,7 @@ impl StreamingCoordinator {
     #[allow(clippy::too_many_arguments)]
     async fn pre_handoff_transport_terminal(
         &self,
-        published: &PublishedAttempt,
+        published: &mut PublishedAttemptGuard,
         identity: &FinalizationIdentity,
         profile: &ConfiguredWireProfile,
         attempt_number: u32,
@@ -1290,7 +1330,7 @@ impl StreamingCoordinator {
         );
         Ok(Some(self.pending_terminal(
             identity.clone(),
-            Some(published.claim.clone()),
+            Some(published.hand_off()),
             headers,
             Some(self.error_body(request.client_surface, effects.client_outcome.as_str())),
             data,
@@ -1303,7 +1343,7 @@ impl StreamingCoordinator {
     #[allow(clippy::too_many_arguments)]
     async fn pre_handoff_timeout_terminal(
         &self,
-        published: &PublishedAttempt,
+        published: &mut PublishedAttemptGuard,
         identity: &FinalizationIdentity,
         profile: &ConfiguredWireProfile,
         attempt_number: u32,
@@ -1380,7 +1420,7 @@ impl StreamingCoordinator {
         data.error_detail = Some(outcome.to_owned());
         Ok(Some(self.pending_terminal(
             identity.clone(),
-            Some(published.claim.clone()),
+            Some(published.hand_off()),
             headers,
             Some(self.error_body(request.client_surface, outcome)),
             data,
@@ -1507,17 +1547,16 @@ impl StreamingCoordinator {
 
     async fn cleanup_failed_attempt(
         &self,
-        published: &PublishedAttempt,
+        published: &mut PublishedAttemptGuard,
         data: FinalizationData,
     ) -> Result<FinalizationResult, StreamingCoordinatorError> {
-        let handle = self
-            .finalization
-            .register(FinalizationCommand::FailedAttempt {
-                identity: published.identity.clone(),
-                data,
-                claim: Some(published.claim.clone()),
-            })
-            .await?;
+        let command = FinalizationCommand::FailedAttempt {
+            identity: published.identity.clone(),
+            data,
+            claim: Some(published.claim.clone()),
+        };
+        published.disarm();
+        let handle = self.finalization.register(command).await?;
         Ok(handle.wait().await?)
     }
 
@@ -1593,43 +1632,12 @@ impl StreamingCoordinator {
         upstream_request_id: Option<String>,
     ) -> FinalizationData {
         let usage = usage.cloned().unwrap_or_default();
-        FinalizationData {
+        let mut data = FinalizationData {
             outcome: FinalizationOutcome::Completed,
             status_code: Some(status.as_u16()),
-            input_tokens: bounded_i64(usage.input_tokens),
-            output_tokens: bounded_i64(usage.output_tokens),
-            cache_read_tokens: bounded_i64(usage.cache_read_input_tokens),
-            cache_write_tokens: bounded_i64(
-                usage
-                    .cache_write_input_tokens
-                    .or(usage.cache_creation_input_tokens),
-            ),
-            reasoning_tokens: bounded_i64(usage.reasoning_tokens),
             // M6 CanonicalUsage carries no cost provenance; leave cost unset
             // rather than fabricating a zero estimate.
             cost_microdollars: 0,
-            cache_counter_status: Some(cache_status(usage.cache_counter_status).into()),
-            cached_input_tokens: usage
-                .cached_input_tokens
-                .map(|value| bounded_i64(Some(value))),
-            cache_read_input_tokens: usage
-                .cache_read_input_tokens
-                .map(|value| bounded_i64(Some(value))),
-            cache_creation_input_tokens: usage
-                .cache_creation_input_tokens
-                .map(|value| bounded_i64(Some(value))),
-            cache_write_input_tokens: usage
-                .cache_write_input_tokens
-                .or(usage.cache_creation_input_tokens)
-                .map(|value| bounded_i64(Some(value))),
-            input_tokens_reported: usage
-                .input_tokens_reported
-                .map(|value| bounded_i64(Some(value))),
-            output_tokens_reported: usage.output_tokens.map(|value| bounded_i64(Some(value))),
-            total_tokens_reported: usage
-                .accounting()
-                .total_tokens
-                .map(|value| bounded_i64(Some(value))),
             transcoded: identity.client_protocol != identity.upstream_protocol,
             upstream_protocol: Some(identity.upstream_protocol.clone()),
             latency_ms: duration_i64(total_elapsed),
@@ -1639,7 +1647,9 @@ impl StreamingCoordinator {
             upstream_request_id: bounded_request_id(upstream_request_id),
             release_reason: Some("completed".into()),
             ..FinalizationData::default()
-        }
+        };
+        apply_usage_fields(&mut data, &usage);
+        data
     }
 
     #[allow(clippy::too_many_arguments)]

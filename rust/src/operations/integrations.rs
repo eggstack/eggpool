@@ -409,7 +409,7 @@ async fn build_context(
     let port = config.server.port;
     let host = detect_lan_ip();
     let (mut models, exposure) = if load_catalog {
-        match load_catalog_models(&config).await {
+        match load_catalog_models(&config, Some(config_path)).await {
             Ok(found) => found,
             Err(error) => {
                 tracing::warn!(error = %error, "catalog unavailable while rendering integration config");
@@ -539,7 +539,11 @@ pub fn resolve_advertised_base_url(
                     .to_owned(),
         });
     }
-    let candidate = format!("http://{host}:{}/v1", config.server.port);
+    let candidate = format!(
+        "http://{}:{}/v1",
+        crate::config::http_authority_host(host),
+        config.server.port
+    );
     normalize_remote_override(&candidate)
 }
 
@@ -610,7 +614,7 @@ async fn build_remote_context_from_config(
     // operator supplies the member's personal token separately.
     let auth_configured = true;
     let (mut models, exposure) = if read_catalog {
-        match load_remote_catalog_models(config).await {
+        match load_remote_catalog_models(config, config_path).await {
             Ok(found) => found,
             Err(error) => {
                 tracing::warn!(error = %error, "catalog unavailable while building remote profile");
@@ -639,8 +643,19 @@ async fn build_remote_context_from_config(
     })
 }
 
+/// Whether a read-only export can take the missing-file shortcut.
+///
+/// The shortcut is SQLite-only: under PostgreSQL, `[database].path` is inert
+/// and an absent local file says nothing about the configured database.
+fn remote_catalog_path_missing(config: &Config) -> bool {
+    config.database.backend == crate::config::DatabaseBackend::Sqlite
+        && config.database.path != ":memory:"
+        && !Config::runtime_path(&config.database.path).is_file()
+}
+
 async fn load_remote_catalog_models(
     config: &Config,
+    config_path: &Path,
 ) -> Result<
     (
         Vec<IntegrationModel>,
@@ -649,13 +664,10 @@ async fn load_remote_catalog_models(
     IntegrationError,
 > {
     // Never create the database file for a read-only export.
-    if config.database.path != ":memory:" {
-        let path = Config::runtime_path(&config.database.path);
-        if !path.is_file() {
-            return Ok((Vec::new(), None));
-        }
+    if remote_catalog_path_missing(config) {
+        return Ok((Vec::new(), None));
     }
-    load_catalog_models(config).await
+    load_catalog_models(config, Some(config_path)).await
 }
 
 /// Build the portable connection profile + `epc1` token for one remote target.
@@ -1973,6 +1985,7 @@ pub fn opencode_lifecycle(
     let mut report = LifecycleReport::new("opencode", options.action, options.dry_run);
     let existing_raw = fs::read_to_string(config_path).unwrap_or_default();
     let manifest = load_manifest(&manifest_path);
+    let existing_trivia_only = client_config::jsonc::is_trivia_only(&existing_raw).unwrap_or(false);
 
     // Same-host lifecycle has no client-version probe, so variant selection
     // is shape-first with the qualified V1 default (see
@@ -1998,7 +2011,7 @@ pub fn opencode_lifecycle(
         && manifest.client_config_path == config_path
     {
         let current_hash = sha256_hex(existing_raw.as_bytes());
-        if current_hash != manifest.post_edit_hash && !options.force {
+        if current_hash != manifest.post_edit_hash && !options.force && !existing_trivia_only {
             let variant = select_variant(&existing_raw)?;
             let expected = opencode_expected_provider_for(variant, context)?;
             let existing = client_config::jsonc::parse_value(&existing_raw).map_err(|error| {
@@ -2020,12 +2033,19 @@ pub fn opencode_lifecycle(
 
     match options.action {
         LifecycleAction::Check => {
-            if existing_raw.trim().is_empty() {
+            if existing_trivia_only {
                 report.up_to_date = false;
-                report.messages.push(format!(
-                    "OpenCode config {} is missing; apply would create it.",
-                    config_path.display()
-                ));
+                report.messages.push(if existing_raw.trim().is_empty() {
+                    format!(
+                        "OpenCode config {} is missing; apply would create it.",
+                        config_path.display()
+                    )
+                } else {
+                    format!(
+                        "OpenCode config {} has no JSON object; apply would create it.",
+                        config_path.display()
+                    )
+                });
                 return Ok(report);
             }
             let variant = select_variant(&existing_raw)?;
@@ -2153,13 +2173,15 @@ pub fn opencode_lifecycle(
                         .to_owned(),
                 });
             }
-            if existing_raw.trim().is_empty() {
+            if existing_trivia_only {
                 if manifest_path.exists() {
                     fs::remove_file(&manifest_path).map_err(IntegrationError::Io)?;
                 }
-                report
-                    .messages
-                    .push("OpenCode config already absent.".to_owned());
+                report.messages.push(if existing_raw.trim().is_empty() {
+                    "OpenCode config already absent.".to_owned()
+                } else {
+                    "OpenCode config has no provider entry.".to_owned()
+                });
                 return Ok(report);
             }
             let variant = select_variant(&existing_raw)?;
@@ -2222,6 +2244,7 @@ pub fn opencode_lifecycle(
 
 async fn load_catalog_models(
     config: &Config,
+    config_path: Option<&Path>,
 ) -> Result<
     (
         Vec<IntegrationModel>,
@@ -2229,7 +2252,11 @@ async fn load_catalog_models(
     ),
     IntegrationError,
 > {
-    let database = Database::open(crate::db::DatabaseConfig::from(&config.database)).await?;
+    let database = Database::open(crate::db::DatabaseConfig::from_config_near(
+        &config.database,
+        config_path,
+    ))
+    .await?;
     // Best effort: a read-only export may run without a migrated database, in
     // which case the legacy `collapse_models` fallback applies.
     let exposure = crate::routing_policy::RoutingPolicyService::new(database.clone())
@@ -3549,6 +3576,103 @@ mod tests {
     }
 
     #[test]
+    fn opencode_lifecycle_preserves_comment_only_config_and_checks_missing() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let state_dir = directory.path().join("state");
+        let config_path = directory.path().join("opencode.json");
+        let context = context();
+        fs::write(&config_path, "// operator header\n").expect("write");
+        let check = LifecycleOptions {
+            action: LifecycleAction::Check,
+            dry_run: false,
+            force: false,
+            model: None,
+        };
+        let report = opencode_lifecycle(&context, &check, Some(&state_dir), Some(&config_path))
+            .expect("comment-only check");
+        assert!(!report.up_to_date);
+        assert!(
+            report
+                .messages
+                .iter()
+                .any(|message| message.contains("has no JSON object"))
+        );
+
+        let apply = LifecycleOptions {
+            action: LifecycleAction::Apply,
+            dry_run: false,
+            force: false,
+            model: None,
+        };
+        let report = opencode_lifecycle(&context, &apply, Some(&state_dir), Some(&config_path))
+            .expect("comment-only apply");
+        assert!(report.changed);
+        let raw = fs::read_to_string(&config_path).expect("config");
+        let body = raw
+            .strip_prefix("// operator header\n")
+            .expect("preserved comment header");
+        assert!(body.contains("\"eggpool\""));
+        let value: Value = serde_json::from_str(body).expect("json");
+        assert!(
+            value
+                .get("provider")
+                .and_then(|provider| provider.get("eggpool"))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn opencode_lifecycle_recovers_after_config_deletion_and_remove_clears_manifest() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let state_dir = directory.path().join("state");
+        let config_path = directory.path().join("opencode.json");
+        let context = context();
+        let apply = LifecycleOptions {
+            action: LifecycleAction::Apply,
+            dry_run: false,
+            force: false,
+            model: None,
+        };
+        opencode_lifecycle(&context, &apply, Some(&state_dir), Some(&config_path))
+            .expect("initial apply");
+        let manifest_path = opencode_manifest_path_for_state(&state_dir);
+        assert!(manifest_path.exists());
+
+        // Deleted config: drift check must treat the owned entry as absent
+        // and apply must recreate the file without --force.
+        fs::remove_file(&config_path).expect("remove config");
+        let report = opencode_lifecycle(&context, &apply, Some(&state_dir), Some(&config_path))
+            .expect("apply after deletion");
+        assert!(report.changed);
+        assert!(config_path.exists());
+        assert!(
+            fs::read_to_string(&config_path)
+                .expect("config")
+                .contains("\"eggpool\"")
+        );
+
+        // Deleted config again: remove must reach the "already absent" path
+        // and clear the ownership manifest.
+        fs::remove_file(&config_path).expect("remove config");
+        let remove = LifecycleOptions {
+            action: LifecycleAction::Remove,
+            dry_run: false,
+            force: false,
+            model: None,
+        };
+        let report = opencode_lifecycle(&context, &remove, Some(&state_dir), Some(&config_path))
+            .expect("remove after deletion");
+        assert!(!report.changed);
+        assert!(
+            report
+                .messages
+                .iter()
+                .any(|message| message == "OpenCode config already absent.")
+        );
+        assert!(!manifest_path.exists());
+    }
+
+    #[test]
     fn opencode_lifecycle_supports_v2_shape_end_to_end() {
         let directory = tempfile::tempdir().expect("tempdir");
         let state_dir = directory.path().join("state");
@@ -3762,6 +3886,25 @@ mod tests {
         explicit.server.port = 11300;
         let resolved = resolve_advertised_base_url(&explicit, None).expect("explicit host");
         assert_eq!(resolved, "http://192.168.1.20:11300/v1");
+        // Explicit IPv6 host is bracketed and validates through the portable
+        // profile validator.
+        let mut ipv6 = Config::default();
+        ipv6.server.host = "fd00::1".to_owned();
+        ipv6.server.port = 11300;
+        let resolved =
+            resolve_advertised_base_url(&ipv6, None).expect("ipv6 explicit advertised host");
+        assert_eq!(resolved, "http://[fd00::1]:11300/v1");
+        assert!(
+            client_config::ConnectionProfileV1::new(
+                vec![client_config::ClientTarget::Codex],
+                &resolved,
+                "EGGPOOL_API_KEY",
+                REMOTE_PROFILE_ENDPOINT,
+                client_config::INTEGRATION_PROFILE_SCHEMA_VERSION,
+                None,
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -3865,6 +4008,41 @@ mod tests {
             assert!(!rendered.contains("Invoke-Expression"));
             assert!(!rendered.contains("EGGPOOL_API_KEY="));
         }
+    }
+
+    #[test]
+    fn remote_catalog_shortcut_is_sqlite_only() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let missing = directory.path().join("missing.sqlite3");
+        let existing = directory.path().join("existing.sqlite3");
+        std::fs::write(&existing, b"").expect("existing SQLite fixture writes");
+        let mut config = Config::default();
+        config.database.path = missing.display().to_string();
+
+        assert!(
+            remote_catalog_path_missing(&config),
+            "a missing SQLite file takes the read-only shortcut"
+        );
+
+        config.database.backend = crate::config::DatabaseBackend::Postgres;
+        config.database.url_env = Some("EGGPOOL_TEST_REMOTE_CATALOG_URL".to_owned());
+        assert!(
+            !remote_catalog_path_missing(&config),
+            "PostgreSQL must not treat the inert SQLite path as a missing catalog"
+        );
+
+        config.database.backend = crate::config::DatabaseBackend::Sqlite;
+        config.database.path = ":memory:".to_owned();
+        assert!(
+            !remote_catalog_path_missing(&config),
+            "an in-memory SQLite database is never treated as a missing file"
+        );
+
+        config.database.path = existing.display().to_string();
+        assert!(
+            !remote_catalog_path_missing(&config),
+            "an existing SQLite file is opened normally"
+        );
     }
 
     #[tokio::test]

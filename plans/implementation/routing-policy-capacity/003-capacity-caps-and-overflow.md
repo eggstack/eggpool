@@ -1,6 +1,6 @@
 # Routing Policy and Capacity Milestone 003 — Concurrency caps, bounded queue, and time-based overflow
 
-Status: ready
+Status: implemented
 
 Repository baseline: `941b5403504701fa3b8b6fefe12fbd184d3d92cb` on `feat/routing-exposure-provider-family-correction`
 

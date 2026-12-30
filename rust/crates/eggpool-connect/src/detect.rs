@@ -206,7 +206,9 @@ fn inspect_opencode_file(
             ClientSchemaVariant::OpencodeV1,
         ),
         Ok(text) => {
-            if text.trim().is_empty() {
+            if text.trim().is_empty()
+                || eggpool_client_config::jsonc::is_trivia_only(&text).unwrap_or(false)
+            {
                 return (
                     true,
                     true,

@@ -11,9 +11,11 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::{
     accounts::AccountRegistry,
     catalog::ModelCatalogCache,
+    coordination::SharedCoordination,
     health::{
-        AccountBackoffRecord, AccountBackoffRepository, BackoffReason, EvidenceProvenance,
-        HealthManager, ModelQuarantine, ModelQuarantineRepository, compute_backoff_seconds,
+        AccountBackoffRecord, AccountBackoffRepository, AccountBackoffRepositoryError,
+        BackoffReason, EvidenceProvenance, HealthManager, ModelQuarantine,
+        ModelQuarantineRepository, ModelQuarantineRepositoryError, compute_backoff_seconds,
         get_backoff_policy,
     },
     quota::QuotaEstimator,
@@ -21,10 +23,13 @@ use crate::{
 };
 
 use super::{
+    capacity::{
+        CapacityAcquire, CapacityLease, CapacityRegistry, CapacityWait, CapacityWaitOutcome,
+    },
     claim::{self, ClaimError, SelectionClaim},
     eligibility::{
-        self, EligibilityPolicy, FairnessMode, FairnessScope, RoutingCandidate, RoutingPlan,
-        RoutingRequestFacts, epoch_seconds,
+        self, EligibilityPolicy, FairnessMode, FairnessScope, LocalQuotaMode, RoutingCandidate,
+        RoutingPlan, RoutingRequestFacts, epoch_seconds,
     },
     fairness::{
         DeterministicFairnessRandom, FairnessDecision, FairnessKey, FairnessRandom, FairnessRotor,
@@ -61,6 +66,20 @@ impl PolicyBackoff {
 }
 type RecoveryCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// One granted lease matches a candidate only when it carries exactly the
+/// canonical permit keys that candidate resolves to.
+fn lease_matches_permits(
+    lease: &CapacityLease,
+    permits: &[crate::routing_policy::CapacityPermitPolicy],
+) -> bool {
+    lease.keys().len() == permits.len()
+        && lease
+            .keys()
+            .iter()
+            .zip(permits)
+            .all(|(key, permit)| key == &permit.key)
+}
+
 /// Non-persistent trace value passed to M7 for durable routing-decision
 /// publication. Accepted traces are immutable claim snapshots; no request
 /// body, credential, or error text enters the value.
@@ -78,12 +97,42 @@ pub struct DurableHealth {
     quarantine: ModelQuarantineRepository,
 }
 
+/// A shared health refresh failed closed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum DurableHealthSyncError {
+    #[error("account backoff refresh failed")]
+    Backoff(#[from] AccountBackoffRepositoryError),
+    #[error("model quarantine refresh failed")]
+    Quarantine(#[from] ModelQuarantineRepositoryError),
+}
+
 impl DurableHealth {
     pub fn new(backoffs: AccountBackoffRepository, quarantine: ModelQuarantineRepository) -> Self {
         Self {
             backoffs,
             quarantine,
         }
+    }
+
+    /// Replace this generation's durable-backed health effects with the
+    /// shared durable truth.
+    ///
+    /// Startup hydration only applies rows; visibility refresh also clears
+    /// effects another node cleared or expired. A read or parse failure is
+    /// returned so the admission path fails closed rather than routing on
+    /// stale health state.
+    pub(crate) async fn sync_health(
+        &self,
+        health: &HealthManager,
+        quarantine: &ModelQuarantine,
+        account_names: &BTreeMap<i64, String>,
+        wall_now: f64,
+    ) -> Result<(), DurableHealthSyncError> {
+        self.backoffs
+            .sync_into(health, account_names, wall_now)
+            .await?;
+        self.quarantine.sync_into(quarantine, wall_now).await?;
+        Ok(())
     }
 }
 
@@ -104,6 +153,9 @@ struct RoutingState {
     recovery_min_interval_s: f64,
     recovery_callback: Option<RecoveryCallback>,
     personal_bindings: crate::personal_upstream::PersonalUpstreamSnapshot,
+    visibility: Option<Arc<super::visibility::SharedVisibility>>,
+    shared_quota: Option<Arc<SharedCoordination>>,
+    capacity: Option<CapacityRegistry>,
 }
 
 /// Owns the in-memory routing state for one migration generation.
@@ -111,6 +163,24 @@ struct RoutingState {
 pub struct RoutingRouter {
     state: Arc<RoutingState>,
     selection_lock: Arc<AsyncMutex<()>>,
+}
+
+/// One selection transaction outcome. A queued waiter holds no claim and no
+/// selection lock; the coordinator waits outside both and re-enters selection.
+#[derive(Debug)]
+pub enum SelectionOutcome {
+    Claimed(SelectionClaim),
+    NoCandidate,
+    Queued(CapacityWait),
+}
+
+/// The result of waiting for one queued capacity grant outside the selection
+/// lock: either a claim for the granted account or an instruction to exclude
+/// that account for the rest of this request.
+#[derive(Debug)]
+pub enum CapacityWaitResolution {
+    Claimed(Box<SelectionClaim>),
+    Excluded { account_name: String },
 }
 
 impl std::fmt::Debug for RoutingRouter {
@@ -165,9 +235,21 @@ impl RoutingRouter {
                 recovery_min_interval_s: 60.0,
                 recovery_callback: None,
                 personal_bindings: crate::personal_upstream::PersonalUpstreamSnapshot::default(),
+                visibility: None,
+                shared_quota: None,
+                capacity: None,
             }),
             selection_lock: Arc::new(AsyncMutex::new(())),
         }
+    }
+
+    pub fn with_capacity_registry(mut self, registry: CapacityRegistry) -> Self {
+        Arc::make_mut(&mut self.state).capacity = Some(registry);
+        self
+    }
+
+    pub fn capacity_registry(&self) -> Option<CapacityRegistry> {
+        self.state.capacity.clone()
     }
 
     pub fn with_random_source(mut self, random: Arc<dyn FairnessRandom>) -> Self {
@@ -186,6 +268,48 @@ impl RoutingRouter {
     pub fn with_quarantine(mut self, quarantine: ModelQuarantine) -> Self {
         Arc::make_mut(&mut self.state).quarantine = Some(quarantine);
         self
+    }
+
+    /// Attach the bounded shared health/quota visibility refresher.
+    ///
+    /// Only multi-instance generations attach this; single mode keeps the
+    /// generation-local snapshot and performs no shared revision read.
+    pub(crate) fn with_shared_visibility(
+        mut self,
+        visibility: super::visibility::SharedVisibility,
+    ) -> Self {
+        Arc::make_mut(&mut self.state).visibility = Some(Arc::new(visibility));
+        self
+    }
+
+    /// Attach the shared durable hard-quota reservation store.
+    ///
+    /// Only multi-instance generations attach this; single mode keeps its
+    /// local estimator claims and performs no quota SQL.
+    pub(crate) fn with_shared_quota(mut self, coordination: Arc<SharedCoordination>) -> Self {
+        Arc::make_mut(&mut self.state).shared_quota = Some(coordination);
+        self
+    }
+
+    /// Refresh shared health/quota visibility before one admission.
+    ///
+    /// Returns a typed failure the admission path maps to its existing
+    /// coordination-unavailable response. Single mode has no visibility
+    /// refresher and returns immediately.
+    pub(crate) async fn refresh_shared_visibility(
+        &self,
+    ) -> Result<(), super::visibility::SharedVisibilityError> {
+        let Some(visibility) = self.state.visibility.as_ref() else {
+            return Ok(());
+        };
+        visibility
+            .refresh(
+                self.state.health.as_ref(),
+                self.state.quarantine.as_ref(),
+                &self.state.estimator,
+                self.state.durable.as_ref(),
+            )
+            .await
     }
 
     /// Attach the generation's durable health collaborators.
@@ -412,7 +536,27 @@ impl RoutingRouter {
         facts: &RoutingRequestFacts,
         exclude_accounts: &std::collections::BTreeSet<String>,
     ) -> Result<Option<SelectionClaim>, ClaimError> {
-        self.select_and_claim_with_preference(facts, exclude_accounts, None)
+        match self
+            .select_and_claim_with_preference(facts, exclude_accounts, None, None)
+            .await?
+        {
+            SelectionOutcome::Claimed(claim) => Ok(Some(claim)),
+            SelectionOutcome::NoCandidate => Ok(None),
+            SelectionOutcome::Queued(wait) => {
+                wait.cancel();
+                Err(ClaimError::CapacityQueued)
+            }
+        }
+    }
+
+    /// Select and return the typed outcome, including a bounded capacity
+    /// wait that carries no claim and holds no selection lock.
+    pub async fn select_and_claim_outcome(
+        &self,
+        facts: &RoutingRequestFacts,
+        exclude_accounts: &std::collections::BTreeSet<String>,
+    ) -> Result<SelectionOutcome, ClaimError> {
+        self.select_and_claim_with_preference(facts, exclude_accounts, None, None)
             .await
     }
 
@@ -424,10 +568,74 @@ impl RoutingRouter {
         facts: &RoutingRequestFacts,
         account_name: &str,
     ) -> Result<Option<SelectionClaim>, ClaimError> {
+        match self
+            .select_and_claim_for_account_outcome(facts, account_name)
+            .await?
+        {
+            SelectionOutcome::Claimed(claim) => Ok(Some(claim)),
+            SelectionOutcome::NoCandidate => Ok(None),
+            SelectionOutcome::Queued(wait) => {
+                wait.cancel();
+                Err(ClaimError::CapacityQueued)
+            }
+        }
+    }
+
+    pub async fn select_and_claim_for_account_outcome(
+        &self,
+        facts: &RoutingRequestFacts,
+        account_name: &str,
+    ) -> Result<SelectionOutcome, ClaimError> {
         self.select_and_claim_with_preference(
             facts,
             &std::collections::BTreeSet::new(),
             Some(account_name),
+            None,
+        )
+        .await
+    }
+
+    /// Wait outside the selection lock up to the admitted budget, then
+    /// re-enter selection for the granted account with the granted lease.
+    pub async fn resolve_capacity_wait(
+        &self,
+        facts: &RoutingRequestFacts,
+        wait: CapacityWait,
+    ) -> Result<CapacityWaitResolution, ClaimError> {
+        let account_name = wait.account_name().to_owned();
+        match wait.wait().await {
+            CapacityWaitOutcome::Granted(lease) => match self
+                .select_and_claim_for_account_with_capacity(facts, &account_name, lease)
+                .await?
+            {
+                SelectionOutcome::Claimed(claim) => {
+                    Ok(CapacityWaitResolution::Claimed(Box::new(claim)))
+                }
+                SelectionOutcome::NoCandidate => {
+                    Ok(CapacityWaitResolution::Excluded { account_name })
+                }
+                SelectionOutcome::Queued(extra) => {
+                    extra.cancel();
+                    Ok(CapacityWaitResolution::Excluded { account_name })
+                }
+            },
+            CapacityWaitOutcome::TimedOut => Ok(CapacityWaitResolution::Excluded { account_name }),
+        }
+    }
+
+    /// Re-enter selection for the account a capacity wait was granted for,
+    /// consuming the granted lease instead of taking a second permit.
+    pub async fn select_and_claim_for_account_with_capacity(
+        &self,
+        facts: &RoutingRequestFacts,
+        account_name: &str,
+        capacity: CapacityLease,
+    ) -> Result<SelectionOutcome, ClaimError> {
+        self.select_and_claim_with_preference(
+            facts,
+            &std::collections::BTreeSet::new(),
+            Some(account_name),
+            Some(capacity),
         )
         .await
     }
@@ -437,26 +645,29 @@ impl RoutingRouter {
         facts: &RoutingRequestFacts,
         exclude_accounts: &std::collections::BTreeSet<String>,
         preferred_account: Option<&str>,
-    ) -> Result<Option<SelectionClaim>, ClaimError> {
+        admitted_capacity: Option<CapacityLease>,
+    ) -> Result<SelectionOutcome, ClaimError> {
         self.maybe_recover_missing_support(facts, exclude_accounts);
         let _guard = self.selection_lock.lock().await;
         let active = claim::active_snapshot(&self.state.claims);
-        let catalog = self
-            .state
-            .catalog
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let (mut candidates, mut exclusions) = eligibility::build_eligible_candidates(
-            &self.state.registry,
-            &catalog,
-            &self.state.estimator,
-            self.state.health.as_ref(),
-            self.state.quarantine.as_ref(),
-            facts,
-            &self.state.policy,
-            &active,
-            &self.state.personal_bindings,
-        );
+        let (mut candidates, mut exclusions) = {
+            let catalog = self
+                .state
+                .catalog
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            eligibility::build_eligible_candidates(
+                &self.state.registry,
+                &catalog,
+                &self.state.estimator,
+                self.state.health.as_ref(),
+                self.state.quarantine.as_ref(),
+                facts,
+                &self.state.policy,
+                &active,
+                &self.state.personal_bindings,
+            )
+        };
         candidates.retain(|candidate| !exclude_accounts.contains(&candidate.account_name));
         if let Some(preferred_account) = preferred_account {
             candidates.retain(|candidate| candidate.account_name == preferred_account);
@@ -465,30 +676,204 @@ impl RoutingRouter {
         let (ordered, fairness) = self.fairness_order(facts, &mut candidates, true);
         let mut accepted = None;
         let mut accepted_fairness = fairness;
-        for candidate in ordered {
-            let Some(owns_probe) = self.acquire_probe(&candidate, facts) else {
-                exclusions.push(super::RoutingExclusion {
-                    account_name: candidate.account_name,
-                    reason_code: "probe_unavailable".into(),
-                });
-                continue;
-            };
-            accepted = Some((candidate, owns_probe));
-            break;
+        let shared_hard_cap = self
+            .state
+            .shared_quota
+            .as_ref()
+            .filter(|_| self.state.policy.local_quota_mode == LocalQuotaMode::HardCap);
+        let mut admitted_capacity = admitted_capacity;
+        let mut pending_wait: Option<CapacityWait> = None;
+        let shared_capacity_coordination = self.state.shared_quota.as_ref();
+        let mut tier_start = 0;
+        while tier_start < ordered.len() {
+            let priority = ordered[tier_start].priority;
+            let mut tier_end = tier_start + 1;
+            while tier_end < ordered.len() && ordered[tier_end].priority == priority {
+                tier_end += 1;
+            }
+            for candidate in &ordered[tier_start..tier_end] {
+                let permits = facts
+                    .routing_policy
+                    .as_deref()
+                    .map_or_else(Vec::new, |policy| {
+                        policy.capacity_permits(
+                            &candidate.provider_id,
+                            &candidate.canonical_model_id,
+                            &candidate.account_name,
+                        )
+                    });
+                if let Some(lease) = admitted_capacity.as_ref()
+                    && !lease_matches_permits(lease, &permits)
+                {
+                    // An unmatched grant belongs to a candidate the current
+                    // eligibility no longer offers; release it before
+                    // acquiring the current candidate's own permits.
+                    admitted_capacity = None;
+                }
+                let candidate_capacity = if admitted_capacity.is_some() {
+                    admitted_capacity.take()
+                } else if let Some(registry) =
+                    self.state.capacity.as_ref().filter(|_| !permits.is_empty())
+                {
+                    match registry.acquire(&candidate.account_name, &permits) {
+                        CapacityAcquire::Acquired(lease) => Some(lease),
+                        CapacityAcquire::Queued(wait) => {
+                            match pending_wait.as_mut() {
+                                Some(_) => wait.cancel(),
+                                None => pending_wait = Some(wait),
+                            }
+                            continue;
+                        }
+                        CapacityAcquire::Overflow(overflow) => {
+                            exclusions.push(super::RoutingExclusion {
+                                account_name: candidate.account_name.clone(),
+                                reason_code: if overflow.queue_full {
+                                    "capacity_queue_full".into()
+                                } else {
+                                    "capacity_exhausted".into()
+                                },
+                            });
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let Some(owns_probe) = self.acquire_probe(candidate, facts) else {
+                    drop(candidate_capacity);
+                    exclusions.push(super::RoutingExclusion {
+                        account_name: candidate.account_name.clone(),
+                        reason_code: "probe_unavailable".into(),
+                    });
+                    continue;
+                };
+                let shared_capacity = match shared_capacity_coordination {
+                    Some(coordination) if !permits.is_empty() => {
+                        match coordination.acquire_capacity_permits(&permits).await {
+                            Ok(Some(shared_capacity)) => Some(shared_capacity),
+                            Ok(None) => {
+                                self.release_probe(&candidate.account_name);
+                                drop(candidate_capacity);
+                                exclusions.push(super::RoutingExclusion {
+                                    account_name: candidate.account_name.clone(),
+                                    reason_code: "capacity_exhausted".into(),
+                                });
+                                continue;
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "shared capacity permit acquisition failed");
+                                self.release_probe(&candidate.account_name);
+                                drop(candidate_capacity);
+                                return Err(ClaimError::CoordinationUnavailable);
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                let projected_cost = self.state.estimator.estimate_cost(
+                    &candidate.account_name,
+                    &facts.canonical_model_id,
+                    facts.projected_tokens.max(0),
+                    facts.now as f64,
+                );
+                let shared_quota = match shared_hard_cap {
+                    Some(coordination) => {
+                        let Some(quota) = self
+                            .state
+                            .estimator
+                            .get_account_quota(&candidate.account_name)
+                        else {
+                            self.release_probe(&candidate.account_name);
+                            drop(shared_capacity);
+                            drop(candidate_capacity);
+                            exclusions.push(super::RoutingExclusion {
+                                account_name: candidate.account_name.clone(),
+                                reason_code: "quota_exhausted".into(),
+                            });
+                            continue;
+                        };
+                        let account_id = self
+                            .state
+                            .registry
+                            .get(&candidate.account_name)
+                            .map_or(0, |identity| identity.account_id);
+                        match coordination
+                            .try_reserve_quota(
+                                account_id,
+                                &candidate.account_name,
+                                facts.projected_tokens.max(0),
+                                projected_cost,
+                                quota.weight,
+                                quota.policy,
+                            )
+                            .await
+                        {
+                            Ok(Some(reservation)) => Some(reservation),
+                            Ok(None) => {
+                                self.release_probe(&candidate.account_name);
+                                drop(shared_capacity);
+                                drop(candidate_capacity);
+                                exclusions.push(super::RoutingExclusion {
+                                    account_name: candidate.account_name.clone(),
+                                    reason_code: "quota_exhausted".into(),
+                                });
+                                continue;
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "shared quota reservation failed");
+                                self.release_probe(&candidate.account_name);
+                                drop(shared_capacity);
+                                drop(candidate_capacity);
+                                return Err(ClaimError::CoordinationUnavailable);
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                accepted = Some((
+                    candidate,
+                    owns_probe,
+                    projected_cost,
+                    shared_quota,
+                    candidate_capacity,
+                    shared_capacity,
+                ));
+                break;
+            }
+            if accepted.is_some() {
+                break;
+            }
+            if let Some(wait) = pending_wait.take() {
+                return Ok(SelectionOutcome::Queued(wait));
+            }
+            tier_start = tier_end;
         }
-        let Some((candidate, owns_probe)) = accepted else {
-            drop(catalog);
-            return Ok(None);
+        if let Some(wait) = pending_wait.take() {
+            wait.cancel();
+        }
+        let Some((
+            candidate,
+            owns_probe,
+            projected_cost,
+            shared_quota,
+            candidate_capacity,
+            shared_capacity,
+        )) = accepted
+        else {
+            return Ok(SelectionOutcome::NoCandidate);
         };
-        let projected_cost = self.state.estimator.estimate_cost(
-            &candidate.account_name,
-            &facts.canonical_model_id,
-            facts.projected_tokens.max(0),
-            facts.now as f64,
-        );
+
         let rejected_accounts = exclusions
             .iter()
-            .filter(|exclusion| exclusion.reason_code == "probe_unavailable")
+            .filter(|exclusion| {
+                matches!(
+                    exclusion.reason_code.as_str(),
+                    "probe_unavailable"
+                        | "quota_exhausted"
+                        | "capacity_exhausted"
+                        | "capacity_queue_full"
+                )
+            })
             .map(|exclusion| exclusion.account_name.as_str())
             .collect::<std::collections::BTreeSet<_>>();
         let trace_candidates = candidates
@@ -497,7 +882,7 @@ impl RoutingRouter {
             .cloned()
             .collect::<Vec<_>>();
         accepted_fairness =
-            self.accepted_fairness(accepted_fairness, &candidate, &rejected_accounts);
+            self.accepted_fairness(accepted_fairness, candidate, &rejected_accounts);
         let account_id = self
             .state
             .registry
@@ -508,7 +893,7 @@ impl RoutingRouter {
             trace_candidates,
             exclusions,
             accepted_fairness.clone(),
-            &candidate,
+            candidate,
             account_id,
         );
         if let Err(error) = self.state.estimator.add_pending_claim(
@@ -516,9 +901,14 @@ impl RoutingRouter {
             facts.projected_tokens.max(0),
             projected_cost,
         ) {
+            if let Some(reservation) = shared_quota.as_ref() {
+                reservation.release_in_background();
+            }
             if owns_probe {
                 self.release_probe(&candidate.account_name);
             }
+            drop(shared_capacity);
+            drop(candidate_capacity);
             return Err(ClaimError::Quota(error));
         }
         let selection = SelectionClaim::new(
@@ -537,7 +927,10 @@ impl RoutingRouter {
             self.state.claims.clone(),
             self.state.estimator.clone(),
             self.state.health.clone(),
-        );
+            shared_quota.map(Arc::new),
+        )
+        .with_capacity(candidate_capacity.map(Arc::new))
+        .with_shared_capacity(shared_capacity.map(Arc::new));
         let published = match claim::publish(&self.state.claims, selection) {
             Ok(published) => published,
             Err(error) => {
@@ -565,8 +958,7 @@ impl RoutingRouter {
         if let Some(fairness) = accepted_fairness.filter(|decision| decision.applied) {
             self.commit_fairness(&fairness, fairness.candidate_count);
         }
-        drop(catalog);
-        Ok(Some(published))
+        Ok(SelectionOutcome::Claimed(published))
     }
 
     pub fn trace_for(
@@ -598,6 +990,37 @@ impl RoutingRouter {
                 claim.canonical_model_id(),
                 epoch_seconds() as f64,
             );
+        }
+    }
+
+    /// Mirror a success transition into the durable health tables.
+    ///
+    /// The in-memory success transition stays synchronous and unchanged.
+    /// The durable clear removes the model-scoped backoff row that would
+    /// restore the model disable after a restart and lifts terminal
+    /// withdrawals for the account/model. A write failure is reported and
+    /// never changes the in-memory decision.
+    pub(crate) async fn record_durable_success(&self, claim: &SelectionClaim) {
+        let Some(durable) = self.state.durable.as_ref() else {
+            return;
+        };
+        if let Err(error) = durable
+            .backoffs
+            .clear_model_scope(claim.account_id(), claim.canonical_model_id())
+            .await
+        {
+            tracing::warn!("model backoff durable clear failed: {error}");
+        }
+        if let Err(error) = durable
+            .quarantine
+            .clear_authoritative_reappearance(
+                claim.account_name(),
+                claim.canonical_model_id(),
+                epoch_seconds() as f64,
+            )
+            .await
+        {
+            tracing::warn!("model quarantine durable clear failed: {error}");
         }
     }
 
@@ -679,25 +1102,31 @@ impl RoutingRouter {
         // the policy ignores it and derives the duration from its own base
         // delay and the escalation rung.
         let policy = self.policy_backoff(health, claim, reason, backoff_until, quarantine_model);
+        // Apply every in-memory penalty before the first durable await: a
+        // cancelled failure path must not lose the model or account health
+        // update while its durable mirror is still pending.
         if quarantine_model {
             health.disable_model(
                 claim.account_name(),
                 claim.canonical_model_id(),
                 policy.delay.map(|value| value.as_secs_f64()),
             );
+        }
+        if apply_account_penalty {
+            if let Some(delay) = policy.delay {
+                health.record_cooldown(claim.account_name(), reason, delay.as_secs_f64());
+            } else if circuit_penalty {
+                health.record_failure(claim.account_name(), reason);
+            }
+        }
+        if quarantine_model {
             self.persist_model_quarantine(claim, reason, policy.delay, policy.model_rung)
                 .await;
         }
-        if !apply_account_penalty {
-            return;
+        if apply_account_penalty {
+            self.persist_account_backoff(claim, reason, policy.delay, policy.account_rung)
+                .await;
         }
-        if let Some(delay) = policy.delay {
-            health.record_cooldown(claim.account_name(), reason, delay.as_secs_f64());
-        } else if circuit_penalty {
-            health.record_failure(claim.account_name(), reason);
-        }
-        self.persist_account_backoff(claim, reason, policy.delay, policy.account_rung)
-            .await;
     }
 
     /// Resolve the health reason a failure effect carries.

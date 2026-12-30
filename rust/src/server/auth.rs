@@ -99,6 +99,28 @@ fn unsafe_login_transport_html() -> String {
     session_document("Secure sign-in required", &unsafe_login_transport_body())
 }
 
+/// The outcome of one browser password verification.
+#[derive(Debug)]
+enum PasswordVerification {
+    Verified(crate::identity::UserSummary),
+    Rejected,
+    Unavailable,
+}
+
+/// Classify a password verification result so a backend failure is not
+/// reported as a wrong password and does not consume a sign-in failure.
+fn classify_password_verification(
+    result: Result<Option<crate::identity::UserSummary>, crate::identity::IdentityError>,
+) -> PasswordVerification {
+    match result {
+        Ok(Some(user)) => PasswordVerification::Verified(user),
+        Ok(None) | Err(crate::identity::IdentityError::InvalidUsername) => {
+            PasswordVerification::Rejected
+        }
+        Err(_) => PasswordVerification::Unavailable,
+    }
+}
+
 pub(super) async fn login_submit(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -144,7 +166,14 @@ pub(super) async fn login_submit(
     // The account bucket is a hard refusal consulted before the credential
     // check, so an exhausted account budget is not broken by a correct
     // password.
-    if !crate::web_session::login_allowed(&form.username, peer_ip) {
+    let login_allowed = match state.coordination.as_ref() {
+        Some(coordination) => match coordination.login_allowed(&form.username, peer_ip).await {
+            Ok(allowed) => allowed,
+            Err(_) => return sign_in_unavailable(&state).await,
+        },
+        None => crate::web_session::login_allowed(&form.username, peer_ip),
+    };
+    if !login_allowed {
         state.record_security_event(
             crate::security_events::SecurityEventCode::SignInThrottled,
             crate::security_events::SecurityEventOutcome::Throttled,
@@ -168,24 +197,36 @@ pub(super) async fn login_submit(
         );
     }
 
-    let user = crate::identity::verify_password(&state.database, &form.username, &form.password)
-        .await
-        .ok()
-        .flatten();
-    let Some(user) = user else {
-        crate::web_session::record_login_failure(&form.username, peer_ip);
-        state.record_security_event(
-            crate::security_events::SecurityEventCode::SignInFailed,
-            crate::security_events::SecurityEventOutcome::Refused,
-            crate::security_events::SecurityPrincipalKind::Anonymous,
-            None,
-        );
-        return sign_in_failure(
-            &state,
-            StatusCode::UNAUTHORIZED,
-            "Invalid username or password.",
-        )
-        .await;
+    let user = match classify_password_verification(
+        crate::identity::verify_password(&state.database, &form.username, &form.password).await,
+    ) {
+        PasswordVerification::Verified(user) => user,
+        PasswordVerification::Unavailable => return sign_in_unavailable(&state).await,
+        PasswordVerification::Rejected => {
+            if let Some(coordination) = state.coordination.as_ref() {
+                if coordination
+                    .record_login_failure(&form.username, peer_ip)
+                    .await
+                    .is_err()
+                {
+                    return sign_in_unavailable(&state).await;
+                }
+            } else {
+                crate::web_session::record_login_failure(&form.username, peer_ip);
+            }
+            state.record_security_event(
+                crate::security_events::SecurityEventCode::SignInFailed,
+                crate::security_events::SecurityEventOutcome::Refused,
+                crate::security_events::SecurityPrincipalKind::Anonymous,
+                None,
+            );
+            return sign_in_failure(
+                &state,
+                StatusCode::UNAUTHORIZED,
+                "Invalid username or password.",
+            )
+            .await;
+        }
     };
     // A successful credential check clears the account's failure bucket, so a
     // run of failures that does not end in a successful sign-in is what
@@ -193,7 +234,17 @@ pub(super) async fn login_submit(
     // alone: clearing it would let any valid account reset an address's
     // cross-account failure budget and multiply that address's brute-force
     // throughput without bound.
-    crate::web_session::clear_login_failures(&form.username);
+    if let Some(coordination) = state.coordination.as_ref() {
+        if coordination
+            .clear_login_failures(&form.username)
+            .await
+            .is_err()
+        {
+            return sign_in_unavailable(&state).await;
+        }
+    } else {
+        crate::web_session::clear_login_failures(&form.username);
+    }
     let session = match crate::web_session::issue(&state.database, &user.id).await {
         Ok(session) => session,
         Err(_) => return sign_in_unavailable(&state).await,
@@ -304,7 +355,12 @@ async fn member_model_count(state: &AppState, user_id: &str) -> Option<usize> {
     let inference = lease.generation().inference();
     let policy = inference.model_policy_service()?;
     let snapshot = policy.snapshot(user_id).await.ok()?;
-    Some(inference.authorized_discovery_model_ids(&snapshot).len())
+    let routing_policy = inference.routing_policy_snapshot().await.ok()?;
+    Some(
+        inference
+            .authorized_discovery_model_ids_with(&routing_policy, &snapshot)
+            .len(),
+    )
 }
 
 /// The member surface's error document.
@@ -490,20 +546,22 @@ pub(super) async fn password_change(
         );
         return (StatusCode::FORBIDDEN, "Invalid request token.").into_response();
     }
-    let authenticated = crate::identity::verify_password(
-        &state.database,
-        &principal.username,
-        &form.current_password,
-    )
-    .await
-    .ok()
-    .flatten()
-    .is_some_and(|user| user.id == principal.user_id);
-    if !authenticated {
-        return session_html_response(
-            StatusCode::BAD_REQUEST,
-            account_error_html("Current password is incorrect."),
-        );
+    match classify_password_verification(
+        crate::identity::verify_password(
+            &state.database,
+            &principal.username,
+            &form.current_password,
+        )
+        .await,
+    ) {
+        PasswordVerification::Verified(user) if user.id == principal.user_id => {}
+        PasswordVerification::Verified(_) | PasswordVerification::Rejected => {
+            return session_html_response(
+                StatusCode::BAD_REQUEST,
+                account_error_html("Current password is incorrect."),
+            );
+        }
+        PasswordVerification::Unavailable => return unavailable(),
     }
     match crate::identity::reset_password_from_browser(
         &state.database,
@@ -588,7 +646,7 @@ pub(super) fn web_auth_transport_allowed(
     }
     connection
         .and_then(|connection| connection.remote_addr)
-        .is_some_and(|address| address.ip().is_loopback())
+        .is_some_and(|address| public_geo::canonical_ip(address.ip()).is_loopback())
 }
 
 fn forwarded_https(
@@ -630,9 +688,11 @@ pub(super) fn trusted_client_ip(
     headers: &HeaderMap,
     server: &ServerState,
 ) -> Option<IpAddr> {
-    let peer = connection
-        .and_then(|connection| connection.remote_addr)
-        .map(|address| address.ip())?;
+    let peer = public_geo::canonical_ip(
+        connection
+            .and_then(|connection| connection.remote_addr)
+            .map(|address| address.ip())?,
+    );
     if !trusted_proxy(peer, server) {
         return Some(peer);
     }
@@ -643,7 +703,13 @@ pub(super) fn trusted_client_ip(
     if values.next().is_some() {
         return Some(peer);
     }
-    Some(value.trim().parse().unwrap_or(peer))
+    Some(
+        value
+            .trim()
+            .parse::<IpAddr>()
+            .map(public_geo::canonical_ip)
+            .unwrap_or(peer),
+    )
 }
 
 pub(super) fn request_country(
@@ -655,10 +721,13 @@ pub(super) fn request_country(
 }
 
 fn trusted_proxy(peer: IpAddr, server: &ServerState) -> bool {
-    server
-        .trusted_proxy_ips
-        .iter()
-        .any(|proxy| proxy.parse::<IpAddr>().ok() == Some(peer))
+    let peer = public_geo::canonical_ip(peer);
+    server.trusted_proxy_ips.iter().any(|proxy| {
+        proxy
+            .parse::<IpAddr>()
+            .ok()
+            .is_some_and(|proxy| public_geo::canonical_ip(proxy) == peer)
+    })
 }
 
 pub(super) fn same_origin(headers: &HeaderMap, secure: bool) -> bool {
@@ -934,6 +1003,7 @@ mod tests {
         ServerState {
             api_key: None,
             deployment_profile,
+            cluster_mode: crate::config::ClusterMode::Single,
             accounting_enabled: false,
             payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
@@ -1332,6 +1402,16 @@ mod tests {
             &server
         ));
         assert!(login_html(None).contains("type=\"password\""));
+        let mapped_loopback = make_connection("[::ffff:127.0.0.1]:3000");
+        assert!(
+            web_auth_transport_allowed(Some(&mapped_loopback), &HeaderMap::new(), &server),
+            "an IPv4-mapped loopback peer on a dual-stack listener is loopback"
+        );
+        let remote = make_connection("192.0.2.10:443");
+        assert!(
+            !web_auth_transport_allowed(Some(&remote), &HeaderMap::new(), &server),
+            "a remote plaintext peer stays refused without a trusted proxy"
+        );
 
         let proxy = make_connection("192.0.2.10:443");
         let mut headers = HeaderMap::new();
@@ -1448,6 +1528,7 @@ mod tests {
         let mut server = ServerState {
             api_key: None,
             deployment_profile: DeploymentProfile::Local,
+            cluster_mode: crate::config::ClusterMode::Single,
             accounting_enabled: false,
             payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
@@ -1498,6 +1579,7 @@ mod tests {
         let server = ServerState {
             api_key: None,
             deployment_profile: DeploymentProfile::Local,
+            cluster_mode: crate::config::ClusterMode::Single,
             accounting_enabled: false,
             payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
@@ -1539,10 +1621,80 @@ mod tests {
     }
 
     #[test]
+    fn ipv4_mapped_peers_and_clients_resolve_as_ipv4() {
+        let mut server = ServerState {
+            api_key: None,
+            deployment_profile: DeploymentProfile::Local,
+            cluster_mode: crate::config::ClusterMode::Single,
+            accounting_enabled: false,
+            payments: crate::config::PaymentsConfig::default(),
+            dashboard_enabled: true,
+            dashboard_public: false,
+            dashboard_theme: "default".to_owned(),
+            dashboard_refresh_interval_s: 60,
+            configured_server_threads: 1,
+            database_path: ":memory:".to_owned(),
+            trusted_proxy_ips: vec!["192.0.2.10".to_owned()],
+            allow_insecure_web_auth: false,
+            started_at: Instant::now(),
+            self_service: None,
+            registration_enabled: false,
+            invitations_enabled: false,
+            public_origin: None,
+        };
+        let connection = |remote_addr| {
+            eggserve_primitives::connection_info::ConnectionInfo::new(
+                None,
+                Some(remote_addr),
+                eggserve_primitives::connection_info::Scheme::Http,
+                None,
+            )
+        };
+        let mapped_peer = connection("[::ffff:192.0.2.10]:443".parse().unwrap());
+        let mut proto = HeaderMap::new();
+        proto.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert!(
+            forwarded_https(Some(&mapped_peer), &proto, &server),
+            "a mapped proxy peer matches its configured IPv4 literal"
+        );
+        let mut forwarded = HeaderMap::new();
+        forwarded.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("::ffff:198.51.100.24"),
+        );
+        assert_eq!(
+            throttle_peer_ip(Some(&mapped_peer), &forwarded, &server),
+            Some("198.51.100.24".parse().unwrap()),
+            "a mapped forwarded client is stored as IPv4"
+        );
+        let mut country = HeaderMap::new();
+        country.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("::ffff:8.8.8.8"),
+        );
+        assert_eq!(
+            request_country(Some(&mapped_peer), &country, &server),
+            Some("US"),
+            "a mapped forwarded client reaches the IPv4 geography table"
+        );
+
+        server.trusted_proxy_ips = vec!["::ffff:192.0.2.10".to_owned()];
+        let ipv4_peer = connection("192.0.2.10:443".parse().unwrap());
+        assert!(forwarded_https(Some(&ipv4_peer), &proto, &server));
+        assert_eq!(
+            throttle_peer_ip(Some(&ipv4_peer), &forwarded, &server),
+            Some("198.51.100.24".parse().unwrap()),
+            "a configured mapped literal matches its IPv4 peer"
+        );
+        assert!(forwarded_https(Some(&mapped_peer), &proto, &server));
+    }
+
+    #[test]
     fn login_throttle_rejects_ambiguous_forwarded_client_ip() {
         let server = ServerState {
             api_key: None,
             deployment_profile: DeploymentProfile::Local,
+            cluster_mode: crate::config::ClusterMode::Single,
             accounting_enabled: false,
             payments: crate::config::PaymentsConfig::default(),
             dashboard_enabled: true,
@@ -1593,5 +1745,42 @@ mod tests {
         let document = login_html(None);
         assert!(document.contains("class=\"signin-form\""), "{document}");
         assert!(document.contains("action=\"/login\""), "{document}");
+    }
+
+    #[test]
+    fn password_verification_classifies_backend_failures_as_unavailable() {
+        let user = crate::identity::UserSummary {
+            id: "user-1".to_owned(),
+            username: "admin".to_owned(),
+            role: "admin".to_owned(),
+            state: "active".to_owned(),
+            must_change_password: false,
+        };
+        assert!(matches!(
+            classify_password_verification(Ok(Some(user.clone()))),
+            PasswordVerification::Verified(_)
+        ));
+        assert!(matches!(
+            classify_password_verification(Ok(None)),
+            PasswordVerification::Rejected
+        ));
+        assert!(matches!(
+            classify_password_verification(Err(crate::identity::IdentityError::InvalidUsername)),
+            PasswordVerification::Rejected
+        ));
+        for error in [
+            crate::identity::IdentityError::HashWorker,
+            crate::identity::IdentityError::InvalidHash,
+            crate::identity::IdentityError::Entropy,
+            crate::identity::IdentityError::Database(crate::db::DatabaseError::Closed),
+        ] {
+            assert!(
+                matches!(
+                    classify_password_verification(Err(error)),
+                    PasswordVerification::Unavailable
+                ),
+                "a backend failure is unavailable, not an invalid credential"
+            );
+        }
     }
 }

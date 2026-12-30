@@ -5,7 +5,15 @@
 //! enqueue and the delivery failure rule are internal to the crate and are
 //! covered by `billing::write_path_tests`.
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use eggpool::{
     Config,
@@ -20,6 +28,7 @@ use tempfile::tempdir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::{mpsc, oneshot, watch},
 };
 
 async fn open_migrated_database(path: &Path) -> Database {
@@ -371,6 +380,173 @@ async fn a_plan_grant_opens_the_rail_period_and_posts_the_frozen_quota() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_plan_grant_replay_uses_the_frozen_posting_after_plan_terms_change() {
+    let directory = tempdir().expect("temporary directory");
+    let database = open_migrated_database(&directory.path().join("payments.sqlite3")).await;
+    seed(&database).await;
+    let ceiling = config().max_amount_microdollars;
+    let payload = |amount: i64| payments::CreditGrantPayload {
+        reference: "rail-plan-replay".to_owned(),
+        account_id: "user-1".to_owned(),
+        amount_microdollars: amount,
+        purpose: "plan".to_owned(),
+        plan_id: Some("plan-1".to_owned()),
+        period_start: Some("2026-01-01 00:00:00".to_owned()),
+        period_end: Some("2026-02-01 00:00:00".to_owned()),
+    };
+
+    let applied = payments::apply_credit_grant(&database, payload(20_000_000), ceiling)
+        .await
+        .expect("the plan confirmation applies");
+    assert!(matches!(
+        applied,
+        payments::GrantOutcome::Applied {
+            credited_microdollars: 40_000_000,
+            period_id: Some(_),
+        }
+    ));
+
+    database
+        .call(|connection| {
+            connection.execute(
+                "UPDATE commercial_plans
+                 SET price_microdollars = 30000000, grant_microdollars = 60000000
+                 WHERE id = 'plan-1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("plan terms change after the sale");
+
+    let replayed = payments::apply_credit_grant(&database, payload(20_000_000), ceiling)
+        .await
+        .expect("a replay answers from the frozen period");
+    assert_eq!(replayed, payments::GrantOutcome::Replayed);
+    let balance = ledger::member_balance(&database, "user-1")
+        .await
+        .expect("balance reads");
+    assert_eq!(
+        balance.plan_microdollars, 40_000_000,
+        "changed plan terms never reprice a frozen grant"
+    );
+
+    let conflict = payments::apply_credit_grant(&database, payload(30_000_000), ceiling).await;
+    assert!(
+        matches!(conflict, Err(BillingError::GrantConflict)),
+        "a changed rail amount still conflicts with the frozen period price"
+    );
+    let postings: (i64, i64) = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(amount_microdollars), 0)
+                 FROM billing_ledger_postings
+                 WHERE account_id = 'user-1' AND source_kind = 'payment'
+                   AND source_id = 'rail-plan-replay'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .await
+        .expect("grant posting snapshot reads");
+    assert_eq!(postings, (1, 40_000_000));
+    let _ = database.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_plan_grant_replay_is_idempotent_when_the_rail_amount_differs_from_the_current_plan_price()
+ {
+    let directory = tempdir().expect("temporary directory");
+    let database = open_migrated_database(&directory.path().join("payments.sqlite3")).await;
+    seed(&database).await;
+    let ceiling = config().max_amount_microdollars;
+    let payload = |amount: i64| payments::CreditGrantPayload {
+        reference: "rail-plan-edited".to_owned(),
+        account_id: "user-1".to_owned(),
+        amount_microdollars: amount,
+        purpose: "plan".to_owned(),
+        plan_id: Some("plan-1".to_owned()),
+        period_start: Some("2026-01-01 00:00:00".to_owned()),
+        period_end: Some("2026-02-01 00:00:00".to_owned()),
+    };
+
+    database
+        .call(|connection| {
+            connection.execute(
+                "UPDATE commercial_plans SET price_microdollars = 30000000 WHERE id = 'plan-1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("plan price changes before the first confirmation");
+
+    let applied = payments::apply_credit_grant(&database, payload(20_000_000), ceiling)
+        .await
+        .expect("the plan confirmation applies against the rail-charged amount");
+    let period_id = match applied {
+        payments::GrantOutcome::Applied {
+            credited_microdollars: 40_000_000,
+            period_id: Some(period_id),
+        } => period_id,
+        other => panic!("the plan confirmation applies the frozen grant: {other:?}"),
+    };
+
+    let replayed = payments::apply_credit_grant(&database, payload(20_000_000), ceiling)
+        .await
+        .expect("a replay answers from the frozen rail-charged period price");
+    assert_eq!(replayed, payments::GrantOutcome::Replayed);
+
+    let conflict = payments::apply_credit_grant(&database, payload(30_000_000), ceiling).await;
+    assert!(
+        matches!(conflict, Err(BillingError::GrantConflict)),
+        "a changed rail amount maps to a conflict, not a replay"
+    );
+
+    let state = database
+        .call({
+            let period_id = period_id.clone();
+            move |connection| {
+                let postings = connection.query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(amount_microdollars), 0)
+                     FROM billing_ledger_postings
+                     WHERE account_id = 'user-1' AND source_kind = 'payment'
+                       AND source_id = 'rail-plan-edited'",
+                    [],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )?;
+                let periods = connection.query_row(
+                    "SELECT COUNT(*), COALESCE(MAX(price_microdollars), 0)
+                     FROM billing_plan_periods WHERE rail_reference = 'rail-plan-edited'",
+                    [],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )?;
+                let audits = connection.query_row(
+                    "SELECT COUNT(*) FROM user_admin_audit
+                     WHERE actor_id = 'operator-billing' AND action = 'billing_plan_grant'
+                       AND target_kind = 'billing_plan_period' AND target_id = ?1",
+                    [&period_id],
+                    |row| row.get(0),
+                )?;
+                Ok((postings, periods, audits))
+            }
+        })
+        .await
+        .expect("plan grant state snapshot reads");
+    assert_eq!(
+        state,
+        ((1, 40_000_000), (1, 20_000_000), 1),
+        "replay and conflict neither duplicate nor reprice the frozen posting"
+    );
+    let balance = ledger::member_balance(&database, "user-1")
+        .await
+        .expect("balance reads");
+    assert_eq!(balance.plan_microdollars, 40_000_000);
+    assert_eq!(balance.prepaid_microdollars, 0);
+    let _ = database.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn prepaid_first_preference_requires_acknowledgement_and_a_bounded_duration() {
     let directory = tempdir().expect("temporary directory");
     let database = open_migrated_database(&directory.path().join("payments.sqlite3")).await;
@@ -541,6 +717,7 @@ async fn automatic_top_up_needs_current_consent_and_a_reenable_cannot_bypass_it(
 }
 
 const MEMBER_PASSWORD: &str = "M014 member password for tests";
+const ADMIN_PASSWORD: &str = "M014 admin password for tests";
 
 struct MemberHttpFixture {
     _directory: tempfile::TempDir,
@@ -558,7 +735,7 @@ async fn member_http_fixture() -> MemberHttpFixture {
     identity::mark_fresh_uninitialized(&database)
         .await
         .expect("identity is uninitialized");
-    let (admin, _) = identity::bootstrap_admin(&database, "admin", "M014 admin password for tests")
+    let (admin, _) = identity::bootstrap_admin(&database, "admin", ADMIN_PASSWORD)
         .await
         .expect("bootstrap administrator");
     identity::enable_managed(&database, &admin.id)
@@ -769,6 +946,53 @@ async fn member_login(fixture: &MemberHttpFixture, username: &str) -> (String, S
     .await;
     assert_eq!(response_status(&response), 303);
     session_pair(&response)
+}
+
+async fn admin_login(fixture: &MemberHttpFixture) -> (String, String, String) {
+    let origin = format!("http://{}", fixture.address);
+    let response = browser_form_post(
+        fixture.address,
+        "/login",
+        "username=admin&password=M014+admin+password+for+tests",
+        None,
+        &origin,
+        &format!("{origin}/login"),
+    )
+    .await;
+    assert_eq!(response_status(&response), 303, "{response}");
+    session_pair(&response)
+}
+
+/// Row counts for billing state keyed to an administrator account.
+async fn admin_billing_row_counts(database: &Database) -> (i64, i64, i64) {
+    database
+        .call(|connection| {
+            Ok((
+                connection.query_row(
+                    "SELECT COUNT(*) FROM billing_account_settings
+                     WHERE account_id IN (SELECT id FROM users WHERE role = 'admin')",
+                    [],
+                    |row| row.get(0),
+                )?,
+                connection.query_row(
+                    "SELECT COUNT(*) FROM billing_payment_consent
+                     WHERE account_id IN (SELECT id FROM users WHERE role = 'admin')",
+                    [],
+                    |row| row.get(0),
+                )?,
+                connection.query_row(
+                    "SELECT COUNT(*) FROM user_admin_audit
+                     WHERE target_id IN (SELECT id FROM users WHERE role = 'admin')
+                       AND action IN ('billing_overflow_update',
+                                      'billing_spend_preference_update',
+                                      'billing_auto_topup_update')",
+                    [],
+                    |row| row.get(0),
+                )?,
+            ))
+        })
+        .await
+        .expect("admin billing row counts read")
 }
 
 async fn stop_member_server(fixture: MemberHttpFixture) {
@@ -1083,5 +1307,670 @@ async fn member_money_surfaces_stay_reachable_without_widening_administration() 
         "the member allowlist arm must not widen administrative billing"
     );
 
+    stop_member_server(fixture).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn administrator_account_page_and_member_money_writes_enforce_the_member_role() {
+    let fixture = member_http_fixture().await;
+    let origin = format!("http://{}", fixture.address);
+    let (_, csrf, cookies) = admin_login(&fixture).await;
+    assert_eq!(
+        admin_billing_row_counts(&fixture.database).await,
+        (0, 0, 0),
+        "the administrator starts with no member billing rows"
+    );
+
+    // With accounting enabled an administrator keeps the console and never
+    // queries the member-only spend preference behind the billing panel.
+    let page = http_request(fixture.address, "GET", "/my-account", "", Some(&cookies)).await;
+    assert_eq!(response_status(&page), 200, "{page}");
+    let body = response_body(&page);
+    assert!(body.contains("Signed in as admin"), "{body}");
+    assert!(
+        !body.contains("/account/billing/"),
+        "an administrator sees no member billing form: {body}"
+    );
+
+    let posts = [
+        (
+            "/account/billing/overflow",
+            format!("enabled=on&csrf={csrf}"),
+        ),
+        (
+            "/account/billing/spend-order",
+            format!("preference=auto&csrf={csrf}"),
+        ),
+        (
+            "/account/billing/topup",
+            format!("amount_dollars=5&csrf={csrf}"),
+        ),
+        (
+            "/account/billing/plan",
+            format!("plan_id=missing-plan&csrf={csrf}"),
+        ),
+        (
+            "/account/billing/consent",
+            format!("accepted=on&csrf={csrf}"),
+        ),
+        (
+            "/account/billing/auto-topup",
+            format!("enabled=on&amount_dollars=5&threshold_dollars=2&csrf={csrf}"),
+        ),
+    ];
+    for (path, form) in posts {
+        let response = browser_form_post(
+            fixture.address,
+            path,
+            &form,
+            Some(&cookies),
+            &origin,
+            &format!("{origin}/my-account"),
+        )
+        .await;
+        assert_eq!(
+            response_status(&response),
+            403,
+            "{path} must refuse a non-member session: {response}"
+        );
+        assert!(
+            response_body(&response).contains("Member access required."),
+            "{path} must name the member boundary: {response}"
+        );
+    }
+
+    assert_eq!(
+        admin_billing_row_counts(&fixture.database).await,
+        (0, 0, 0),
+        "refused member money writes leave no consent, settings, or audit row"
+    );
+    stop_member_server(fixture).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn member_auto_topup_accepts_a_zero_threshold() {
+    let fixture = member_http_fixture().await;
+    let origin = format!("http://{}", fixture.address);
+    let (_, csrf, cookies) = member_login(&fixture, "member-one").await;
+    payments::record_consent(
+        &fixture.database,
+        &fixture.first_member_id,
+        &fixture.first_member_id,
+        "accepted",
+    )
+    .await
+    .expect("consent records");
+    let saved = browser_form_post(
+        fixture.address,
+        "/account/billing/auto-topup",
+        &format!("enabled=on&amount_dollars=5&threshold_dollars=0&csrf={csrf}"),
+        Some(&cookies),
+        &origin,
+        &format!("{origin}/my-account"),
+    )
+    .await;
+    assert_eq!(response_status(&saved), 303, "{saved}");
+    let balance = ledger::member_balance(&fixture.database, &fixture.first_member_id)
+        .await
+        .expect("balance reads");
+    assert!(balance.auto_topup_enabled);
+    assert_eq!(balance.auto_topup_amount_microdollars, Some(5_000_000));
+    assert_eq!(balance.auto_topup_threshold_microdollars, Some(0));
+    stop_member_server(fixture).await;
+}
+
+fn topup_response(status: u16) -> String {
+    format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+}
+
+fn topup_id_from_body(body: &[u8]) -> String {
+    let value: serde_json::Value = serde_json::from_slice(body).expect("top-up body JSON");
+    value["topup_request_id"]
+        .as_str()
+        .expect("topup_request_id field")
+        .to_owned()
+}
+
+async fn insert_due_topups(database: &Database, ids: &[String], attempts: i64) {
+    let ids = ids.to_vec();
+    database
+        .call(move |connection| {
+            for (index, id) in ids.iter().enumerate() {
+                connection.execute(
+                    "INSERT INTO billing_topup_requests
+                     (topup_request_id, account_id, posting_id, amount_microdollars,
+                      idempotency_key, state, attempts, cycle_started_at, next_attempt_at)
+                     VALUES (?1, 'user-1', ?2, 20000000, ?3, 'pending', ?4,
+                             CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+                    (id, (index + 1) as i64, id, attempts),
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("top-up fixtures inserted");
+}
+
+async fn seed_auto_topup_settings(database: &Database) {
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO billing_account_settings(account_id, auto_topup_enabled)
+                 VALUES ('user-1', 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("auto top-up settings insert");
+}
+
+async fn wait_for_topup_state_count(database: &Database, state: &str, expected: i64) {
+    let state = state.to_owned();
+    let started = tokio::time::Instant::now();
+    loop {
+        let query_state = state.clone();
+        let count: i64 = database
+            .call(move |connection| {
+                connection.query_row(
+                    "SELECT COUNT(*) FROM billing_topup_requests WHERE state = ?1",
+                    [&query_state],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .expect("top-up state count reads");
+        if count == expected {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timed out waiting for top-up {state}={expected}; saw {count}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn topup_config_for(address: std::net::SocketAddr) -> PaymentsConfig {
+    PaymentsConfig {
+        topup_url: format!("http://{address}/topup"),
+        signing_key: Some("test-signing-key".into()),
+        ..PaymentsConfig::default()
+    }
+}
+
+struct HoldTopupReceiver {
+    address: std::net::SocketAddr,
+    started: mpsc::UnboundedReceiver<String>,
+    hold: Arc<std::sync::Mutex<HashSet<String>>>,
+    release: watch::Sender<bool>,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+impl HoldTopupReceiver {
+    async fn new(hold_ids: impl IntoIterator<Item = String>) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("loopback receiver");
+        let address = listener.local_addr().expect("receiver address");
+        let hold = Arc::new(std::sync::Mutex::new(
+            hold_ids.into_iter().collect::<HashSet<_>>(),
+        ));
+        let (started_tx, started) = mpsc::unbounded_channel();
+        let (release, _) = watch::channel(false);
+        let hold_loop = Arc::clone(&hold);
+        let release_loop = release.clone();
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let started_tx = started_tx.clone();
+                let hold = Arc::clone(&hold_loop);
+                let mut release_rx = release_loop.subscribe();
+                tokio::spawn(async move {
+                    let (header, body) = read_topup_request(&mut stream).await;
+                    let _ = header;
+                    let id = topup_id_from_body(&body);
+                    let held = hold.lock().expect("hold set").contains(&id);
+                    if held {
+                        let _ = started_tx.send(id);
+                        while !*release_rx.borrow() {
+                            if release_rx.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    let response = topup_response(201);
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        Self {
+            address,
+            started,
+            hold,
+            release,
+            accept_task,
+        }
+    }
+
+    async fn next_started(&mut self) -> String {
+        tokio::time::timeout(Duration::from_secs(3), self.started.recv())
+            .await
+            .expect("held top-up request starts")
+            .expect("started channel open")
+    }
+
+    fn release_all(&self) {
+        self.hold.lock().expect("hold set").clear();
+        let _ = self.release.send(true);
+    }
+}
+
+impl Drop for HoldTopupReceiver {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
+}
+
+/// Read one bounded loopback request the way the billing payment boundary does.
+async fn read_topup_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
+    let mut head = Vec::new();
+    loop {
+        let mut byte = [0_u8; 1];
+        stream
+            .read_exact(&mut byte)
+            .await
+            .expect("request header byte");
+        head.push(byte[0]);
+        assert!(head.len() <= 16 * 1024, "bounded request headers");
+        if head.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let header = String::from_utf8(head).expect("HTTP headers are UTF-8");
+    let content_length = header
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().expect("content length"))
+        })
+        .unwrap_or(0);
+    let mut body = vec![0_u8; content_length];
+    stream.read_exact(&mut body).await.expect("request body");
+    (header, body)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn topup_concurrent_drain_bounds_in_flight_and_isolates_slow_row() {
+    let directory = tempdir().expect("temporary directory");
+    let database = open_migrated_database(&directory.path().join("payments.sqlite3")).await;
+    seed(&database).await;
+    let total = payments::TOPUP_MAX_IN_FLIGHT + 1;
+    let ids: Vec<String> = (0..total)
+        .map(|index| format!("topup-conc-{index:02}"))
+        .collect();
+    insert_due_topups(&database, &ids, 0).await;
+    let slow_id = ids[0].clone();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("loopback receiver");
+    let address = listener.local_addr().expect("receiver address");
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let active_loop = Arc::clone(&active);
+    let max_loop = Arc::clone(&max_active);
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel::<(String, oneshot::Sender<u16>)>();
+    let receiver = tokio::spawn(async move {
+        for _ in 0..total {
+            let (mut stream, _) = listener.accept().await.expect("receiver accepts");
+            let active = Arc::clone(&active_loop);
+            let max_active = Arc::clone(&max_loop);
+            let started_tx = started_tx.clone();
+            tokio::spawn(async move {
+                active.fetch_add(1, Ordering::AcqRel);
+                max_active.fetch_max(active.load(Ordering::Acquire), Ordering::AcqRel);
+                let (_, body) = read_topup_request(&mut stream).await;
+                let id = topup_id_from_body(&body);
+                let (reply_tx, reply_rx) = oneshot::channel();
+                started_tx.send((id, reply_tx)).expect("started event sent");
+                let status = reply_rx.await.expect("test responds");
+                active.fetch_sub(1, Ordering::AcqRel);
+                let response = topup_response(status);
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    let config = topup_config_for(address);
+    let client = payments::TopupDeliveryClient::new(&config).expect("topup client");
+    let pass_database = database.clone();
+    let pass = tokio::spawn(async move {
+        payments::run_topup_pass_within(&pass_database, &client, Duration::from_secs(5)).await
+    });
+    let mut initial = Vec::new();
+    for _ in 0..payments::TOPUP_MAX_IN_FLIGHT {
+        initial.push(
+            tokio::time::timeout(Duration::from_secs(3), started_rx.recv())
+                .await
+                .expect("initial top-up starts")
+                .expect("started channel open"),
+        );
+    }
+    let initial_ids: HashSet<String> = initial.iter().map(|(id, _)| id.clone()).collect();
+    assert_eq!(initial_ids.len(), payments::TOPUP_MAX_IN_FLIGHT);
+    assert!(initial_ids.contains(&slow_id));
+    let mut slow_reply = None;
+    let mut fast_replies = Vec::new();
+    for (id, reply) in initial {
+        if id == slow_id {
+            slow_reply = Some(reply);
+        } else {
+            fast_replies.push(reply);
+        }
+    }
+    let slow_reply = slow_reply.expect("slow top-up starts in initial page");
+    for reply in fast_replies {
+        let _ = reply.send(201);
+    }
+    let (last_id, last_reply) = tokio::time::timeout(Duration::from_secs(3), started_rx.recv())
+        .await
+        .expect("next top-up starts when a slot frees")
+        .expect("started channel open");
+    assert!(!initial_ids.contains(&last_id), "no top-up id starts twice");
+    assert_ne!(last_id, slow_id);
+    let _ = last_reply.send(201);
+    wait_for_topup_state_count(&database, "delivered", (total - 1) as i64).await;
+    let slow_query = slow_id.clone();
+    let slow_state: String = database
+        .call(move |connection| {
+            connection.query_row(
+                "SELECT state FROM billing_topup_requests WHERE topup_request_id = ?1",
+                [&slow_query],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("slow topup state reads");
+    assert_eq!(slow_state, "pending");
+    let _ = slow_reply.send(201);
+    let result = tokio::time::timeout(Duration::from_secs(3), pass)
+        .await
+        .expect("top-up pass completes")
+        .expect("pass task does not panic");
+    assert!(result.is_ok(), "pass result: {result:?}");
+    receiver.await.expect("receiver accept loop completes");
+    assert_eq!(
+        max_active.load(Ordering::Acquire),
+        payments::TOPUP_MAX_IN_FLIGHT
+    );
+    wait_for_topup_state_count(&database, "delivered", total as i64).await;
+    let _ = database.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn topup_drains_multiple_bounded_pages() {
+    let directory = tempdir().expect("temporary directory");
+    let database = open_migrated_database(&directory.path().join("payments.sqlite3")).await;
+    seed(&database).await;
+    let total = payments::TOPUP_BATCH_SIZE as usize + 1;
+    let ids: Vec<String> = (0..total)
+        .map(|index| format!("topup-page-{index:02}"))
+        .collect();
+    insert_due_topups(&database, &ids, 0).await;
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("loopback receiver");
+    let address = listener.local_addr().expect("receiver address");
+    let receiver = tokio::spawn(async move {
+        let mut received = 0;
+        for _ in 0..total {
+            let (mut stream, _) = listener.accept().await.expect("receiver accepts");
+            let _ = read_topup_request(&mut stream).await;
+            let response = topup_response(201);
+            stream
+                .write_all(response.as_bytes())
+                .await
+                .expect("receiver response");
+            received += 1;
+        }
+        received
+    });
+    let config = topup_config_for(address);
+    let client = payments::TopupDeliveryClient::new(&config).expect("topup client");
+    payments::run_topup_pass_within(&database, &client, Duration::from_secs(5))
+        .await
+        .expect("multi-page top-up pass");
+    assert_eq!(receiver.await.expect("receiver completes"), total);
+    wait_for_topup_state_count(&database, "delivered", total as i64).await;
+    let _ = database.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn topup_deadline_leaves_ambiguous_rows_pending_and_retryable() {
+    let directory = tempdir().expect("temporary directory");
+    let database = open_migrated_database(&directory.path().join("payments.sqlite3")).await;
+    seed(&database).await;
+    let ids = vec!["topup-deadline-a".to_owned(), "topup-deadline-b".to_owned()];
+    insert_due_topups(&database, &ids, 0).await;
+    let mut receiver = HoldTopupReceiver::new(ids.clone()).await;
+    let config = topup_config_for(receiver.address);
+    let client = payments::TopupDeliveryClient::new(&config).expect("topup client");
+    let retry_client = payments::TopupDeliveryClient::new(&config).expect("retry client");
+    let pass_database = database.clone();
+    let pass = tokio::spawn(async move {
+        payments::run_topup_pass_within(&pass_database, &client, Duration::from_millis(300)).await
+    });
+    let mut held = HashSet::new();
+    while held.len() < ids.len() {
+        held.insert(receiver.next_started().await);
+    }
+    assert_eq!(held, ids.iter().cloned().collect::<HashSet<_>>());
+    let result = tokio::time::timeout(Duration::from_secs(3), pass)
+        .await
+        .expect("deadline bounds the top-up pass")
+        .expect("pass task does not panic");
+    assert!(
+        result.is_ok(),
+        "deadline stop is a bounded turn: {result:?}"
+    );
+    for id in &ids {
+        let query_id = id.clone();
+        let state: (String, i64, Option<String>) = database
+            .call(move |connection| {
+                connection.query_row(
+                    "SELECT state, attempts, next_attempt_at FROM billing_topup_requests
+                     WHERE topup_request_id = ?1",
+                    [&query_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+            })
+            .await
+            .expect("topup state reads");
+        assert_eq!(state.0, "pending");
+        assert_eq!(state.1, 0);
+        assert!(state.2.is_some());
+    }
+    receiver.release_all();
+    payments::run_topup_pass_within(&database, &retry_client, Duration::from_secs(5))
+        .await
+        .expect("retry pass delivers pending top-ups");
+    wait_for_topup_state_count(&database, "delivered", ids.len() as i64).await;
+    let _ = database.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn topup_terminal_retry_limit_disables_auto_topup_once() {
+    let directory = tempdir().expect("temporary directory");
+    let database = open_migrated_database(&directory.path().join("payments.sqlite3")).await;
+    seed(&database).await;
+    seed_auto_topup_settings(&database).await;
+    let ids = vec!["topup-terminal".to_owned()];
+    insert_due_topups(&database, &ids, 9).await;
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("loopback receiver");
+    let address = listener.local_addr().expect("receiver address");
+    let receiver = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("receiver accepts");
+        let _ = read_topup_request(&mut stream).await;
+        let response = topup_response(503);
+        stream
+            .write_all(response.as_bytes())
+            .await
+            .expect("receiver response");
+    });
+    let config = topup_config_for(address);
+    let client = payments::TopupDeliveryClient::new(&config).expect("topup client");
+    payments::run_topup_pass_within(&database, &client, Duration::from_secs(5))
+        .await
+        .expect("terminal top-up pass");
+    receiver.await.expect("receiver completes");
+    let request: (String, i64, Option<String>, Option<String>) = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT state, attempts, last_outcome, failed_at
+                 FROM billing_topup_requests WHERE topup_request_id = 'topup-terminal'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+        })
+        .await
+        .expect("topup state reads");
+    assert_eq!(request.0, "failed");
+    assert_eq!(request.1, 10);
+    assert_eq!(request.2.as_deref(), Some("http_retryable"));
+    assert!(request.3.is_some());
+    let enabled: i64 = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT auto_topup_enabled FROM billing_account_settings WHERE account_id = 'user-1'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("settings read");
+    assert_eq!(enabled, 0, "terminal failure disables auto top-up");
+    let audit: i64 = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT COUNT(*) FROM user_admin_audit
+                 WHERE action = 'billing_auto_topup_disabled' AND target_id = 'user-1'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("audit count reads");
+    assert_eq!(audit, 1, "the disable audit is written once");
+    // A second pass has no due row and cannot disable again.
+    payments::run_topup_pass_within(&database, &client, Duration::from_secs(5))
+        .await
+        .expect("empty follow-up pass");
+    let audit_after: i64 = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT COUNT(*) FROM user_admin_audit
+                 WHERE action = 'billing_auto_topup_disabled' AND target_id = 'user-1'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("audit count reads");
+    assert_eq!(audit_after, 1);
+    let _ = database.close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn administrator_adjustment_form_accepts_signed_whole_dollars() {
+    let fixture = member_http_fixture().await;
+    let origin = format!("http://{}", fixture.address);
+    let (_, csrf, cookies) = admin_login(&fixture).await;
+    ledger::apply_adjustment(
+        &fixture.database,
+        &fixture.first_member_id,
+        ledger::Bucket::Prepaid,
+        7_000_000,
+        "admin",
+        "opening credit",
+    )
+    .await
+    .expect("opening credit posts");
+
+    let referer = format!("{origin}/admin/billing");
+    let debit = browser_form_post(
+        fixture.address,
+        "/admin/billing/adjustment",
+        &format!(
+            "account_id={}&bucket=prepaid&amount_dollars=-2&reason=debit&csrf={csrf}",
+            fixture.first_member_id
+        ),
+        Some(&cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert_eq!(response_status(&debit), 303, "{debit}");
+    assert_eq!(
+        ledger::member_balance(&fixture.database, &fixture.first_member_id)
+            .await
+            .expect("balance reads")
+            .prepaid_microdollars,
+        5_000_000,
+        "the negative adjustment debits the bucket"
+    );
+
+    let credit = browser_form_post(
+        fixture.address,
+        "/admin/billing/adjustment",
+        &format!(
+            "account_id={}&bucket=prepaid&amount_dollars=3&reason=credit&csrf={csrf}",
+            fixture.first_member_id
+        ),
+        Some(&cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert_eq!(response_status(&credit), 303, "{credit}");
+    assert_eq!(
+        ledger::member_balance(&fixture.database, &fixture.first_member_id)
+            .await
+            .expect("balance reads")
+            .prepaid_microdollars,
+        8_000_000,
+        "the positive adjustment still credits the bucket"
+    );
+
+    let zero = browser_form_post(
+        fixture.address,
+        "/admin/billing/adjustment",
+        &format!(
+            "account_id={}&bucket=prepaid&amount_dollars=0&reason=zero&csrf={csrf}",
+            fixture.first_member_id
+        ),
+        Some(&cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert_eq!(response_status(&zero), 400, "{zero}");
+    assert_eq!(
+        ledger::member_balance(&fixture.database, &fixture.first_member_id)
+            .await
+            .expect("balance reads")
+            .prepaid_microdollars,
+        8_000_000,
+        "a refused zero adjustment posts nothing"
+    );
     stop_member_server(fixture).await;
 }

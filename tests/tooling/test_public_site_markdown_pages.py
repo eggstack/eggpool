@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 RUST_SRC = ROOT / "rust" / "src"
 SERVER = RUST_SRC / "server"
 CONTENT = RUST_SRC / "public_site_content.rs"
+CONTENT_PERSISTENCE = RUST_SRC / "db" / "domains" / "public_site_content.rs"
 MARKDOWN = RUST_SRC / "public_site_markdown.rs"
 SURFACE = SERVER / "public_site.rs"
 MIDDLEWARE = SERVER / "middleware.rs"
@@ -347,8 +348,9 @@ def test_the_navigation_is_capped_and_the_read_is_bounded() -> None:
         f"{SURFACE.relative_to(ROOT)} the navigation must show published pages only"
     )
 
+    persistence = CONTENT_PERSISTENCE.read_text(encoding="utf-8")
     read = _function_body(
-        content, "read_markdown_page_summaries_on_connection", CONTENT
+        persistence, "read_markdown_page_summaries_on_connection", CONTENT_PERSISTENCE
     )
     assert "LIMIT" in read.upper(), (
         f"{CONTENT.relative_to(ROOT)} the summary read must be bounded in SQL"
@@ -357,9 +359,10 @@ def test_the_navigation_is_capped_and_the_read_is_bounded() -> None:
         f"{CONTENT.relative_to(ROOT)} the summary read must not read the body"
     )
     wrapper = _function_body(content, "read_markdown_page_summaries", CONTENT)
-    assert "read_markdown_page_summaries_on_connection(" in wrapper, (
-        f"{CONTENT.relative_to(ROOT)} the composed read must take the owner's statement"
-    )
+    assert (
+        "db::domains::public_site_content::read_markdown_page_summaries(database)"
+        in wrapper
+    ), f"{CONTENT.relative_to(ROOT)} must delegate through the typed persistence owner"
 
 
 def test_the_markdown_renderer_is_closed() -> None:
@@ -377,7 +380,7 @@ def test_the_markdown_renderer_is_closed() -> None:
     # every other scheme is refused. A javascript: or data: URL is therefore
     # refused by the scheme rule rather than by naming it.
     href = _function_body(markdown, "safe_href", MARKDOWN)
-    assert 'starts_with("//")' in href, (
+    assert "is_protocol_relative(href)" in href, (
         f"{MARKDOWN.relative_to(ROOT)} must refuse a protocol-relative URL"
     )
     for scheme in ('starts_with("http://")', 'starts_with("https://")'):
@@ -394,8 +397,14 @@ def test_the_markdown_renderer_is_closed() -> None:
     # The public policy admits this origin's own images only, so an image
     # keeps a same-origin path and refuses a scheme-bearing source.
     src = _function_body(markdown, "safe_src", MARKDOWN)
-    assert 'starts_with("//")' in src, (
+    assert "is_protocol_relative(src)" in src, (
         f"{MARKDOWN.relative_to(ROOT)} must refuse a protocol-relative image"
+    )
+    predicate = _function_body(markdown, "is_protocol_relative", MARKDOWN)
+    separator_pair = "Some(b'/' | b'\\\\')"
+    assert predicate.count(separator_pair) == 2, (
+        f"{MARKDOWN.relative_to(ROOT)} must refuse slash and backslash "
+        "protocol-relative forms"
     )
     assert "is_scheme(scheme)" in src and "return None" in src, (
         f"{MARKDOWN.relative_to(ROOT)} must refuse a scheme-bearing image source"

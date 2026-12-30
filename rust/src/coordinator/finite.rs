@@ -14,7 +14,6 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use serde_json::json;
 use thiserror::Error;
-use tokio::runtime::Handle;
 
 use crate::{
     accounts::CredentialStore,
@@ -23,7 +22,10 @@ use crate::{
     request::{
         AdmissionError, AdmittedRequest, CompactAdmittedRequest, StaticRoutingFacts, admit_request,
     },
-    routing::{ClaimTransition, RoutingRequestFacts, RoutingRouter, SelectionClaim},
+    routing::{
+        CapacityWaitResolution, RoutingRequestFacts, RoutingRouter, SelectionClaim,
+        SelectionOutcome,
+    },
     wire::{
         ConfiguredWireProfile, FiniteResponseOutcome, WireRuntime, WireRuntimeContext, WireSurface,
         ir::{CacheCounterStatus, CanonicalUsage, ClientSurface, ProviderErrorEvidence},
@@ -34,9 +36,8 @@ use super::{
     AttemptBuilder, AttemptError, AttemptPreparation, FailureCategory, FailureDecisionEngine,
     FailureEffects, FailureObservation, FailureSource, FinalizationCommand, FinalizationData,
     FinalizationError, FinalizationIdentity, FinalizationOutcome, FinalizationResult,
-    FinalizationSupervisor, PostCommitInterruption, PublicationError, PublicationInput,
-    PublicationOutcome, PublicationService, PublishedAttempt, RetryPolicy,
-    RuntimePublicationReceipt, WireResolver, budget_proof_for_claim, release_claim,
+    FinalizationSupervisor, PublicationError, PublicationInput, PublicationOutcome,
+    PublicationService, PublishedAttemptGuard, RetryPolicy, WireResolver, budget_proof_for_claim,
     retry_after_from_headers,
 };
 
@@ -631,6 +632,12 @@ impl FiniteCoordinator {
         self.wire_resolver.clone()
     }
 
+    /// Read-only access to the generation's routing authority for model
+    /// reference resolution.
+    pub(crate) fn routing_router(&self) -> &RoutingRouter {
+        &self.router
+    }
+
     /// Execute the finite upstream lifecycle.  Only pre-handoff failures enter
     /// this loop; terminal results carry a retained completion owner back to
     /// the caller.
@@ -762,6 +769,12 @@ impl FiniteCoordinator {
         let mut attempted_wires: BTreeMap<String, BTreeSet<WireSurface>> = BTreeMap::new();
         let mut last_identity: Option<FinalizationIdentity> = None;
         let mut last_upstream: Option<LastUpstream> = None;
+        // Last pre-handoff failure facts (effects, status, upstream
+        // protocol). The exhaustion terminal below must reuse them so the
+        // terminal command stays compatible with the already-persisted
+        // failed-attempt row; durable finalization fails closed on
+        // incompatible facts.
+        let mut last_failure: Option<(FailureEffects, Option<StatusCode>, &'static str)> = None;
         let request_start = Instant::now();
         let request_bytes = request.raw_body.len();
         // Compact operations are forwarded natively and only to a provider
@@ -797,14 +810,31 @@ impl FiniteCoordinator {
         let mut embedding_capability_missed = false;
 
         loop {
-            let claim = if let Some(account_name) = preferred_account.as_deref() {
-                self.router
-                    .select_and_claim_for_account(&request.routing_facts, account_name)
-                    .await?
-            } else {
-                self.router
-                    .select_and_claim(&request.routing_facts, &excluded_accounts)
-                    .await?
+            let claim = loop {
+                let outcome = if let Some(account_name) = preferred_account.as_deref() {
+                    self.router
+                        .select_and_claim_for_account_outcome(&request.routing_facts, account_name)
+                        .await?
+                } else {
+                    self.router
+                        .select_and_claim_outcome(&request.routing_facts, &excluded_accounts)
+                        .await?
+                };
+                match outcome {
+                    SelectionOutcome::Claimed(claim) => break Some(claim),
+                    SelectionOutcome::NoCandidate => break None,
+                    SelectionOutcome::Queued(wait) => match self
+                        .router
+                        .resolve_capacity_wait(&request.routing_facts, wait)
+                        .await?
+                    {
+                        CapacityWaitResolution::Claimed(claim) => break Some(*claim),
+                        CapacityWaitResolution::Excluded { account_name } => {
+                            excluded_accounts.insert(account_name);
+                            preferred_account = None;
+                        }
+                    },
+                }
             };
             let Some(claim) = claim else {
                 // No eligible account remains. Prefer the last real upstream
@@ -860,28 +890,51 @@ impl FiniteCoordinator {
                     return Ok(self.pending_terminal(identity, None, response, data));
                 }
                 return match last_identity {
-                    Some(identity) => Ok(self.pending_terminal(
-                        identity,
-                        None,
-                        self.error_response(
+                    Some(identity) => {
+                        let response = self.error_response(
                             request.client_surface,
                             &request.proxy_request_id,
                             attempt_number.saturating_sub(1).max(1),
                             StatusCode::SERVICE_UNAVAILABLE,
                             "no eligible provider remained after retry",
-                        ),
-                        FinalizationData {
-                            outcome: FinalizationOutcome::UpstreamError,
-                            status_code: Some(StatusCode::SERVICE_UNAVAILABLE.as_u16()),
-                            error_class: Some("NoEligibleRoute".into()),
-                            release_reason: Some("attempt_failed".into()),
-                            downstream_started: false,
-                            bytes_received: bounded_usize(request_bytes),
-                            latency_ms: duration_i64(request_start.elapsed()),
-                            cache_counter_status: Some("not_reported".to_owned()),
-                            ..FinalizationData::default()
-                        },
-                    )),
+                        );
+                        let data = match last_failure {
+                            // A retryable pre-handoff failure was already
+                            // cleaned up and persisted for this attempt.
+                            // Reuse its facts so the terminal command
+                            // converges instead of conflicting; the client
+                            // still sees the synthetic exhaustion envelope.
+                            Some((effects, status, upstream_protocol)) => {
+                                let mut data = self.failure_data(
+                                    &identity,
+                                    upstream_protocol,
+                                    &effects,
+                                    status,
+                                    None,
+                                    request_start.elapsed(),
+                                    request_bytes,
+                                    0,
+                                );
+                                data.is_retry_outcome = false;
+                                data.retry_category = Some("exhausted".into());
+                                data
+                            }
+                            // No dispatch ever reached an upstream: the
+                            // failure is the selection itself.
+                            None => FinalizationData {
+                                outcome: FinalizationOutcome::UpstreamError,
+                                status_code: Some(StatusCode::SERVICE_UNAVAILABLE.as_u16()),
+                                error_class: Some("NoEligibleRoute".into()),
+                                release_reason: Some("attempt_failed".into()),
+                                downstream_started: false,
+                                bytes_received: bounded_usize(request_bytes),
+                                latency_ms: duration_i64(request_start.elapsed()),
+                                cache_counter_status: Some("not_reported".to_owned()),
+                                ..FinalizationData::default()
+                            },
+                        };
+                        Ok(self.pending_terminal(identity, None, response, data))
+                    }
                     // No dispatch ever reached an upstream, so the failure is
                     // a selection failure. A recorded capability miss means the
                     // accounts that were reachable could not have served the
@@ -900,6 +953,14 @@ impl FiniteCoordinator {
                 };
             };
 
+            if claim.capacity_lease_lost() {
+                // A failed shared permit renewal fences new upstream attempts;
+                // the claim is rolled back through the ordinary path.
+                claim.rollback_claim()?;
+                return Err(FiniteCoordinatorError::Claim(
+                    crate::routing::ClaimError::CoordinationUnavailable,
+                ));
+            }
             let provider_id = claim.provider_id().to_owned();
             let Some(provider) = self.providers.get(&provider_id) else {
                 claim.rollback_claim()?;
@@ -1031,7 +1092,7 @@ impl FiniteCoordinator {
             publication_input.prepaid_rate_tier = request.admission_budget.prepaid_rate_tier;
             publication_input.predicted_source = request.admission_budget.predicted_source;
             publication_input.token_rate = request.admission_budget.token_rate.clone();
-            let published = match self
+            let published_attempt = match self
                 .publication
                 .publish_attributed(claim, publication_input, request.attribution.clone())
                 .await
@@ -1050,54 +1111,19 @@ impl FiniteCoordinator {
                     // local claim conversion. Discarding the receipt would
                     // strand a committed `pending` row with an active
                     // reservation for the reconciler to sweep later.
-                    let PostCommitInterruption {
-                        identity,
-                        receipt,
-                        claim: interrupted_claim,
-                        reason,
-                    } = *interruption;
-                    match interrupted_claim.convert_claim_after_durable_publication() {
-                        Ok(ClaimTransition::Converted | ClaimTransition::AlreadyTransitioned) => {
-                            Box::new(PublishedAttempt {
-                                identity,
-                                receipt: RuntimePublicationReceipt {
-                                    pending_load_converted: true,
-                                    quota_reservation_added: true,
-                                    ..receipt
-                                },
-                                claim: interrupted_claim,
-                            })
-                        }
-                        Err(convert_error) => {
+                    match interruption.resume() {
+                        Ok(attempt) => Box::new(attempt),
+                        Err(interruption) => {
                             return Err(FiniteCoordinatorError::Publication(
-                                PublicationError::PostCommit {
-                                    interruption: Box::new(PostCommitInterruption {
-                                        identity,
-                                        receipt,
-                                        claim: interrupted_claim,
-                                        reason: format!("{reason}; {convert_error}"),
-                                    }),
-                                },
-                            ));
-                        }
-                        Ok(ClaimTransition::Released | ClaimTransition::RolledBack) => {
-                            return Err(FiniteCoordinatorError::Publication(
-                                PublicationError::PostCommit {
-                                    interruption: Box::new(PostCommitInterruption {
-                                        identity,
-                                        receipt,
-                                        claim: interrupted_claim,
-                                        reason: format!(
-                                            "{reason}; claim was not pending at conversion"
-                                        ),
-                                    }),
-                                },
+                                PublicationError::PostCommit { interruption },
                             ));
                         }
                     }
                 }
                 Err(error) => return Err(FiniteCoordinatorError::Publication(error)),
             };
+            let mut published =
+                PublishedAttemptGuard::new(self.finalization.clone(), *published_attempt);
             last_identity = Some(published.identity.clone());
             let identity = published.identity.clone();
             let borrowed_input = AttemptPreparation {
@@ -1137,12 +1163,8 @@ impl FiniteCoordinator {
                         "InvalidFacts",
                         request_bytes,
                     );
-                    return Ok(self.pending_terminal(
-                        published.identity,
-                        Some(published.claim),
-                        response,
-                        data,
-                    ));
+                    let (identity, claim) = published.into_parts();
+                    return Ok(self.pending_terminal(identity, Some(claim), response, data));
                 };
                 match self
                     .attempts
@@ -1165,12 +1187,8 @@ impl FiniteCoordinator {
                             error_class,
                             request_bytes,
                         );
-                        return Ok(self.pending_terminal(
-                            published.identity,
-                            Some(published.claim),
-                            response,
-                            data,
-                        ));
+                        let (identity, claim) = published.into_parts();
+                        return Ok(self.pending_terminal(identity, Some(claim), response, data));
                     }
                 }
             } else if is_embedding {
@@ -1189,12 +1207,8 @@ impl FiniteCoordinator {
                         "InvalidFacts",
                         request_bytes,
                     );
-                    return Ok(self.pending_terminal(
-                        published.identity,
-                        Some(published.claim),
-                        response,
-                        data,
-                    ));
+                    let (identity, claim) = published.into_parts();
+                    return Ok(self.pending_terminal(identity, Some(claim), response, data));
                 };
                 match self
                     .attempts
@@ -1217,12 +1231,8 @@ impl FiniteCoordinator {
                             error_class,
                             request_bytes,
                         );
-                        return Ok(self.pending_terminal(
-                            published.identity,
-                            Some(published.claim),
-                            response,
-                            data,
-                        ));
+                        let (identity, claim) = published.into_parts();
+                        return Ok(self.pending_terminal(identity, Some(claim), response, data));
                     }
                 }
             } else {
@@ -1243,12 +1253,8 @@ impl FiniteCoordinator {
                         "InvalidFacts",
                         request_bytes,
                     );
-                    return Ok(self.pending_terminal(
-                        published.identity,
-                        Some(published.claim),
-                        response,
-                        data,
-                    ));
+                    let (identity, claim) = published.into_parts();
+                    return Ok(self.pending_terminal(identity, Some(claim), response, data));
                 };
                 match self.attempts.prepare_borrowed(borrowed_input, admitted) {
                     Ok(value) => value,
@@ -1268,12 +1274,8 @@ impl FiniteCoordinator {
                             error_class,
                             request_bytes,
                         );
-                        return Ok(self.pending_terminal(
-                            published.identity,
-                            Some(published.claim),
-                            response,
-                            data,
-                        ));
+                        let (identity, claim) = published.into_parts();
+                        return Ok(self.pending_terminal(identity, Some(claim), response, data));
                     }
                 }
             };
@@ -1283,11 +1285,21 @@ impl FiniteCoordinator {
                 Err(error) => {
                     let is_body_too_large = matches!(
                         &error,
-                        AttemptError::Transport(TransportError::ResponseBodyTooLarge)
+                        AttemptError::Transport(
+                            TransportError::ResponseBodyTooLarge
+                                | TransportError::RequestBodyTooLarge
+                        )
                     );
                     let (source, category_hint) = match &error {
                         AttemptError::Transport(TransportError::ResponseBodyTooLarge) => (
                             FailureSource::ProviderResponse,
+                            Some(FailureCategory::Fatal),
+                        ),
+                        // Refusing our own outbound body is a local
+                        // transport-limit misconfiguration, never an
+                        // account or provider fault.
+                        AttemptError::Transport(TransportError::RequestBodyTooLarge) => (
+                            FailureSource::LocalPreparation,
                             Some(FailureCategory::Fatal),
                         ),
                         AttemptError::Transport(_) => (FailureSource::Transport, None),
@@ -1312,8 +1324,9 @@ impl FiniteCoordinator {
                         self.apply_effects(&published.claim, &effects).await;
                     }
                     if self.should_retry(&effects) {
+                        last_failure = Some((effects.clone(), None, upstream_protocol));
                         self.cleanup_failed_attempt(
-                            &published,
+                            &mut published,
                             self.retry_cleanup_data(
                                 &identity,
                                 upstream_protocol,
@@ -1365,7 +1378,7 @@ impl FiniteCoordinator {
                     );
                     return Ok(self.pending_terminal(
                         identity,
-                        Some(published.claim),
+                        Some(published.into_claim()),
                         response,
                         data,
                     ));
@@ -1389,8 +1402,9 @@ impl FiniteCoordinator {
                     self.apply_effects(&published.claim, &effects).await;
                 }
                 if self.should_retry(&effects) {
+                    last_failure = Some((effects.clone(), Some(failure_status), upstream_protocol));
                     self.cleanup_failed_attempt(
-                        &published,
+                        &mut published,
                         self.retry_cleanup_data(
                             &identity,
                             upstream_protocol,
@@ -1429,7 +1443,12 @@ impl FiniteCoordinator {
                     request_bytes,
                     0,
                 );
-                return Ok(self.pending_terminal(identity, Some(published.claim), response, data));
+                return Ok(self.pending_terminal(
+                    identity,
+                    Some(published.into_claim()),
+                    response,
+                    data,
+                ));
             }
             let body = match upstream
                 .body
@@ -1462,8 +1481,9 @@ impl FiniteCoordinator {
                         self.apply_effects(&published.claim, &effects).await;
                     }
                     if self.should_retry(&effects) {
+                        last_failure = Some((effects.clone(), None, upstream_protocol));
                         self.cleanup_failed_attempt(
-                            &published,
+                            &mut published,
                             self.retry_cleanup_data(
                                 &identity,
                                 upstream_protocol,
@@ -1511,7 +1531,7 @@ impl FiniteCoordinator {
                     );
                     return Ok(self.pending_terminal(
                         identity,
-                        Some(published.claim),
+                        Some(published.into_claim()),
                         response,
                         data,
                     ));
@@ -1557,8 +1577,13 @@ impl FiniteCoordinator {
                             self.apply_effects(&published.claim, &effects).await;
                         }
                         if self.should_retry(&effects) {
+                            last_failure = Some((
+                                effects.clone(),
+                                Some(StatusCode::BAD_GATEWAY),
+                                upstream_protocol,
+                            ));
                             self.cleanup_failed_attempt(
-                                &published,
+                                &mut published,
                                 self.retry_cleanup_data(
                                     &identity,
                                     upstream_protocol,
@@ -1597,12 +1622,8 @@ impl FiniteCoordinator {
                             request_bytes,
                             body.len(),
                         );
-                        return Ok(self.pending_terminal(
-                            published.identity,
-                            Some(published.claim),
-                            response,
-                            data,
-                        ));
+                        let (identity, claim) = published.into_parts();
+                        return Ok(self.pending_terminal(identity, Some(claim), response, data));
                     }
                 };
                 match decoded.outcome {
@@ -1615,6 +1636,7 @@ impl FiniteCoordinator {
                             Instant::now(),
                         );
                         self.router.record_success(&published.claim);
+                        self.router.record_durable_success(&published.claim).await;
                         if let Some(usage) = decoded.usage.as_ref() {
                             self.router.record_usage(&published.claim, usage);
                         }
@@ -1648,7 +1670,7 @@ impl FiniteCoordinator {
                         );
                         return Ok(self.pending_terminal(
                             identity,
-                            Some(published.claim),
+                            Some(published.into_claim()),
                             client_response,
                             data,
                         ));
@@ -1695,8 +1717,10 @@ impl FiniteCoordinator {
                                 upstream_request_id: upstream.upstream_request_id.clone(),
                                 headers_elapsed: upstream.headers_elapsed,
                             });
+                            last_failure =
+                                Some((effects.clone(), Some(upstream.status), upstream_protocol));
                             self.cleanup_failed_attempt(
-                                &published,
+                                &mut published,
                                 self.retry_cleanup_data(
                                     &identity,
                                     upstream_protocol,
@@ -1755,7 +1779,7 @@ impl FiniteCoordinator {
                         }
                         return Ok(self.pending_terminal(
                             identity,
-                            Some(published.claim),
+                            Some(published.into_claim()),
                             response,
                             data,
                         ));
@@ -1796,7 +1820,7 @@ impl FiniteCoordinator {
                         );
                         return Ok(self.pending_terminal(
                             identity,
-                            Some(published.claim),
+                            Some(published.into_claim()),
                             response,
                             data,
                         ));
@@ -1829,8 +1853,10 @@ impl FiniteCoordinator {
                         self.apply_effects(&published.claim, &effects).await;
                     }
                     if self.should_retry(&effects) {
+                        last_failure =
+                            Some((effects.clone(), Some(upstream.status), upstream_protocol));
                         self.cleanup_failed_attempt(
-                            &published,
+                            &mut published,
                             self.retry_cleanup_data(
                                 &identity,
                                 upstream_protocol,
@@ -1872,7 +1898,7 @@ impl FiniteCoordinator {
                     );
                     return Ok(self.pending_terminal(
                         identity,
-                        Some(published.claim),
+                        Some(published.into_claim()),
                         response,
                         data,
                     ));
@@ -1919,7 +1945,7 @@ impl FiniteCoordinator {
                         );
                         return Ok(self.pending_terminal(
                             identity,
-                            Some(published.claim),
+                            Some(published.into_claim()),
                             response,
                             data,
                         ));
@@ -1933,6 +1959,7 @@ impl FiniteCoordinator {
                     Instant::now(),
                 );
                 self.router.record_success(&published.claim);
+                self.router.record_durable_success(&published.claim).await;
                 let usage = decoded.input_tokens.map(|input_tokens| CanonicalUsage {
                     input_tokens: Some(input_tokens),
                     output_tokens: Some(0),
@@ -1961,7 +1988,12 @@ impl FiniteCoordinator {
                     decoded.body.len(),
                     upstream.upstream_request_id,
                 );
-                return Ok(self.pending_terminal(identity, Some(published.claim), response, data));
+                return Ok(self.pending_terminal(
+                    identity,
+                    Some(published.into_claim()),
+                    response,
+                    data,
+                ));
             }
             let Some(canonical) = request.canonical() else {
                 return Err(FiniteCoordinatorError::InvalidFacts);
@@ -2012,12 +2044,8 @@ impl FiniteCoordinator {
                         error_class,
                         request_bytes,
                     );
-                    return Ok(self.pending_terminal(
-                        published.identity,
-                        Some(published.claim),
-                        response,
-                        data,
-                    ));
+                    let (identity, claim) = published.into_parts();
+                    return Ok(self.pending_terminal(identity, Some(claim), response, data));
                 }
             };
 
@@ -2031,6 +2059,7 @@ impl FiniteCoordinator {
                         Instant::now(),
                     );
                     self.router.record_success(&published.claim);
+                    self.router.record_durable_success(&published.claim).await;
                     if let Some(usage) = decoded.usage.as_ref() {
                         self.router.record_usage(&published.claim, usage);
                     }
@@ -2064,7 +2093,7 @@ impl FiniteCoordinator {
                     );
                     return Ok(self.pending_terminal(
                         identity,
-                        Some(published.claim),
+                        Some(published.into_claim()),
                         client_response,
                         data,
                     ));
@@ -2118,8 +2147,10 @@ impl FiniteCoordinator {
                             upstream_request_id: upstream.upstream_request_id.clone(),
                             headers_elapsed: upstream.headers_elapsed,
                         });
+                        last_failure =
+                            Some((effects.clone(), Some(upstream.status), upstream_protocol));
                         self.cleanup_failed_attempt(
-                            &published,
+                            &mut published,
                             self.retry_cleanup_data(
                                 &identity,
                                 upstream_protocol,
@@ -2187,7 +2218,7 @@ impl FiniteCoordinator {
                     }
                     return Ok(self.pending_terminal(
                         identity,
-                        Some(published.claim),
+                        Some(published.into_claim()),
                         response,
                         data,
                     ));
@@ -2227,7 +2258,7 @@ impl FiniteCoordinator {
                     );
                     return Ok(self.pending_terminal(
                         identity,
-                        Some(published.claim),
+                        Some(published.into_claim()),
                         response,
                         data,
                     ));
@@ -2363,17 +2394,16 @@ impl FiniteCoordinator {
 
     async fn cleanup_failed_attempt(
         &self,
-        published: &super::PublishedAttempt,
+        published: &mut super::PublishedAttemptGuard,
         data: FinalizationData,
     ) -> Result<FinalizationResult, FiniteCoordinatorError> {
-        let handle = self
-            .finalization
-            .register(FinalizationCommand::FailedAttempt {
-                identity: published.identity.clone(),
-                data,
-                claim: Some(published.claim.clone()),
-            })
-            .await?;
+        let command = FinalizationCommand::FailedAttempt {
+            identity: published.identity.clone(),
+            data,
+            claim: Some(published.claim.clone()),
+        };
+        published.disarm();
+        let handle = self.finalization.register(command).await?;
         Ok(handle.wait().await?)
     }
 
@@ -2694,25 +2724,6 @@ impl Drop for PendingFinalization {
         let Some(parts) = self.parts.take() else {
             return;
         };
-        let supervisor = parts.supervisor;
-        let Ok(handle) = Handle::try_current() else {
-            // `register` spawns its worker, so it cannot run here. The
-            // attempt row is already durable, which means the startup
-            // reconciler converges this request; losing it must not be
-            // silent, and it must not be reported as a clean drop. Local
-            // ownership is not durable, so the claim is released here
-            // instead of being dropped with the unreconciled command.
-            tracing::error!(
-                "pending finalization could not register outside a runtime context; \
-                 the durable attempt remains for startup reconciliation"
-            );
-            if let Err(error) = release_claim(parts.claim.as_ref()) {
-                tracing::error!(
-                    "dropped pending finalization could not release its selection claim: {error}"
-                );
-            }
-            return;
-        };
         let mut data = parts.data;
         data.outcome = FinalizationOutcome::Interrupted;
         data.error_class = Some("CoordinatorInterrupted".into());
@@ -2723,23 +2734,12 @@ impl Drop for PendingFinalization {
             data,
             claim: parts.claim,
         };
-        handle.spawn(async move {
-            match supervisor.register(command).await {
-                Ok(finalization) => {
-                    let _ = finalization.wait().await;
-                }
-                Err(error) => {
-                    // The durable attempt is already retained, so the
-                    // startup reconciler converges it; the outcome is
-                    // stated and never described as lost.
-                    tracing::error!(
-                        class = error.class(),
-                        "dropped pending finalization did not register on the live \
-                         instance; the durable request remains for reconciliation"
-                    );
-                }
-            }
-        });
+        if let Err(error) = parts.supervisor.retain(command) {
+            tracing::error!(
+                class = error.class(),
+                "dropped pending finalization was refused; its durable attempt remains for reconciliation"
+            );
+        }
     }
 }
 

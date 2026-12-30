@@ -5,6 +5,7 @@ use std::{fs, path::Path};
 use clap::Parser;
 use eggpool::{
     Cli, Config,
+    config::{AccountConfig, ProviderAuthConfig, ProviderConfig},
     db::{Database, DatabaseConfig, MigrationRunner},
     operations::{
         metrics::{MetricsWriteCoalescer, UsageMetricEvent},
@@ -1036,5 +1037,146 @@ async fn operator_repair_reprices_pre_change_local_estimate() {
     assert_eq!(summary.repaired, 1);
     assert_eq!(summary.changes[0].new_cost, 48);
     assert_eq!(summary.changes[0].new_exactness, "derived");
+    database.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn explain_accounts_keeps_an_exact_catalog_id_ending_in_a_provider_name() {
+    let directory = tempfile::tempdir().expect("temp root");
+    let (mut config, _) = config(&directory);
+    let exact = "vendor/fixture";
+    let mut provider = ProviderConfig {
+        id: "fixture".to_owned(),
+        base_url: "https://fixture.invalid".to_owned(),
+        protocols: vec!["openai".to_owned()],
+        auth: ProviderAuthConfig {
+            mode: "none".to_owned(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    provider.accounts.push(AccountConfig {
+        name: "fixture-account".to_owned(),
+        ..Default::default()
+    });
+    config.providers.insert("fixture".to_owned(), provider);
+
+    let database = database(&directory.path().join("usage.sqlite3")).await;
+    let exact_owned = exact.to_owned();
+    database
+        .with_transaction(move |connection| {
+            connection.execute(
+                "INSERT INTO providers (provider_id,base_url,protocols) VALUES ('fixture','https://fixture.invalid','[\"openai\"]')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO accounts (name,api_key_env,enabled,weight,provider_id) VALUES ('fixture-account','UNUSED',1,1.0,'fixture')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO models (model_id,protocol,provider_id) VALUES (?1,'openai','fixture')",
+                params![exact_owned.clone()],
+            )?;
+            connection.execute(
+                "INSERT INTO provider_model_metadata (model_id,provider_id,protocol,resolution_status) VALUES (?1,'fixture','openai','resolved')",
+                params![exact_owned.clone()],
+            )?;
+            connection.execute(
+                "INSERT INTO account_models (account_id,model_id,enabled) SELECT id,?1,1 FROM accounts WHERE name = 'fixture-account'",
+                params![exact_owned],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("operator exact-id rows seed");
+
+    let explain =
+        operator::explain_accounts(&config, &database, exact, None, Some("openai"), true, true)
+            .await
+            .expect("explain resolves the exact catalog id");
+    let candidates = explain["candidates"].as_array().expect("candidate array");
+    assert_eq!(candidates.len(), 1, "{explain}");
+    assert_eq!(candidates[0]["canonical_model_id"], exact);
+    assert_eq!(candidates[0]["account_name"], "fixture-account");
+    database.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn explain_accounts_near_resolves_an_env_file_credential() {
+    let directory = tempfile::tempdir().expect("temp root");
+    let (mut config, config_path) = config(&directory);
+    let env_name = format!("EGGPOOL_O007_ENV_FILE_KEY_{}", std::process::id());
+    fs::write(
+        directory.path().join(".env"),
+        format!("{env_name}=fixture-secret\n"),
+    )
+    .expect("env file writes");
+    let exact = "envfixture-model";
+    let mut provider = ProviderConfig {
+        id: "envfixture".to_owned(),
+        base_url: "https://fixture.invalid".to_owned(),
+        protocols: vec!["openai".to_owned()],
+        auth: ProviderAuthConfig {
+            mode: "bearer".to_owned(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    provider.accounts.push(AccountConfig {
+        name: "env-account".to_owned(),
+        enabled: true,
+        api_key_env: env_name.clone(),
+        ..Default::default()
+    });
+    config.providers.insert("envfixture".to_owned(), provider);
+
+    let database = database(&directory.path().join("usage.sqlite3")).await;
+    let exact_owned = exact.to_owned();
+    database
+        .with_transaction(move |connection| {
+            connection.execute(
+                "INSERT INTO providers (provider_id,base_url,protocols) VALUES ('envfixture','https://fixture.invalid','[\"openai\"]')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO accounts (name,api_key_env,enabled,weight,provider_id) VALUES ('env-account',?1,1,1.0,'envfixture')",
+                params![env_name],
+            )?;
+            connection.execute(
+                "INSERT INTO models (model_id,protocol,provider_id) VALUES (?1,'openai','envfixture')",
+                params![exact_owned.clone()],
+            )?;
+            connection.execute(
+                "INSERT INTO account_models (account_id,model_id,enabled) SELECT id,?1,1 FROM accounts WHERE name = 'env-account'",
+                params![exact_owned],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("env-fixture rows seed");
+
+    let explain = operator::explain_accounts_near(
+        &config,
+        Some(&config_path),
+        &database,
+        exact,
+        None,
+        Some("openai"),
+        true,
+        true,
+    )
+    .await
+    .expect("explain loads the env-file credential");
+    let candidates = explain["candidates"].as_array().expect("candidate array");
+    assert_eq!(candidates.len(), 1, "{explain}");
+    assert_eq!(candidates[0]["account_name"], "env-account");
+    let accounts = explain["accounts"].as_array().expect("account array");
+    let account = accounts
+        .iter()
+        .find(|account| account["name"] == "env-account")
+        .expect("account row");
+    assert_eq!(account["credential_configured"], true);
+    assert_eq!(account["status"], "configured");
+    assert_eq!(account["gates"]["credentials_usable"], true);
     database.close().await.expect("close");
 }

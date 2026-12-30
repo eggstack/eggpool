@@ -670,6 +670,88 @@ async fn period_totals_and_model_rows_match_legacy_24h_week_and_month_projection
 }
 
 #[tokio::test]
+async fn rollup_period_successes_count_only_success_and_completed_statuses() {
+    let (_directory, database) = database().await;
+    let account_id = insert_catalog(&database).await;
+    database
+        .call(move |connection| {
+            // Request-backed day window: only completed is a success.
+            for (index, status) in ["completed", "success", "client_error", "cancelled", "error"]
+                .iter()
+                .enumerate()
+            {
+                connection.execute(
+                    "INSERT INTO requests(account_id, model_id, status, started_at)
+                     VALUES (?1, 'period-alpha', ?2, datetime('now', ?3))",
+                    params![account_id, status, format!("-{} minutes", index + 1)],
+                )?;
+            }
+            let rollups = [
+                ("success", "-2 days", 5_i64, 0_i64),
+                ("completed", "-3 days", 4, 0),
+                ("client_error", "-4 days", 3, 0),
+                ("cancelled", "-5 days", 2, 0),
+                ("error", "-6 days", 1, 1),
+                ("success", "-20 days", 7, 0),
+                ("completed", "-21 days", 6, 0),
+                ("client_error", "-22 days", 1, 0),
+            ];
+            for (status, modifier, requests, errors) in rollups {
+                connection.execute(
+                    "INSERT INTO usage_rollups(
+                        bucket_start, bucket_size_s, provider_id, model_id, account_id,
+                        protocol, streamed, status, request_count, error_count,
+                        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                        latency_ms_sum, first_byte_ms_sum, first_byte_ms_count,
+                        first_byte_ms_bucket_0, first_byte_ms_bucket_1)
+                     VALUES (datetime('now', ?1), 300, 'fixture-provider', 'period-alpha', ?2,
+                        'openai', 1, ?3, ?4, ?5, 10, 5, 0, 0, 100, 0, ?4, 0, 0)",
+                    params![modifier, account_id, status, requests, errors],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("status-variant fixture inserts");
+
+    let repository = UsageRollupRepository::new(&database);
+    let authors = BTreeMap::new();
+    let day = repository
+        .public_stats_for_period(PublicPeriod::Day, &authors)
+        .await
+        .expect("day projection is available");
+    let week = repository
+        .public_stats_for_period(PublicPeriod::Week, &authors)
+        .await
+        .expect("week projection is available");
+    let month = repository
+        .public_stats_for_period(PublicPeriod::Month, &authors)
+        .await
+        .expect("month projection is available");
+
+    assert_eq!(day.totals.requests, 5);
+    assert_eq!(
+        day.totals.successes, 1,
+        "request-backed successes count completed only"
+    );
+    assert_eq!(day.totals.errors, 1);
+
+    assert_eq!(week.totals.requests, 15);
+    assert_eq!(
+        week.totals.successes, 9,
+        "week successes count success and completed only"
+    );
+    assert_eq!(week.totals.errors, 1);
+
+    assert_eq!(month.totals.requests, 29);
+    assert_eq!(
+        month.totals.successes, 22,
+        "month successes count success and completed only"
+    );
+    assert_eq!(month.totals.errors, 1);
+}
+
+#[tokio::test]
 async fn member_geography_and_provider_thresholds_remain_disclosure_safe() {
     let (_directory, database) = database().await;
     let account_id = insert_catalog(&database).await;

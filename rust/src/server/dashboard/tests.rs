@@ -5,7 +5,6 @@ use crate::server::middleware::{is_loopback_host, valid_key_shape, verify_api_ke
 use axum::http::{HeaderMap, HeaderValue};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tokio_rusqlite::rusqlite::params;
 
 const RENDER_MODULE_SOURCES: [&str; 9] = [
     include_str!("render/mod.rs"),
@@ -332,24 +331,11 @@ async fn overview_html_and_summary_json_report_the_same_cache_read_ratio() {
         .run()
         .await
         .expect("migrations run");
-    database
-        .call(|connection| {
-            connection.execute(
-                "INSERT INTO accounts (id, name, api_key_env) VALUES (1, 'account-a', 'KEY_A')",
-                [],
-            )?;
-            connection.execute("INSERT INTO models (model_id) VALUES ('model-a')", [])?;
-            connection.execute(
-                "INSERT INTO requests (account_id, model_id, status, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_counter_status, started_at) \
-                 VALUES (1, 'model-a', 'completed', 600, 0, 300, 100, 'reported', datetime('now','-1 minute'))",
-                [],
-            )?;
-            Ok(())
-        })
+    crate::db::domains::dashboard::test_support::seed_cache_usage_fixture(&database)
         .await
         .expect("fixture rows insert");
 
-    let summary = crate::db::UsageRollupRepository::new(&database)
+    let summary = crate::db::domains::usage::UsageRollupRepository::new(&database)
         .dashboard_summary_basic("24h")
         .await
         .expect("summary reads");
@@ -413,37 +399,11 @@ async fn the_grouped_timeseries_reports_the_ungrouped_first_byte_average() {
         .run()
         .await
         .expect("migrations run");
-    database
-        .call(|connection| {
-            connection.execute(
-                "INSERT INTO accounts (id, name, api_key_env) VALUES (1, 'account-a', 'KEY_A')",
-                [],
-            )?;
-            connection.execute("INSERT INTO models (model_id) VALUES ('model-a')", [])?;
-            // Two groups: the first carries two streamed requests, the second
-            // one streamed request next to three non-streamed ones, so an
-            // average weighted by the request count differs from an average
-            // weighted by the first-byte observations.
-            for (id, provider, streamed, first_byte_ms) in [
-                (1_i64, "provider-a", 1_i64, Some(100_i64)),
-                (2, "provider-a", 1, Some(200)),
-                (3, "provider-b", 1, Some(600)),
-                (4, "provider-b", 0, None),
-                (5, "provider-b", 0, None),
-                (6, "provider-b", 0, None),
-            ] {
-                connection.execute(
-                    "INSERT INTO requests (id, account_id, model_id, provider_id, status, streamed, first_byte_ms, started_at) \
-                     VALUES (?1, 1, 'model-a', ?4, 'completed', ?2, ?3, datetime('now','-1 minute'))",
-                    params![id, streamed, first_byte_ms, provider],
-                )?;
-            }
-            Ok(())
-        })
+    crate::db::domains::dashboard::test_support::seed_grouped_timeseries_fixture(&database)
         .await
         .expect("fixture rows insert");
 
-    let repository = crate::db::DashboardRepository::new(&database);
+    let repository = crate::db::domains::dashboard::DashboardRepository::new(&database);
     let plain = repository
         .timeseries_json("24h".into(), "hour".into(), None, None)
         .await
@@ -510,19 +470,19 @@ async fn reported_routing_policy_facts_are_derived_and_guarded() {
         .await
         .expect("migrations run");
 
-    let facts = crate::db::repositories::routing_policy_facts();
+    let facts = crate::db::domains::dashboard::routing_policy_facts();
     assert!(
         facts.routing_isolated(),
         "the routing module reports no cache or compression signal: {facts:?}"
     );
     assert_eq!(facts.mode, "reporting_only");
 
-    let stats = crate::db::DashboardRepository::new(&database)
+    let stats = crate::db::domains::dashboard::DashboardRepository::new(&database)
         .observability_stats("24h")
         .await
         .expect("observability stats project");
     assert_eq!(
-        crate::db::repositories::routing_policy_guard(&stats["request_shaping"], &facts),
+        crate::db::domains::dashboard::routing_policy_guard(&stats["request_shaping"], &facts),
         None,
         "the reported routing-policy facts diverge from the routing module"
     );
@@ -530,8 +490,8 @@ async fn reported_routing_policy_facts_are_derived_and_guarded() {
     // Enabling the capability in the routing module changes the derived
     // facts, and the guard then fails against a projection that still
     // reports the old value.
-    let enabled = crate::db::repositories::routing_policy_facts_for(
-        &crate::db::repositories::RoutingCapabilitySurface::from_components([
+    let enabled = crate::db::domains::dashboard::routing_policy_facts_for(
+        &crate::db::domains::dashboard::RoutingCapabilitySurface::from_components([
             "quota_score".to_owned(),
             "cache_read_tokens".to_owned(),
         ]),
@@ -539,10 +499,11 @@ async fn reported_routing_policy_facts_are_derived_and_guarded() {
     assert!(enabled.uses_cache_metrics);
     assert!(!enabled.routing_isolated());
     assert_eq!(enabled.mode, "routing_aware");
-    let divergence =
-        crate::db::repositories::routing_policy_guard(&stats["request_shaping"], &enabled).expect(
-            "the guard must fail when the capability is enabled without the projection changing",
-        );
+    let divergence = crate::db::domains::dashboard::routing_policy_guard(
+        &stats["request_shaping"],
+        &enabled,
+    )
+    .expect("the guard must fail when the capability is enabled without the projection changing");
     assert!(
         divergence.contains("routing_uses_cache_metrics"),
         "unexpected divergence: {divergence}"
@@ -570,7 +531,7 @@ fn out_of_range_month_values_render_without_panicking() {
     );
 
     // The heatmap still renders its month labels.
-    let rows = [crate::db::repositories::DashboardTokenActivityRow {
+    let rows = [crate::db::DashboardTokenActivityRow {
         day: "2026-10-01".to_owned(),
         total_tokens: 1234,
         requests: 2,
@@ -598,7 +559,7 @@ async fn overview_uses_the_shared_layout_and_keeps_valid_empty_account_markup() 
         .run()
         .await
         .expect("migrations run");
-    let summary = crate::db::UsageRollupRepository::new(&database)
+    let summary = crate::db::domains::usage::UsageRollupRepository::new(&database)
         .dashboard_summary_basic("24h")
         .await
         .expect("empty summary reads");
@@ -647,13 +608,13 @@ async fn dashboard_repository_loads_empty_telemetry_views() {
         .run()
         .await
         .expect("migrations run");
-    let data = crate::db::DashboardRepository::new(&database)
+    let data = crate::db::domains::dashboard::DashboardRepository::new(&database)
         .load("24h")
         .await
         .expect("dashboard view-model queries succeed");
     assert!(data.latency_percentiles.is_empty());
     assert!(data.routing_selection.is_empty());
-    let stats = crate::db::DashboardRepository::new(&database)
+    let stats = crate::db::domains::dashboard::DashboardRepository::new(&database)
         .observability_stats("24h")
         .await
         .expect("empty cache and runtime stats project");
@@ -739,28 +700,15 @@ async fn cache_page_renders_the_share_label_and_the_shared_boundary_sentence() {
         .run()
         .await
         .expect("migrations run");
-    database
-        .call(|connection| {
-            connection.execute(
-                "INSERT INTO accounts (id, name, api_key_env) VALUES (1, 'account-a', 'KEY_A')",
-                [],
-            )?;
-            connection.execute("INSERT INTO models (model_id) VALUES ('model-a')", [])?;
-            connection.execute(
-                "INSERT INTO requests (account_id, model_id, status, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_counter_status, started_at) \
-                 VALUES (1, 'model-a', 'completed', 600, 0, 300, 100, 'reported', datetime('now','-1 minute'))",
-                [],
-            )?;
-            Ok(())
-        })
+    crate::db::domains::dashboard::test_support::seed_cache_usage_fixture(&database)
         .await
         .expect("fixture rows insert");
 
-    let data = crate::db::DashboardRepository::new(&database)
+    let data = crate::db::domains::dashboard::DashboardRepository::new(&database)
         .load("24h")
         .await
         .expect("dashboard view-model loads");
-    let stats = crate::db::DashboardRepository::new(&database)
+    let stats = crate::db::domains::dashboard::DashboardRepository::new(&database)
         .observability_stats("24h")
         .await
         .expect("cache projection reads");
@@ -775,7 +723,7 @@ async fn cache_page_renders_the_share_label_and_the_shared_boundary_sentence() {
         "the cache page's card does not carry the pre-change boundary sentence"
     );
 
-    let summary = crate::db::UsageRollupRepository::new(&database)
+    let summary = crate::db::domains::usage::UsageRollupRepository::new(&database)
         .dashboard_summary_basic("24h")
         .await
         .expect("summary reads");
@@ -801,27 +749,26 @@ async fn cache_page_renders_the_share_label_and_the_shared_boundary_sentence() {
 #[test]
 fn trace_renderer_does_not_emit_prohibited_error_content() {
     let mut data = crate::db::DashboardData::default();
-    data.requests
-        .push(crate::db::repositories::DashboardRequestRow {
-            started_at: "2026-10-02 00:00:00".into(),
-            account_name: "fixture-account".into(),
-            provider_id: "fixture-provider".into(),
-            model_id: "fixture-model".into(),
-            status: "error".into(),
-            status_code: Some(500),
-            latency_ms: Some(1.0),
-            input_tokens: 0,
-            output_tokens: 0,
-            error_class: Some("upstream_error".into()),
-            error_message: Some(
-                "PROMPT_SENTINEL BODY_SENTINEL TOOL_ARGS_SENTINEL CACHE_KEY_SENTINEL AUTH_SENTINEL"
-                    .into(),
-            ),
-            protocol: "openai".into(),
-            proxy_request_id: Some("safe-request-id".into()),
-            reasoning_tokens: 0,
-            thinking_characters: 0,
-        });
+    data.requests.push(crate::db::DashboardRequestRow {
+        started_at: "2026-10-02 00:00:00".into(),
+        account_name: "fixture-account".into(),
+        provider_id: "fixture-provider".into(),
+        model_id: "fixture-model".into(),
+        status: "error".into(),
+        status_code: Some(500),
+        latency_ms: Some(1.0),
+        input_tokens: 0,
+        output_tokens: 0,
+        error_class: Some("upstream_error".into()),
+        error_message: Some(
+            "PROMPT_SENTINEL BODY_SENTINEL TOOL_ARGS_SENTINEL CACHE_KEY_SENTINEL AUTH_SENTINEL"
+                .into(),
+        ),
+        protocol: "openai".into(),
+        proxy_request_id: Some("safe-request-id".into()),
+        reasoning_tokens: 0,
+        thinking_characters: 0,
+    });
     let html = super::render_traces_page(&data, "recent", "Nord", 50);
     for sentinel in [
         "PROMPT_SENTINEL",
@@ -838,7 +785,7 @@ fn trace_renderer_does_not_emit_prohibited_error_content() {
 
 #[test]
 fn token_heatmap_emits_bounded_theme_aware_calendar_markup() {
-    let rows = [crate::db::repositories::DashboardTokenActivityRow {
+    let rows = [crate::db::DashboardTokenActivityRow {
         day: "2026-10-01".to_owned(),
         total_tokens: 1234,
         requests: 2,
@@ -862,7 +809,7 @@ fn token_heatmap_emits_bounded_theme_aware_calendar_markup() {
 
 #[test]
 fn bandwidth_heatmap_uses_byte_totals_and_byte_tooltips() {
-    let rows = [crate::db::repositories::DashboardTokenActivityRow {
+    let rows = [crate::db::DashboardTokenActivityRow {
         day: "2026-10-01".to_owned(),
         total_tokens: 1234,
         requests: 2,
@@ -1319,7 +1266,7 @@ fn the_standalone_shells_carry_the_navigation_chrome() {
 }
 
 #[test]
-fn the_users_roster_shows_the_current_assignment_without_secrets() {
+fn the_users_roster_shows_the_current_assignment_without_stored_secrets() {
     let mut facts = std::collections::BTreeMap::new();
     facts.insert(
         "member".to_owned(),
@@ -1446,7 +1393,9 @@ fn the_users_roster_shows_the_current_assignment_without_secrets() {
         model_rules: 0,
         is_default_member_profile: false,
     }];
-    let html = super::render_users_admin(&users, &profiles, &[], &facts, "csrf", "deny");
+    let providers = vec!["opencode-go".to_owned()];
+    let html =
+        super::render_users_admin(&users, &profiles, &[], &facts, &providers, "csrf", "deny");
     assert!(html.contains("Assigned profile: Team"));
     assert!(html.contains("<option value=\"team\" selected>Team</option>"));
     assert!(html.contains("model-a deny"));
@@ -1462,7 +1411,11 @@ fn the_users_roster_shows_the_current_assignment_without_secrets() {
     assert!(html.contains("action=\"/admin/users/upstream/grant\""));
     assert!(html.contains("action=\"/admin/users/upstream/default\""));
     assert!(html.contains("opencode-go personal-go active"));
-    assert!(!html.contains("name=\"secret\""));
+    assert!(html.contains("action=\"/admin/users/upstream/add\""));
+    assert!(html.contains(
+        "<input type=\"password\" name=\"secret\" maxlength=\"4096\" required autocomplete=\"off\">"
+    ));
+    assert!(!html.contains("value=\"sk-"));
 
     let member_row = html
         .split("<tr><th scope=\"row\">member</th>")
@@ -1508,7 +1461,7 @@ fn the_users_roster_shows_the_current_assignment_without_secrets() {
         .next()
         .expect("administrator row closes");
     assert!(administrator_row.contains("<h3>Member spend preference</h3><p>Not applicable.</p>"));
-    assert!(!administrator_row.contains("auto"));
+    assert!(!administrator_row.contains("Preference:"));
     assert!(!administrator_row.contains("effective order:"));
 }
 
@@ -1776,6 +1729,62 @@ fn the_stylesheet_declares_no_custom_property_of_its_own() {
     }
 }
 
+/// Every raw `<table` opening outside the two shared-constant declarations
+/// must sit inside a `.table-scroll` region or be handed to `scroll_table`.
+fn table_scroll_violation(source: &str) -> Option<String> {
+    // The only raw table openings that are not emitted markup are the two
+    // shared opening constants in `render/layout.rs`; every other source's
+    // raw opening is rendered and must be wrapped.
+    if source.contains("const DASHBOARD_TABLE_OPEN:") {
+        assert_eq!(
+            source.matches("<table").count(),
+            2,
+            "the layout source opens raw tables only in the two shared constants"
+        );
+        assert_eq!(
+            source.matches("const DASHBOARD_TABLE_OPEN:").count(),
+            1,
+            "the layout source has one full table-opening declaration"
+        );
+        assert_eq!(
+            source
+                .matches("const DASHBOARD_TABLE_OPEN_COMPACT:")
+                .count(),
+            1,
+            "the layout source has one compact table-opening declaration"
+        );
+        return None;
+    }
+    let mut offset = 0;
+    while let Some(index) = source[offset..].find("<table") {
+        let absolute = offset + index;
+        let start = absolute.saturating_sub(200);
+        let window = &source[start..absolute];
+        let inline = window.contains("table-scroll");
+        let helper = window.contains("scroll_table(");
+        if !(inline || helper) {
+            return Some(format!(
+                "a table is opened outside a .table-scroll wrapper: {}",
+                &source[absolute..(absolute + 120).min(source.len())]
+            ));
+        }
+        if inline {
+            let tail = &source[absolute..];
+            let Some(close) = tail.find("</table>") else {
+                return Some("a table opening has no close".to_owned());
+            };
+            if !tail[close..].starts_with("</table></div>") {
+                return Some(format!(
+                    "a table opened in its own scroll region is not closed inside it: {}",
+                    &tail[..close.min(120)]
+                ));
+            }
+        }
+        offset = absolute + "<table".len();
+    }
+    None
+}
+
 /// Every table is wrapped in the shared scroll region: the renderers either
 /// open the wrapper around the table in the same string, or hand the table to
 /// `scroll_table`, which supplies the wrapper itself.
@@ -1787,6 +1796,9 @@ fn every_emitted_table_sits_in_a_scroll_region() {
         "the scroll_table helper does not wrap the table it is given"
     );
     for source in DASHBOARD_MARKUP_SOURCES {
+        if let Some(violation) = table_scroll_violation(source) {
+            panic!("{violation}");
+        }
         for marker in ["{DASHBOARD_TABLE_OPEN}", "{DASHBOARD_TABLE_OPEN_COMPACT}"] {
             let mut offset = 0;
             while let Some(index) = source[offset..].find(marker) {
@@ -1813,6 +1825,20 @@ fn every_emitted_table_sits_in_a_scroll_region() {
             }
         }
     }
+}
+
+#[test]
+fn the_scroll_region_guard_rejects_a_bare_raw_table() {
+    let bare = r#"let body = "<table class=\"data\"><tbody></tbody></table>";"#;
+    assert!(
+        table_scroll_violation(bare).is_some(),
+        "a bare raw table must be rejected by the scroll-region guard"
+    );
+    let wrapped = r#"let body = "<div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Example\"><table class=\"data\"><tbody></tbody></table></div>";"#;
+    assert!(
+        table_scroll_violation(wrapped).is_none(),
+        "a raw table inside its own scroll region must be accepted"
+    );
 }
 
 #[test]
@@ -2044,14 +2070,30 @@ fn the_timeseries_grouped_detail_is_disclosed() {
 #[test]
 fn the_billing_tables_state_an_empty_body_and_render_populated_rows() {
     let payments = super::render::PaymentsAdminFacts::default();
+    let fresh_zero = crate::billing::summary::BillingSummaryRead {
+        snapshot: Some(crate::billing::summary::DiagnosticSnapshot {
+            pass_id: 1,
+            pending_count: 0,
+            delivered_count: 0,
+            failed_count: 0,
+            unbillable_count: 0,
+            reconciled_bucket_count: 0,
+            mismatch_count: 0,
+            mismatch_delta_microdollars: 0,
+            findings_truncated: false,
+            started_at: "2026-01-01 00:00:00".to_owned(),
+            completed_at: "2026-01-01 00:00:00".to_owned(),
+            fresh: true,
+        }),
+        refresh: None,
+        findings: Vec::new(),
+    };
     let empty = super::render::render_billing_admin(super::render::BillingAdminInputs {
         revision: 0,
         tariffs: &[],
         settlements: &[],
-        counts: (0, 0, 0),
-        unbillable: 0,
+        summary: Some(&fresh_zero),
         balances: &[],
-        reconciliation: &[],
         topups: &[],
         accounting_enabled: false,
         payments: &payments,
@@ -2112,10 +2154,8 @@ fn the_billing_tables_state_an_empty_body_and_render_populated_rows() {
         revision: 1,
         tariffs: &tariffs,
         settlements: &settlements,
-        counts: (0, 0, 1),
-        unbillable: 0,
+        summary: Some(&fresh_zero),
         balances: &balances,
-        reconciliation: &[],
         topups: &topups,
         accounting_enabled: false,
         payments: &payments,
@@ -2126,6 +2166,155 @@ fn the_billing_tables_state_an_empty_body_and_render_populated_rows() {
     assert!(populated.contains("topup-1"));
     assert!(populated.contains("settlement-1"));
     assert!(populated.contains(">ada<"));
+}
+
+#[test]
+fn billing_diagnostic_states_are_explicit_and_never_zero_substituted() {
+    use crate::billing::summary::{
+        BillingSummaryRead, DIAGNOSTIC_SCAN_COUNT, DiagnosticRefreshState, DiagnosticSnapshot,
+    };
+    use crate::db::domains::billing_ledger::ReconciliationRow;
+    use crate::server::dashboard::render::{BillingAdminInputs, render_billing_admin};
+
+    let payments = super::render::PaymentsAdminFacts::default();
+    let render = |summary: Option<&BillingSummaryRead>| {
+        render_billing_admin(BillingAdminInputs {
+            revision: 0,
+            tariffs: &[],
+            settlements: &[],
+            summary,
+            balances: &[],
+            topups: &[],
+            accounting_enabled: false,
+            payments: &payments,
+            csrf: "csrf",
+        })
+    };
+
+    let unavailable = render(None);
+    assert!(unavailable.contains(
+        "Billing diagnostic summary is unavailable; delivery and reconciliation counts are unknown, not zero."
+    ));
+    assert!(!unavailable.contains("Pending deliveries:"));
+    assert!(!unavailable.contains("Every cached bucket equals the sum of its postings."));
+
+    let unknown = BillingSummaryRead {
+        snapshot: None,
+        refresh: None,
+        findings: Vec::new(),
+    };
+    let unknown_html = render(Some(&unknown));
+    assert!(unknown_html.contains("not yet computed"));
+    assert!(unknown_html.contains(
+        "Billing diagnostic summary is not yet computed; delivery and unbillable counts are unknown, not zero."
+    ));
+    assert!(!unknown_html.contains("Pending deliveries:"));
+    assert!(unknown_html.contains(
+        "Reconciliation findings are unknown because no complete diagnostic snapshot exists."
+    ));
+
+    let in_progress = BillingSummaryRead {
+        snapshot: None,
+        refresh: Some(DiagnosticRefreshState {
+            pass_id: 4,
+            started_at: "2026-01-01 00:00:00".to_owned(),
+            updated_at: "2026-01-01 00:00:00".to_owned(),
+            stale: false,
+            completed_scans: 1,
+        }),
+        findings: Vec::new(),
+    };
+    let in_progress_html = render(Some(&in_progress));
+    assert_eq!(DIAGNOSTIC_SCAN_COUNT, 3);
+    assert!(in_progress_html.contains(
+        "Billing diagnostic summary refresh is in progress (1 of 3 scans complete); counts remain unknown until the refresh completes."
+    ));
+    assert!(in_progress_html.contains("Billing diagnostic summary is in progress;"));
+    assert!(!in_progress_html.contains("Pending deliveries:"));
+    assert!(!in_progress_html.contains("Failed:"));
+
+    let stale = BillingSummaryRead {
+        snapshot: Some(DiagnosticSnapshot {
+            pass_id: 3,
+            pending_count: 2,
+            delivered_count: 7,
+            failed_count: 1,
+            unbillable_count: 4,
+            reconciled_bucket_count: 9,
+            mismatch_count: 0,
+            mismatch_delta_microdollars: 0,
+            findings_truncated: false,
+            started_at: "2026-01-01 00:00:00".to_owned(),
+            completed_at: "2026-01-01 00:05:00".to_owned(),
+            fresh: false,
+        }),
+        refresh: None,
+        findings: Vec::new(),
+    };
+    let stale_html = render(Some(&stale));
+    assert!(stale_html.contains(
+        "Billing diagnostic snapshot is stale (completed at 2026-01-01 00:05:00); delivery and unbillable counts are the last complete snapshot, not current zeros."
+    ));
+    assert!(stale_html.contains("Pending deliveries: 2"));
+    assert!(stale_html.contains("Failed: 1"));
+    assert!(stale_html.contains("Unbillable completed logical requests in the last seven days: 4"));
+    assert!(stale_html.contains("Every cached bucket equals the sum of its postings."));
+
+    let findings = (0..16)
+        .map(|index| ReconciliationRow {
+            account_id: format!("acct-{index:02}"),
+            bucket: "prepaid".to_owned(),
+            cached_microdollars: 1_050,
+            posted_microdollars: 1_000,
+            delta_microdollars: 50,
+        })
+        .collect::<Vec<_>>();
+    let truncated = BillingSummaryRead {
+        snapshot: Some(DiagnosticSnapshot {
+            pass_id: 5,
+            pending_count: 0,
+            delivered_count: 12,
+            failed_count: 0,
+            unbillable_count: 0,
+            reconciled_bucket_count: 20,
+            mismatch_count: 20,
+            mismatch_delta_microdollars: 1_000,
+            findings_truncated: true,
+            started_at: "2026-01-01 00:00:00".to_owned(),
+            completed_at: "2026-01-01 00:06:00".to_owned(),
+            fresh: true,
+        }),
+        refresh: None,
+        findings,
+    };
+    let truncated_html = render(Some(&truncated));
+    assert!(
+        truncated_html
+            .contains("Billing diagnostic snapshot completed at 2026-01-01 00:06:00 (fresh).")
+    );
+    assert!(truncated_html.contains("20 bucket(s) diverged with net delta"));
+    assert!(
+        truncated_html.contains("Findings are truncated: showing 16 of 20 mismatched bucket(s).")
+    );
+    assert_eq!(truncated_html.matches("<tr><td>acct-").count(), 16);
+    assert!(!truncated_html.contains("Every cached bucket equals the sum of its postings."));
+}
+
+#[test]
+fn billing_and_status_handlers_never_call_full_history_scan_helpers() {
+    for source in [include_str!("billing.rs"), include_str!("../health.rs")] {
+        for banned in [
+            "delivery_counts",
+            "unbillable_request_count",
+            "billing_ledger::reconciliation",
+            "ledger::reconciliation",
+        ] {
+            assert!(
+                !source.contains(banned),
+                "a request handler references the full-history helper {banned}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -2170,4 +2359,321 @@ fn the_console_standalone_page_is_exposed_only_to_the_server() {
     let page =
         crate::server::dashboard::dashboard_standalone_page("Audit", "usage", "Nord", "<p>b</p>");
     assert!(page.contains("class=\"topnav-menu\""));
+}
+
+async fn admin_loader_test_database() -> (tempfile::TempDir, crate::db::Database) {
+    let directory = tempfile::tempdir().expect("temporary admin loader database");
+    let database = crate::db::Database::open(crate::db::DatabaseConfig {
+        path: directory
+            .path()
+            .join("admin-loaders.sqlite3")
+            .to_string_lossy()
+            .into_owned(),
+        ..crate::db::DatabaseConfig::default()
+    })
+    .await
+    .expect("database opens");
+    crate::db::MigrationRunner::new(&database)
+        .run()
+        .await
+        .expect("migrations run");
+    (directory, database)
+}
+
+async fn insert_loader_users(database: &crate::db::Database, start: usize, end: usize) {
+    database
+        .call(move |connection| {
+            for index in start..end {
+                let id = format!("user-{index:03}");
+                let username = format!("user-{index:03}");
+                connection.execute(
+                    "INSERT INTO users(id, username, normalized_username, password_hash, role, state,
+                                        must_change_password, auth_epoch, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'unused-test-hash', 'member', 'active', 0, 1,
+                             datetime('now'), datetime('now'))",
+                    (&id, &username, &username),
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("users insert");
+}
+
+#[tokio::test]
+async fn admin_user_facts_loader_keeps_a_constant_database_call_count() {
+    let (_directory, database) = admin_loader_test_database().await;
+    insert_loader_users(&database, 0, 1).await;
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO user_budget_rules(user_id, model_id, \"window\", max_requests,
+                                               enforcement, source, version, created_at, updated_at)
+                 VALUES ('user-000', NULL, 'day', 5, 'estimated', 'adhoc', 1,
+                         datetime('now'), datetime('now'))",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO user_credentials(id, user_id, selector, digest, scopes, label, created_at)
+                 VALUES ('cred-old', 'user-000', 'sel-old', 'digest-old', 'inference', 'old',
+                         '2026-01-01 00:00:00'),
+                        ('cred-new', 'user-000', 'sel-new', 'digest-new', 'inference', 'new',
+                         '2026-01-02 00:00:00')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO personal_upstream_grants(scope, user_id, effect, updated_by, updated_at)
+                 VALUES ('user', 'user-000', 'deny', 'test', datetime('now'))",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO personal_upstream_bindings(provider_id, account_name, user_id, state,
+                                                        created_at, updated_at)
+                 VALUES ('provider-a', 'acct-a', 'user-000', 'active',
+                         datetime('now'), datetime('now'))",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("user fact fixtures");
+
+    let before_small = database.stats().calls;
+    let small = super::admin::load_users_admin_data(&database)
+        .await
+        .expect("small roster loads");
+    let small_calls = database.stats().calls - before_small;
+    assert_eq!(small.users.len(), 1);
+    let small_facts = small.facts.get("user-000").expect("facts for user");
+    assert_eq!(small_facts.rules.len(), 1);
+    assert_eq!(small_facts.rules[0].max_requests, Some(5));
+    assert_eq!(
+        small_facts
+            .credentials
+            .iter()
+            .map(|credential| credential.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["cred-new", "cred-old"]
+    );
+    assert_eq!(small_facts.upstream_grant, "deny");
+    assert_eq!(
+        small_facts.upstreams,
+        vec![(
+            "provider-a".to_owned(),
+            "acct-a".to_owned(),
+            "active".to_owned()
+        )]
+    );
+    let spend = small_facts
+        .spend_preference
+        .as_ref()
+        .expect("member spend preference");
+    assert_eq!(
+        spend.preference,
+        crate::billing::ledger::SpendPreference::Auto
+    );
+
+    insert_loader_users(&database, 1, 500).await;
+    let before_large = database.stats().calls;
+    let large = super::admin::load_users_admin_data(&database)
+        .await
+        .expect("maximum roster loads");
+    let large_calls = database.stats().calls - before_large;
+    assert_eq!(large.users.len(), 500);
+    assert_eq!(large.users[0].id, "user-000");
+    assert_eq!(large.users[499].id, "user-499");
+    assert_eq!(
+        small_calls, large_calls,
+        "admin user facts must use a constant number of database calls"
+    );
+    let untouched = large.facts.get("user-499").expect("facts for last user");
+    assert!(untouched.rules.is_empty());
+    assert!(untouched.credentials.is_empty());
+    assert_eq!(untouched.upstream_grant, "inherit");
+    assert!(untouched.upstreams.is_empty());
+    assert!(untouched.spend_preference.is_some());
+
+    database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn admin_plan_details_loader_keeps_a_constant_database_call_count() {
+    let (_directory, database) = admin_loader_test_database().await;
+    insert_loader_users(&database, 0, 1).await;
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO commercial_plans(id, name, description, price_microdollars, interval, version)
+                 VALUES ('plan-000', 'Plan 0', 'plan fixture', 1000, 'month', 1)",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO commercial_plan_limits(plan_id, model_id, \"window\", max_requests, enforcement)
+                 VALUES ('plan-000', NULL, 'day', 10, 'estimated')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("plan fixture");
+
+    let before_small = database.stats().calls;
+    let small = super::admin::load_plans_admin_data(&database)
+        .await
+        .expect("small plan set loads");
+    let small_calls = database.stats().calls - before_small;
+    assert_eq!(small.details.len(), 1);
+    assert_eq!(small.details[0].plan.id, "plan-000");
+    assert_eq!(small.details[0].limits.len(), 1);
+    assert_eq!(small.details[0].limits[0].max_requests, Some(10));
+    assert_eq!(
+        small.names.get("user-000").map(String::as_str),
+        Some("user-000")
+    );
+
+    database
+        .call(|connection| {
+            for index in 1..50 {
+                let id = format!("plan-{index:03}");
+                let name = format!("Plan {index}");
+                connection.execute(
+                    "INSERT INTO commercial_plans(id, name, description, price_microdollars, interval, version)
+                     VALUES (?1, ?2, 'plan fixture', 1000, 'month', 1)",
+                    (&id, &name),
+                )?;
+                connection.execute(
+                    "INSERT INTO commercial_plan_limits(plan_id, model_id, \"window\", max_requests, enforcement)
+                     VALUES (?1, NULL, 'day', ?2, 'estimated')",
+                    (&id, index as i64),
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("large plan fixture");
+
+    let before_large = database.stats().calls;
+    let large = super::admin::load_plans_admin_data(&database)
+        .await
+        .expect("maximum plan set loads");
+    let large_calls = database.stats().calls - before_large;
+    assert_eq!(large.details.len(), 50);
+    assert_eq!(large.details[0].plan.id, "plan-000");
+    assert_eq!(large.details[49].plan.id, "plan-049");
+    assert_eq!(
+        large.details[49].limits[0].max_requests,
+        Some(49),
+        "limits stay grouped with their own plan"
+    );
+    assert_eq!(
+        small_calls, large_calls,
+        "admin plan details must use a constant number of database calls"
+    );
+    let service = crate::commercial_plan::CommercialPlanService::new(database.clone());
+    let one = service.show("plan-000").await.expect("show plan");
+    assert_eq!(large.details[0], one);
+
+    database.close().await.expect("database closes");
+}
+
+#[test]
+fn admin_handlers_do_not_await_per_user_or_per_plan_reads() {
+    let source = include_str!("admin.rs");
+    for forbidden in [
+        "billing.spend_preference(&user.id).await",
+        "budgets.rules(&user.id).await",
+        "identity::list_user_credentials(&state.database, &user.id).await",
+        "personal_upstream::stored_user_grant(&state.database, &user.id).await",
+        "personal_upstream::list_bindings(&state.database, Some(&user.id)).await",
+        "service.show(&plan.id).await",
+        "for plan in plans",
+    ] {
+        assert!(
+            !source.contains(forbidden),
+            "admin handler contains a row-proportional await/read: {forbidden}"
+        );
+    }
+    let loop_start = source
+        .find("for user in &users {")
+        .expect("the synchronous user fact loop is present");
+    let loop_end = source[loop_start..]
+        .find("facts.insert(")
+        .expect("the fact map insertion follows the loop body")
+        + loop_start;
+    assert!(
+        !source[loop_start..loop_end].contains(".await"),
+        "the per-user fact loop must not await"
+    );
+    assert!(source.contains("service.details().await"));
+    assert!(source.contains("billing.admin_spend_preferences().await"));
+    assert!(source.contains("budgets.admin_rules().await"));
+    assert!(source.contains("identity::admin_user_credentials(database)"));
+    assert!(source.contains("personal_upstream::admin_stored_user_grants(database)"));
+    assert!(source.contains("personal_upstream::admin_bindings(database)"));
+}
+
+#[test]
+fn the_model_facts_form_clears_all_benchmarks_without_duplicating_benchmark_name() {
+    let html = super::render::render_model_facts_form(
+        "model-a",
+        &serde_json::json!({"detail": {}}),
+        "csrf",
+    );
+    assert!(
+        html.contains(
+            r#"<button type="submit" name="clear_all" value="1">Clear every benchmark</button>"#
+        ),
+        "{html}"
+    );
+    assert!(!html.contains(r#"name="benchmark_name" value=""#), "{html}");
+    assert!(
+        html.contains(r#"<select name="hidden"><option value="">Unchanged</option>"#),
+        "{html}"
+    );
+}
+
+#[test]
+fn the_offering_editor_reads_declared_state_from_the_full_published_set() {
+    let declared = vec![
+        "model-a".to_owned(),
+        "model-b".to_owned(),
+        "model-z".to_owned(),
+    ];
+    let published = vec!["model-a".to_owned(), "model-z".to_owned()];
+    let models = vec![
+        super::render::OfferingModel {
+            model_id: "model-a".to_owned(),
+            display_name: "Model A".to_owned(),
+            declared: true,
+        },
+        super::render::OfferingModel {
+            model_id: "model-b".to_owned(),
+            display_name: "Model B".to_owned(),
+            declared: true,
+        },
+    ];
+    let html = super::render::render_offering_admin(
+        &declared,
+        &published,
+        &models,
+        &["model-b".to_owned()],
+        501,
+        "csrf",
+    );
+    assert!(
+        html.contains("3 declared, 2 published, 1 withheld."),
+        "{html}"
+    );
+    assert!(
+        html.contains("<code>model-z</code></td><td>Published</td>"),
+        "a declared model past the display cap is still published: {html}"
+    );
+    assert!(
+        html.contains("<code>model-b</code></td><td>Withheld</td>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("This instance serves 501 models; the list below names the first 2."),
+        "{html}"
+    );
 }

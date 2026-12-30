@@ -8,7 +8,10 @@ use thiserror::Error;
 use crate::{
     config::{ProviderAuthConfig, ProviderConfig, ProviderStaticHeaderConfig},
     providers::{ProviderClientPool, ProviderClientPoolError, ProviderResponse, TransportError},
-    request::AdmittedRequest,
+    request::{
+        AdmittedRequest,
+        limits::{DEFAULT_MAX_REQUEST_BODY_BYTES, MAX_PROVIDER_REQUEST_BODY_BYTES},
+    },
     wire::ir::ClientSurface,
     wire::{ConfiguredWireProfile, WireRuntime, WireRuntimeContext, WireRuntimeError},
 };
@@ -122,6 +125,7 @@ pub struct AttemptBuilder {
     clients: ProviderClientPool,
     wire: WireRuntime,
     fault_injector: Option<CoordinatorFaultInjector>,
+    request_body_limit: usize,
 }
 
 impl AttemptBuilder {
@@ -130,7 +134,19 @@ impl AttemptBuilder {
             clients,
             wire,
             fault_injector: None,
+            request_body_limit: DEFAULT_MAX_REQUEST_BODY_BYTES,
         }
+    }
+
+    /// Bound the outbound request the wire context accepts and emits.
+    /// The ceiling is clamped to the transport's legal range and never
+    /// alters the separate provider response bound.
+    pub fn with_request_body_limit(mut self, limit: usize) -> Self {
+        self.request_body_limit = limit.clamp(
+            DEFAULT_MAX_REQUEST_BODY_BYTES,
+            MAX_PROVIDER_REQUEST_BODY_BYTES,
+        );
+        self
     }
 
     /// Attach a test-only crash fault injector for provider-send
@@ -199,6 +215,11 @@ impl AttemptBuilder {
         );
         context.provider_id = Some(input.identity.provider_id.clone());
         context.provider_kind = input.provider.kind.clone();
+        // Bound the outbound request exactly as the live server bounds
+        // inbound admission, so any admitted body can be adapted and sent.
+        // `max_provider_body_bytes` remains the separate response bound.
+        context.max_request_body_bytes = self.request_body_limit;
+        context.max_encoded_body_bytes = self.request_body_limit;
         if let Some(surface) = input
             .provider
             .wire_surfaces
@@ -439,6 +460,8 @@ impl AttemptBuilder {
         );
         context.provider_id = Some(input.identity.provider_id.clone());
         context.provider_kind = input.provider.kind.clone();
+        context.max_request_body_bytes = self.request_body_limit;
+        context.max_encoded_body_bytes = self.request_body_limit;
         context = context.with_compaction(capabilities.clone());
         let prepared =
             self.wire
@@ -646,6 +669,7 @@ fn add_forwarded_headers(
         .flat_map(|value| value.split(','))
         .map(|value| value.trim().to_ascii_lowercase())
         .collect::<std::collections::BTreeSet<_>>();
+    let mut replaced: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for (name, value) in incoming {
         let lower = name.as_str().to_ascii_lowercase();
         if HOP_BY_HOP_HEADERS.contains(&lower.as_str())
@@ -654,7 +678,14 @@ fn add_forwarded_headers(
         {
             continue;
         }
-        headers.insert(name.clone(), value.clone());
+        // The first forwarded value for a name replaces any locally seeded
+        // default; later values for the same name are distinct header lines
+        // and must be preserved in order.
+        if replaced.insert(lower) {
+            headers.insert(name.clone(), value.clone());
+        } else {
+            headers.append(name.clone(), value.clone());
+        }
     }
     Ok(())
 }
@@ -987,6 +1018,51 @@ mod tests {
         assert_eq!(
             outgoing.get("x-allowed").expect("allowed header"),
             "forwarded"
+        );
+    }
+
+    #[test]
+    fn forwarded_headers_replace_defaults_once_and_preserve_repeated_values() {
+        let mut incoming = HeaderMap::new();
+        incoming.append(
+            http::header::ACCEPT,
+            HeaderValue::from_static("application/json"),
+        );
+        incoming.append(
+            http::header::ACCEPT,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        incoming.append("anthropic-beta", HeaderValue::from_static("first"));
+        incoming.append("anthropic-beta", HeaderValue::from_static("second"));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::ACCEPT,
+            HeaderValue::from_static("application/json"),
+        );
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+
+        add_forwarded_headers(&mut headers, &incoming).expect("forwarded headers");
+
+        let accept: Vec<&str> = headers
+            .get_all(http::header::ACCEPT)
+            .iter()
+            .map(|value| value.to_str().expect("header text"))
+            .collect();
+        assert_eq!(accept, vec!["application/json", "text/event-stream"]);
+        let beta: Vec<&str> = headers
+            .get_all("anthropic-beta")
+            .iter()
+            .map(|value| value.to_str().expect("header text"))
+            .collect();
+        assert_eq!(beta, vec!["first", "second"]);
+        assert_eq!(
+            headers
+                .get(http::header::CONTENT_TYPE)
+                .expect("default content type"),
+            "application/json"
         );
     }
 }

@@ -21,7 +21,9 @@ use std::{
 };
 
 use bytes::Bytes;
-use eggpool::health::HealthManager;
+use eggpool::health::{
+    AccountBackoffRepository, HealthManager, ModelQuarantine, ModelQuarantineRepository,
+};
 use eggpool::{
     Config,
     accounts::{AccountRegistry, CredentialStore},
@@ -41,7 +43,7 @@ use eggpool::{
     providers::ProviderClientPool,
     quota::{AccountQuota, QuotaEstimator, QuotaWindowName},
     request::StaticRoutingFacts,
-    routing::{EligibilityPolicy, RoutingRouter},
+    routing::{DurableHealth, EligibilityPolicy, RoutingRouter},
     wire::{
         ConfiguredWireProfile, WireCodecId, WireProfileDefinition, WireRuntime, WireSurface,
         ir::ClientSurface,
@@ -206,6 +208,18 @@ fn usage_without_terminal() -> Vec<u8> {
         "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n",
         "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,",
         "\"completion_tokens\":4,\"total_tokens\":14}}\n\n",
+    )
+    .into()
+}
+
+/// Payload + a usage chunk carrying cache, reasoning, and reported counters.
+fn usage_without_terminal_full() -> Vec<u8> {
+    concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,",
+        "\"completion_tokens\":40,\"total_tokens\":140,",
+        "\"prompt_tokens_details\":{\"cached_tokens\":30,\"cache_write_tokens\":5},",
+        "\"completion_tokens_details\":{\"reasoning_tokens\":12}}}\n\n",
     )
     .into()
 }
@@ -583,6 +597,7 @@ impl Default for StreamOptions {
 struct Fixture {
     database: Database,
     router: RoutingRouter,
+    health: HealthManager,
     estimator: QuotaEstimator,
     coordinator: StreamingCoordinator,
     supervisor: FinalizationSupervisor,
@@ -593,6 +608,25 @@ async fn build_fixture(
     specs: &[ProviderSpec],
     retry_policy: RetryPolicy,
     stream: &StreamOptions,
+) -> Fixture {
+    build_fixture_inner(client_protocol, specs, retry_policy, stream, false).await
+}
+
+async fn build_fixture_with_durable_health(
+    client_protocol: &str,
+    specs: &[ProviderSpec],
+    retry_policy: RetryPolicy,
+    stream: &StreamOptions,
+) -> Fixture {
+    build_fixture_inner(client_protocol, specs, retry_policy, stream, true).await
+}
+
+async fn build_fixture_inner(
+    client_protocol: &str,
+    specs: &[ProviderSpec],
+    retry_policy: RetryPolicy,
+    stream: &StreamOptions,
+    durable_health: bool,
 ) -> Fixture {
     let database = Database::open(DatabaseConfig::default())
         .await
@@ -696,13 +730,21 @@ async fn build_fixture(
     for account in registry.all() {
         health.register_account(account.account_id, &account.account_name);
     }
-    let router = RoutingRouter::new(
+    let mut router = RoutingRouter::new(
         registry,
         catalog,
         estimator.clone(),
-        Some(health),
+        Some(health.clone()),
         EligibilityPolicy::default(),
     );
+    if durable_health {
+        router = router
+            .with_quarantine(ModelQuarantine::default())
+            .with_durable_health(DurableHealth::new(
+                AccountBackoffRepository::new(&database),
+                ModelQuarantineRepository::new(&database),
+            ));
+    }
     let clients = ProviderClientPool::from_config(&config).expect("client pool");
     let wire = WireRuntime::embedded().expect("wire runtime");
     let attempts = AttemptBuilder::new(clients, wire.clone());
@@ -727,6 +769,7 @@ async fn build_fixture(
     Fixture {
         database,
         router,
+        health,
         estimator,
         coordinator,
         supervisor,
@@ -778,6 +821,63 @@ async fn db_request_row(
         })
         .await
         .expect("request row reads")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RequestUsageRow {
+    status: String,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+    cache_read_tokens: Option<i64>,
+    cache_write_tokens: Option<i64>,
+    reasoning_tokens: Option<i64>,
+    cache_counter_status: String,
+    cached_input_tokens: Option<i64>,
+    cache_read_input_tokens: Option<i64>,
+    cache_creation_input_tokens: Option<i64>,
+    cache_write_input_tokens: Option<i64>,
+    input_tokens_reported: Option<i64>,
+    output_tokens_reported: Option<i64>,
+    total_tokens_reported: Option<i64>,
+}
+
+async fn db_usage_row(database: &Database, proxy_request_id: &str) -> RequestUsageRow {
+    database
+        .call({
+            let proxy_request_id = proxy_request_id.to_owned();
+            move |connection| {
+                connection.query_row(
+                    "SELECT status, input_tokens, output_tokens, cache_read_tokens,
+                            cache_write_tokens, reasoning_tokens, cache_counter_status,
+                            cached_input_tokens, cache_read_input_tokens,
+                            cache_creation_input_tokens, cache_write_input_tokens,
+                            input_tokens_reported, output_tokens_reported,
+                            total_tokens_reported
+                     FROM requests WHERE proxy_request_id = ?1",
+                    [proxy_request_id],
+                    |row| {
+                        Ok(RequestUsageRow {
+                            status: row.get(0)?,
+                            input_tokens: row.get(1)?,
+                            output_tokens: row.get(2)?,
+                            cache_read_tokens: row.get(3)?,
+                            cache_write_tokens: row.get(4)?,
+                            reasoning_tokens: row.get(5)?,
+                            cache_counter_status: row.get(6)?,
+                            cached_input_tokens: row.get(7)?,
+                            cache_read_input_tokens: row.get(8)?,
+                            cache_creation_input_tokens: row.get(9)?,
+                            cache_write_input_tokens: row.get(10)?,
+                            input_tokens_reported: row.get(11)?,
+                            output_tokens_reported: row.get(12)?,
+                            total_tokens_reported: row.get(13)?,
+                        })
+                    },
+                )
+            }
+        })
+        .await
+        .expect("request usage row reads")
 }
 
 async fn count_rows(database: &Database) -> (i64, i64, i64) {
@@ -839,6 +939,27 @@ async fn settle(database: &Database, supervisor: &FinalizationSupervisor) {
     .await
     .expect("streaming finalization converges");
     supervisor.drain().await;
+}
+
+/// Hold the serialized SQLite gate until the returned sender is released.
+async fn hold_database_gate(
+    database: &Database,
+) -> (tokio::task::JoinHandle<()>, std::sync::mpsc::Sender<()>) {
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let database = database.clone();
+    let holder = tokio::spawn(async move {
+        database
+            .call(move |connection| {
+                let _ = started_tx.send(());
+                release_rx.recv().expect("test releases the database gate");
+                connection.execute_batch("SELECT 1")
+            })
+            .await
+            .expect("held database gate completes");
+    });
+    started_rx.await.expect("database worker holds the gate");
+    (holder, release_tx)
 }
 
 // ---------------------------------------------------------------------------
@@ -1031,6 +1152,132 @@ async fn stream_translated_chat_bills_usage_sent_after_finish_reason() {
         (input, output),
         (Some(10), Some(4)),
         "usage sent after finish_reason must still be billed"
+    );
+    server.join().await;
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn stream_forwarded_terminal_counts_deferred_terminator_bytes() {
+    // OpenAI chat reports its stop in a `finish_reason` chunk and then sends
+    // `[DONE]`. A Messages client holds its `message_delta`/`message_stop`
+    // pair until the encoder knows no usage frame will follow. When the
+    // forwarded terminal path releases that pair, the bytes it hands to the
+    // caller must count as emitted.
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    )
+    .as_bytes()
+    .to_vec();
+    let server = StreamingProvider::start(vec![SseScript::sse(body)]);
+    let fixture = build_fixture(
+        ClientSurface::Messages.protocol(),
+        &[ProviderSpec {
+            name: "account-a".to_owned(),
+            provider_id: "provider-a".to_owned(),
+            account_id: 1,
+            base_url: server.base_url(),
+            surfaces: vec![WireSurface::OpenaiChatCompletions],
+        }],
+        RetryPolicy::default(),
+        &StreamOptions::default(),
+    )
+    .await;
+    let proxy_id = "proxy-forwarded-terminator-bytes";
+    let mut execution = fixture
+        .coordinator
+        .execute(stream_request(ClientSurface::Messages, proxy_id))
+        .await
+        .expect("translated stream executes");
+    execution.mark_started();
+    let (chunks, error) = drain_stream(&mut execution).await;
+    assert_eq!(error, None, "the forwarded terminal ends cleanly");
+    let emitted: usize = chunks.iter().map(|chunk| chunk.len()).sum();
+    let joined: Vec<u8> = chunks.iter().flat_map(|chunk| chunk.to_vec()).collect();
+    let text = String::from_utf8_lossy(&joined);
+    assert!(text.contains("message_stop"), "missing terminator: {text}");
+    assert!(text.contains("message_delta"), "missing stop block: {text}");
+    assert_eq!(
+        execution.client_bytes_emitted(),
+        emitted,
+        "client byte accounting includes the flushed terminator"
+    );
+    let result = execution
+        .complete(DownstreamResult::Delivered)
+        .await
+        .expect("completion converges");
+    assert!(result.progress.completed);
+    let (status, _, _, _, bytes_emitted) = db_request_row(&fixture.database, proxy_id).await;
+    assert_eq!(status, "completed");
+    assert_eq!(
+        bytes_emitted,
+        i64::try_from(emitted).expect("emitted bytes fit i64"),
+        "persisted bytes_emitted matches the bytes returned to the client"
+    );
+    server.join().await;
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn stream_premature_eof_failure_does_not_count_dropped_tail_bytes() {
+    // Translate an OpenAI chat stream that reports `finish_reason` and then
+    // closes without `[DONE]`. The Messages encoder holds the closing pair
+    // until EOF finalization flushes it into the tail; classification is
+    // still PrematureEof, so the failure path drops those bytes. Bytes the
+    // client never received must not be recorded as emitted.
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    )
+    .as_bytes()
+    .to_vec();
+    let server = StreamingProvider::start(vec![SseScript::sse(body)]);
+    let fixture = build_fixture(
+        ClientSurface::Messages.protocol(),
+        &[ProviderSpec {
+            name: "account-a".to_owned(),
+            provider_id: "provider-a".to_owned(),
+            account_id: 1,
+            base_url: server.base_url(),
+            surfaces: vec![WireSurface::OpenaiChatCompletions],
+        }],
+        RetryPolicy::default(),
+        &StreamOptions::default(),
+    )
+    .await;
+    let proxy_id = "proxy-premature-eof-tail-bytes";
+    let mut execution = fixture
+        .coordinator
+        .execute(stream_request(ClientSurface::Messages, proxy_id))
+        .await
+        .expect("translated stream executes");
+    execution.mark_started();
+    let (chunks, error) = drain_stream(&mut execution).await;
+    assert_eq!(
+        error,
+        Some(StreamChunkError::PrematureEof),
+        "EOF without terminal evidence is premature"
+    );
+    let emitted: usize = chunks.iter().map(|chunk| chunk.len()).sum();
+    assert!(emitted > 0, "content was forwarded before EOF");
+    assert_eq!(
+        execution.client_bytes_emitted(),
+        emitted,
+        "dropped tail bytes are not counted as emitted"
+    );
+    let result = execution
+        .complete(DownstreamResult::Delivered)
+        .await
+        .expect("completion converges");
+    assert!(result.progress.completed);
+    let (status, _, _, _, bytes_emitted) = db_request_row(&fixture.database, proxy_id).await;
+    assert_eq!(status, "error");
+    assert_eq!(
+        bytes_emitted,
+        i64::try_from(emitted).expect("emitted bytes fit i64"),
+        "persisted bytes_emitted excludes the dropped tail"
     );
     server.join().await;
     fixture.database.close().await.expect("database closes");
@@ -1461,6 +1708,76 @@ async fn stream_client_cancellation_after_usage_still_bills_observed_tokens() {
         (input_tokens, output_tokens),
         (Some(10), Some(4)),
         "a cancel after observed usage still records the billed tokens"
+    );
+    let (_, terminal_attempts, active) = count_rows(&fixture.database).await;
+    assert_eq!(terminal_attempts, 1);
+    assert_eq!(active, 0);
+    stalled.join().await;
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn stream_client_cancellation_after_full_usage_records_every_observed_field() {
+    // The provider reports cache, reasoning, and reported counters, then stalls
+    // without a terminal. The cancel path must keep every observed usage fact,
+    // not only input/output tokens.
+    let stalled = StreamingProvider::start(vec![SseScript {
+        header_delay: Duration::ZERO,
+        extra_headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+        framing: Framing::Raw,
+        chunks: vec![(Duration::ZERO, usage_without_terminal_full())],
+        finish: Finish::HoldOpen(Duration::from_secs(30)),
+    }]);
+    let fixture = build_fixture(
+        "openai",
+        &[ProviderSpec {
+            name: "account-a".to_owned(),
+            provider_id: "provider-a".to_owned(),
+            account_id: 1,
+            base_url: stalled.base_url(),
+            surfaces: vec![WireSurface::OpenaiChatCompletions],
+        }],
+        RetryPolicy::default(),
+        &StreamOptions::default(),
+    )
+    .await;
+    let proxy_id = "proxy-cancel-after-full-usage";
+    let mut execution = fixture
+        .coordinator
+        .execute(stream_request(ClientSurface::ChatCompletions, proxy_id))
+        .await
+        .expect("stream executes");
+    execution.mark_started();
+    let forwarded = tokio::time::timeout(Duration::from_secs(5), execution.next_chunk())
+        .await
+        .expect("the first record arrives within the deadline")
+        .expect("the stream stays open until the client leaves")
+        .expect("the first record forwards cleanly");
+    assert!(!forwarded.is_empty(), "the first record reaches the client");
+    let result = execution
+        .complete(DownstreamResult::Cancelled)
+        .await
+        .expect("cancelled completion converges");
+    assert!(result.progress.completed);
+    let row = db_usage_row(&fixture.database, proxy_id).await;
+    assert_eq!(
+        row,
+        RequestUsageRow {
+            status: "cancelled".into(),
+            input_tokens: Some(70),
+            output_tokens: Some(40),
+            cache_read_tokens: Some(30),
+            cache_write_tokens: Some(5),
+            reasoning_tokens: Some(12),
+            cache_counter_status: "reported".into(),
+            cached_input_tokens: Some(35),
+            cache_read_input_tokens: Some(30),
+            cache_creation_input_tokens: None,
+            cache_write_input_tokens: Some(5),
+            input_tokens_reported: Some(100),
+            output_tokens_reported: Some(40),
+            total_tokens_reported: Some(140),
+        }
     );
     let (_, terminal_attempts, active) = count_rows(&fixture.database).await;
     assert_eq!(terminal_attempts, 1);
@@ -2048,6 +2365,110 @@ async fn stream_midstream_transport_error_never_retries() {
     fixture.database.close().await.expect("database closes");
 }
 
+#[tokio::test]
+async fn midstream_transport_terminal_survives_cancellation_during_durable_effects() {
+    let failing = StreamingProvider::start(vec![SseScript {
+        header_delay: Duration::ZERO,
+        extra_headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+        framing: Framing::Chunked,
+        chunks: vec![(
+            Duration::ZERO,
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".to_vec(),
+        )],
+        finish: Finish::Abort,
+    }]);
+    let fixture = build_fixture_with_durable_health(
+        "openai",
+        &[ProviderSpec {
+            name: "account-a".to_owned(),
+            provider_id: "provider-a".to_owned(),
+            account_id: 1,
+            base_url: failing.base_url(),
+            surfaces: vec![WireSurface::OpenaiChatCompletions],
+        }],
+        RetryPolicy::default(),
+        &StreamOptions::default(),
+    )
+    .await;
+    let proxy_id = "proxy-midstream-durable-cancel";
+    let mut execution = fixture
+        .coordinator
+        .execute(stream_request(ClientSurface::ChatCompletions, proxy_id))
+        .await
+        .expect("failing stream executes");
+    execution.mark_started();
+    let first = execution
+        .next_chunk()
+        .await
+        .expect("first chunk arrives")
+        .expect("first chunk decodes");
+    assert!(!first.is_empty());
+
+    let (holder, release) = hold_database_gate(&fixture.database).await;
+    let mut next = Box::pin(execution.next_chunk());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        loop {
+            match std::future::Future::poll(next.as_mut(), &mut context) {
+                std::task::Poll::Ready(result) => {
+                    panic!("next_chunk returned before its durable effect was held: {result:?}");
+                }
+                std::task::Poll::Pending => {
+                    if fixture
+                        .health
+                        .snapshot("account-a")
+                        .is_some_and(|snapshot| snapshot.health_state == "connection_failure")
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    })
+    .await
+    .expect("midstream failure applies its in-memory cooldown before the durable await");
+    let snapshot = fixture
+        .health
+        .snapshot("account-a")
+        .expect("account health is registered");
+    assert_eq!(snapshot.health_state, "connection_failure");
+    assert!(snapshot.consecutive_cooldowns >= 1);
+
+    drop(next);
+    release.send(()).expect("database gate holder is waiting");
+    holder.await.expect("database gate holder joins");
+
+    let result = execution
+        .complete(DownstreamResult::Cancelled)
+        .await
+        .expect("cancelled completion converges");
+    assert!(result.progress.completed);
+    settle(&fixture.database, &fixture.supervisor).await;
+
+    assert_eq!(
+        fixture
+            .coordinator
+            .diagnostic_count(OUTCOME_UPSTREAM_MIDSTREAM_ERROR),
+        1
+    );
+    assert_eq!(
+        fixture
+            .coordinator
+            .diagnostic_count(OUTCOME_CLIENT_CANCELLED),
+        0,
+        "a midstream transport terminal must survive cancellation during effects"
+    );
+    let (status, _, _, _, _) = db_request_row(&fixture.database, proxy_id).await;
+    assert_eq!(status, "error");
+    let (_, terminal_attempts, active) = count_rows(&fixture.database).await;
+    assert_eq!(terminal_attempts, 1);
+    assert_eq!(active, 0);
+    failing.join().await;
+    fixture.database.close().await.expect("database closes");
+}
+
 // ---------------------------------------------------------------------------
 // Pre-handoff error statuses: finite terminal, retry only before handoff
 // ---------------------------------------------------------------------------
@@ -2306,6 +2727,161 @@ async fn stream_cancellation_after_start_finalizes_cancelled() {
     let snapshot = fixture.estimator.snapshot(&["account-a".to_owned()]);
     assert_eq!(snapshot["account-a"].pending_requests, 0);
     assert_eq!(snapshot["account-a"].reserved_requests, 0);
+    server.join().await;
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn stream_cancellation_after_forwarded_terminal_preserves_completed_outcome() {
+    let server = StreamingProvider::start(vec![SseScript::sse(responses_completed_stream())]);
+    let fixture = build_fixture(
+        "openai",
+        &[ProviderSpec {
+            name: "account-a".to_owned(),
+            provider_id: "provider-a".to_owned(),
+            account_id: 1,
+            base_url: server.base_url(),
+            surfaces: vec![WireSurface::OpenaiResponses],
+        }],
+        RetryPolicy::default(),
+        &StreamOptions::default(),
+    )
+    .await;
+    let proxy_id = "proxy-cancel-after-forwarded-terminal";
+    let mut execution = fixture
+        .coordinator
+        .execute(stream_request(ClientSurface::Responses, proxy_id))
+        .await
+        .expect("stream executes");
+    execution.mark_started();
+    // The terminal event is forwarded in this first chunk, but ownership is
+    // normally stored on the next poll. Close immediately afterward, as a
+    // downstream that saw the provider terminal does.
+    let first = execution
+        .next_chunk()
+        .await
+        .expect("the terminal chunk arrives")
+        .expect("the terminal chunk decodes");
+    assert!(!first.is_empty());
+    assert_eq!(execution.phase(), StreamPhase::TerminalEvidence);
+    let result = execution
+        .complete(DownstreamResult::Cancelled)
+        .await
+        .expect("cancelled completion converges");
+    assert!(result.progress.completed);
+    assert_eq!(
+        fixture
+            .coordinator
+            .diagnostic_count(OUTCOME_CLIENT_CANCELLED),
+        0,
+        "the forwarded provider terminal is not rewritten as client cancellation"
+    );
+    assert_eq!(
+        fixture
+            .coordinator
+            .diagnostic_count(OUTCOME_COMPLETED_CANONICAL),
+        1
+    );
+    let (status, input, output, _, _) = db_request_row(&fixture.database, proxy_id).await;
+    assert_eq!(status, "completed");
+    assert_eq!((input, output), (Some(10), Some(4)));
+    let (_, terminal_attempts, active) = count_rows(&fixture.database).await;
+    assert_eq!(terminal_attempts, 1);
+    assert_eq!(active, 0);
+    assert_eq!(fixture.router.active_request_count("account-a"), 0);
+    server.join().await;
+    fixture.database.close().await.expect("database closes");
+}
+
+#[tokio::test]
+async fn forwarded_terminal_success_survives_cancellation_during_durable_success() {
+    let server = StreamingProvider::start(vec![SseScript::sse(responses_completed_stream())]);
+    let fixture = build_fixture_with_durable_health(
+        "openai",
+        &[ProviderSpec {
+            name: "account-a".to_owned(),
+            provider_id: "provider-a".to_owned(),
+            account_id: 1,
+            base_url: server.base_url(),
+            surfaces: vec![WireSurface::OpenaiResponses],
+        }],
+        RetryPolicy::default(),
+        &StreamOptions::default(),
+    )
+    .await;
+    let proxy_id = "proxy-forwarded-terminal-durable-cancel";
+    let mut execution = fixture
+        .coordinator
+        .execute(stream_request(ClientSurface::Responses, proxy_id))
+        .await
+        .expect("stream executes");
+    execution.mark_started();
+    let first = execution
+        .next_chunk()
+        .await
+        .expect("the terminal chunk arrives")
+        .expect("the terminal chunk decodes");
+    assert!(!first.is_empty());
+    assert_eq!(execution.phase(), StreamPhase::TerminalEvidence);
+
+    // A live model disable proves the synchronous in-memory success ran
+    // before the durable clear is allowed to proceed.
+    fixture.health.disable_model("account-a", MODEL, Some(30.0));
+    let (holder, release) = hold_database_gate(&fixture.database).await;
+    let mut completion = Box::pin(execution.complete(DownstreamResult::Cancelled));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        loop {
+            match std::future::Future::poll(completion.as_mut(), &mut context) {
+                std::task::Poll::Ready(result) => {
+                    panic!("complete returned before its durable success was held: {result:?}");
+                }
+                std::task::Poll::Pending => {
+                    let snapshot = fixture
+                        .health
+                        .snapshot("account-a")
+                        .expect("account health is registered");
+                    if !snapshot.disabled_models.contains_key(MODEL) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    })
+    .await
+    .expect("forwarded success clears in-memory health before the durable await");
+    let snapshot = fixture
+        .health
+        .snapshot("account-a")
+        .expect("account health is registered");
+    assert!(!snapshot.disabled_models.contains_key(MODEL));
+
+    drop(completion);
+    release.send(()).expect("database gate holder is waiting");
+    holder.await.expect("database gate holder joins");
+    settle(&fixture.database, &fixture.supervisor).await;
+
+    assert_eq!(
+        fixture
+            .coordinator
+            .diagnostic_count(OUTCOME_COMPLETED_CANONICAL),
+        1
+    );
+    assert_eq!(
+        fixture
+            .coordinator
+            .diagnostic_count(OUTCOME_CLIENT_CANCELLED),
+        0,
+        "a forwarded provider success must survive cancellation during durable success"
+    );
+    let (status, input, output, _, _) = db_request_row(&fixture.database, proxy_id).await;
+    assert_eq!(status, "completed");
+    assert_eq!((input, output), (Some(10), Some(4)));
+    let (_, terminal_attempts, active) = count_rows(&fixture.database).await;
+    assert_eq!(terminal_attempts, 1);
+    assert_eq!(active, 0);
     server.join().await;
     fixture.database.close().await.expect("database closes");
 }

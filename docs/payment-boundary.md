@@ -36,9 +36,11 @@ of exactly two doors:
 
 Nothing else credits. A top-up request that EggPool sends to the operator is an
 outbound ask; its delivery is not a credit. Settlement debits, period expiry,
-refunds, chargebacks, and adjustments are the only other posting kinds, and
-every posting is idempotent on `(source kind, source id, bucket, kind)` so a
-replayed confirmation posts nothing.
+refunds, chargebacks, and adjustments are the only other posting kinds. Replay
+identity is scoped by account and purpose: the same operator reference used by
+two accounts is independent, and a top-up and a plan grant remain distinct
+purposes within one account. Ledger postings are idempotent on account, source,
+bucket, and kind, so a replay in the same account and purpose posts nothing.
 
 ## Member spend order
 
@@ -63,6 +65,12 @@ before expiry keeps its order through settlement. Settlement applies the order
 snapshotted with the request's funding split. See the
 [Billing settlement deep dive](../architecture/deep-dive-billing.md) for ledger
 allocation and settlement mechanics.
+
+A request's reservation split can settle while it is still active. A
+missing/unknown, released, or settled split is not settled and writes no ledger
+usage posting. The admission TTL only stops an expired active split from holding
+funds at admission; settlement or recovery arriving after that still debits the
+request's usage and marks the split settled.
 
 ## Configuration
 
@@ -122,10 +130,10 @@ every refusal names a category without echoing a field.
 
 | Field | Rule |
 |---|---|
-| `reference` | The operator's own payment reference. It is the idempotency key: the same reference with the same amount is a successful no-op, and the same reference with any other amount is a `409` that posts nothing. |
+| `reference` | The operator's own payment reference, scoped by `account_id` and `purpose`: the same reference and amount in that scope is a successful no-op, and the same reference with another amount in that scope is a `409` that posts nothing. The same reference on another account or for another purpose is independent. |
 | `account_id` | An existing opaque account id. An unknown account is refused; nothing is created. |
 | `amount_microdollars` | Positive whole dollars, at most `max_amount_microdollars`. |
-| `purpose` | `topup` credits the prepaid bucket. `plan` opens a plan period and requires `plan_id` plus the period the rail reports. |
+| `purpose` | `topup` credits the prepaid bucket. `plan` opens a plan period and requires `plan_id` plus the period the rail reports. These are distinct replay purposes within an account. |
 | `plan_id`, `period_start`, `period_end` | Required for `plan`, absent for `topup`. The period comes from the rail, never from a local calendar assumption. |
 
 | Answer | Meaning |
@@ -178,9 +186,10 @@ threshold, one row is written to `billing_topup_requests` keyed by the posting
 that crossed it, so one crossing enqueues exactly once and a retry cannot
 enqueue a second. The request is delivered to `topup_url` as a signed body over
 the same single outbound transport owner the settlement delivery uses, with a
-10 second timeout, at most 16 rows per pass, and a 60 second pass deadline. It
-reuses the settlement delivery retry policy: capped backoff from 30 seconds to
-24 hours, at most 10 attempts, then `failed`. A terminal failure, or an
+10 second timeout, 16-row due pages drained with at most 4 concurrent sends and
+at most 8 pages within its bounded duty share. It reuses the settlement delivery
+retry policy: capped backoff from 30 seconds to 24 hours, at most 10 attempts,
+then `failed`. A terminal failure, or an
 exhausted retry budget, **disables auto top-up for that account** rather than
 asking again, and `/admin/billing` shows the pending and failed rows with a
 re-enable action.
@@ -238,6 +247,82 @@ It cannot read the operator's ledger, and it does not pretend to.
 | Accounting disabled | No balance is read at admission, no `402` is reachable, no ledger row is written, and the member panel renders nothing. |
 | A malformed optional URL | Config load fails closed with a diagnostic naming the leaf and never the value. |
 | Operator unreachable | The request path is unaffected. Top-up requests stay pending and are retried on the lease; nothing blocks a member request. |
+
+## Operator qualification procedure
+
+This procedure records the external live evidence without turning the operator
+service into a repository dependency. **The live run is external and has not
+been performed by the repository tests or by this guide.** It remains the closure
+condition of `public-deployment` M010; `public-production` M011 records the
+repository-side route evidence and this reproducible procedure.
+
+The operator needs the shipped release binary, a disposable public instance with
+`[billing].allowance_accounting = true`, a configured `[payments]` section,
+and a synthetic test account and plan. Supply the signing key and grant token
+through their named environment variables, never on a command line, in a report,
+or in a configuration file committed to source control. Record the shipped
+agreement and EggPool version, the test window in UTC, and the command line with
+secret values omitted.
+
+### Procedure
+
+1. **Checkout acceptance and expiry.** Open a member plan or top-up checkout,
+   verify that a fresh signed link is accepted by the operator's service, and
+   verify that a tampered amount, a foreign account, and an expired link are
+   rejected. Record only the observed status or category and whether the browser
+   left EggPool for the operator's page. Record that EggPool held no payment
+   instrument, card datum, or processor credential.
+2. **Authenticated credit confirmation.** Send one valid `POST /payments/credit`
+   with the configured bearer credential and a synthetic payment reference.
+   Record the response status and category, the before and after prepaid balance,
+   and the posting, plan-period, and audit counts. Assert exactly one posting
+   and one audit row and no plan period for a `topup`. Replay the exact same
+   reference and amount and record the success status and unchanged counts and
+   balance. Send the same reference with a different amount and record `409`
+   with no posting, period, audit, or balance change.
+3. **Consented top-up ask and confirmation.** With current recorded consent,
+   set or cross the configured auto top-up threshold and observe one outbound
+   top-up ask. Record the ask count, the pending request state, and that the ask
+   credited nothing. Confirm a later authenticated payment for that ask and
+   record that exactly one posting and one audit row resulted. Record the consent
+   terms version and whether consent was current; never record the consent text
+   or a credential.
+4. **Reconciliation observations.** Read the operator-visible balance, posting
+   history, pending or failed top-up rows, and the settlement/ledger surfaces
+   available on this instance. Record the counts and sanitized state categories,
+   then compare them with the operator's own ledger. Record any difference as a
+   sanitized category; do not copy raw rows, raw errors, or customer data.
+5. **Sanitization review.** Before publishing the record, remove or replace every
+   credential, signing key, grant token, live URL or endpoint, and every
+   customer-identifying value. Keep only the observed status or category,
+   sanitized timestamps, bounded counts, and synthetic labels. If any secret,
+   endpoint, prompt, request or response body, or customer datum remains, stop
+   and do not publish the record.
+
+### Evidence template
+
+Use one row per scenario and keep the record bounded and sanitized.
+
+| Field | Entry |
+|---|---|
+| Operator/service version (if disclosed) | `<safe version or omitted>` |
+| Date and time (UTC) | `<ISO-8601 timestamp>` |
+| Scenario | `checkout-accept`, `checkout-expire`, `credit-confirm`, `credit-replay`, `credit-conflict`, `topup-ask`, `topup-confirm`, or `reconcile` |
+| Observed status or category | `<HTTP status or category-only label>` |
+| Expected result | `<one sentence>` |
+| Actual result | `<one sentence, category-only>` |
+| Posting count | `<before> -> <after>` |
+| Plan-period count | `<before> -> <after>` |
+| Audit count | `<before> -> <after>` |
+| Prepaid balance before/after (microdollars) | `<before> -> <after> or omitted>` |
+| Consent state (when applicable) | `<current/absent/version label>` |
+| Ask credited anything? | `yes/no/not applicable` |
+| Sanitized note | `<bounded note with no secret, endpoint, or customer datum>` |
+
+The record may state that a scenario was refused, replayed, or applied and may
+give bounded counts. It must not contain a grant token, signing key, checkout or
+top-up URL, email address, account username, IP address, prompt, request body,
+response body, raw database error, or provider payload.
 
 ## What the operator owns
 

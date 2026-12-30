@@ -657,7 +657,7 @@ fn every_public_site_leaf_is_restart_required() {
         disposition_for("registration.invitations_enabled"),
         ReloadDisposition::RestartRequired
     );
-    assert_eq!(field_dispositions().len(), 199);
+    assert_eq!(field_dispositions().len(), 203);
     assert_eq!(
         disposition_for("public_stats.model_authors"),
         ReloadDisposition::Live
@@ -2573,6 +2573,83 @@ async fn a_site_state_edit_changes_the_validator_on_the_next_request() {
         status, 200,
         "a stored copy that holds the old validator is not reused"
     );
+}
+
+#[tokio::test]
+async fn an_operator_asset_change_changes_the_shell_validator() {
+    let (directory, database) = database().await;
+    let assets = directory.path().join("assets");
+    let empty_assets = directory.path().join("empty-assets");
+    fs::create_dir_all(&assets).expect("asset directory");
+    fs::create_dir_all(&empty_assets).expect("empty asset directory");
+    fs::write(
+        assets.join("logo.svg"),
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"1\"/></svg>",
+    )
+    .expect("logo written");
+    fs::write(assets.join("favicon.png"), b"\x89PNG\r\n\x1a\nfirst-icon").expect("favicon written");
+    let mut config = public_config();
+    config.public_site.assets_dir = Some(assets.to_string_lossy().into_owned());
+    let branding =
+        public_site::resolve(&config, DeploymentProfile::PublicInvited).expect("branding resolves");
+    let logo_digest = branding.logo.as_ref().expect("logo applied").digest.clone();
+    let favicon_digest = branding
+        .favicon
+        .as_ref()
+        .expect("favicon applied")
+        .digest
+        .clone();
+    let first_app = build_router(app_state(config.clone(), database.clone()).await);
+    let (status, headers, body) = get(&first_app, "/site").await;
+    assert_eq!(status, 200, "{body}");
+    let first = validator_of(&headers);
+    assert!(
+        body.contains(&format!("/site/static/logo/{logo_digest}")),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!("/site/static/favicon/{favicon_digest}")),
+        "{body}"
+    );
+
+    fs::write(
+        assets.join("logo.svg"),
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"2\"/></svg>",
+    )
+    .expect("logo replaced");
+    fs::write(assets.join("favicon.png"), b"\x89PNG\r\n\x1a\nsecond-icon")
+        .expect("favicon replaced");
+    let second_app = build_router(app_state(config, database.clone()).await);
+    let (status, headers, body) = get(&second_app, "/site").await;
+    assert_eq!(status, 200, "{body}");
+    let second = validator_of(&headers);
+    assert_ne!(
+        first, second,
+        "an operator asset change changes the shell validator"
+    );
+    assert!(
+        !body.contains(&format!("/site/static/logo/{logo_digest}")),
+        "{body}"
+    );
+    let (status, _headers, _body) = send_with_validator(&second_app, "/site", &first).await;
+    assert_eq!(
+        status, 200,
+        "an old validator is not reused after an asset change"
+    );
+
+    let mut absent_config = public_config();
+    absent_config.public_site.assets_dir = Some(empty_assets.to_string_lossy().into_owned());
+    let absent_app = build_router(app_state(absent_config, database).await);
+    let (status, headers, body) = get(&absent_app, "/site").await;
+    assert_eq!(status, 200, "{body}");
+    assert_ne!(
+        second,
+        validator_of(&headers),
+        "removing operator assets changes the shell validator"
+    );
+    assert!(body.contains("/site/static/favicon/brand"), "{body}");
+    let (status, _headers, _body) = send_with_validator(&absent_app, "/site", &second).await;
+    assert_eq!(status, 200);
 }
 
 #[tokio::test]

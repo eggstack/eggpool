@@ -7,6 +7,7 @@
 
 use std::{
     collections::BTreeMap,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -129,14 +130,31 @@ impl ProviderClientPool {
     /// Construction is all-or-nothing: if a later provider or account fails,
     /// the partially built local pool is dropped before the error returns.
     pub fn from_config(config: &Config) -> Result<Self, ProviderClientPoolError> {
+        Self::from_config_near(config, None)
+    }
+
+    /// Build the provider/account topology, resolving environment-backed proxy
+    /// references from the process environment and the config-adjacent env
+    /// file.
+    pub fn from_config_near(
+        config: &Config,
+        config_path: Option<&Path>,
+    ) -> Result<Self, ProviderClientPoolError> {
         let mut topology = ClientTopology::default();
         for (provider_id, provider) in &config.providers {
-            let provider_config = ProviderHttpConfig::try_from(provider).map_err(|kind| {
+            let mut provider_config = ProviderHttpConfig::try_from(provider).map_err(|kind| {
                 ProviderClientPoolError::ProviderTransport {
                     provider_id: provider_id.clone(),
                     kind,
                 }
             })?;
+            // The provider-bound ceiling tracks the live server request
+            // limit so any body admission accepted can be adapted and sent;
+            // it is never below the transport default.
+            provider_config.max_request_body_bytes =
+                crate::request::limits::provider_request_body_limit(
+                    config.server.max_request_body_bytes,
+                );
             let direct_client =
                 ProviderHttpClient::new(provider_config.clone()).map_err(|kind| {
                     ProviderClientPoolError::ProviderTransport {
@@ -147,15 +165,14 @@ impl ProviderClientPool {
             topology.clients.insert(provider_id.clone(), direct_client);
 
             for account in &provider.accounts {
-                let proxy_url =
-                    config
-                        .resolve_account_proxy_url(account)
-                        .map_err(|_error: ConfigError| {
-                            ProviderClientPoolError::ProxyResolution {
-                                provider_id: provider_id.clone(),
-                                account_name: account.name.clone(),
-                            }
-                        })?;
+                let proxy_url = config
+                    .resolve_account_proxy_url_near(account, config_path)
+                    .map_err(
+                        |_error: ConfigError| ProviderClientPoolError::ProxyResolution {
+                            provider_id: provider_id.clone(),
+                            account_name: account.name.clone(),
+                        },
+                    )?;
                 let Some(proxy_url) = proxy_url else {
                     continue;
                 };
@@ -284,5 +301,43 @@ impl ProviderClientPool {
 
     pub fn close_count(&self) -> usize {
         self.inner.close_count.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AccountConfig, ProviderConfig};
+
+    #[test]
+    fn from_config_near_builds_proxy_clients_from_the_adjacent_env_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let config_path = root.join("config.toml");
+        let env_name = format!("EGGPOOL_CYCLE17_POOL_PROXY_{}", std::process::id());
+        std::fs::write(
+            root.join(".env"),
+            format!("{env_name}=http://proxy.example:8080\n"),
+        )
+        .expect("env file writes");
+        let mut config = Config::default();
+        config.providers.insert(
+            "alpha".to_owned(),
+            ProviderConfig {
+                id: "alpha".to_owned(),
+                base_url: "http://alpha.example".to_owned(),
+                accounts: vec![AccountConfig {
+                    name: "proxied".to_owned(),
+                    proxy_url_env: Some(env_name),
+                    ..AccountConfig::default()
+                }],
+                ..ProviderConfig::default()
+            },
+        );
+
+        let pool = ProviderClientPool::from_config_near(&config, Some(&config_path))
+            .expect("proxy resolves from the env file");
+        assert_eq!(pool.snapshot().account_client_count, 1);
+        assert!(ProviderClientPool::from_config(&config).is_err());
     }
 }

@@ -8,7 +8,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::Poll,
 };
 
@@ -18,7 +21,9 @@ use eggpool::{
     Config,
     accounts::{AccountRegistry, CredentialStore},
     catalog::{ModelCatalogCache, ModelInput, ProtocolResolutionStatus},
-    config::{AccountConfig, ProviderAuthConfig, ProviderConfig},
+    config::{
+        AccountConfig, ModelRouteConfig, ModelRouterConfig, ProviderAuthConfig, ProviderConfig,
+    },
     coordinator::{
         AttemptBuilder, DurableFinalizer, FinalizationSupervisor, FiniteCoordinator,
         InferenceState, PublicationService, RetryPolicy, StreamingCoordinator, WireResolver,
@@ -28,7 +33,7 @@ use eggpool::{
     health::HealthManager,
     identity,
     model_policy::{ModelPolicyService, ProfileRateTier},
-    model_router::{ModelRouterAffinity, ModelRouterRegistry},
+    model_router::ModelRouterAffinity,
     providers::ProviderClientPool,
     quota::{AccountQuota, QuotaEstimator},
     routing::{EligibilityPolicy, RoutingRouter},
@@ -39,6 +44,11 @@ use eggpool::{
 };
 use http::{Request, StatusCode, header};
 use serde_json::json;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    task::JoinHandle,
+};
 use tower::ServiceExt;
 
 const ADMIN_ID: &str = "fused-admin";
@@ -66,6 +76,26 @@ async fn fixture_with_rates(
     per_principal_rate: Option<u32>,
     global_rate: Option<u32>,
 ) -> Fixture {
+    fixture_with_setup(
+        access_state,
+        per_principal_rate,
+        global_rate,
+        "http://127.0.0.1:1/v1",
+        &[MODEL_ID],
+        BTreeMap::new(),
+    )
+    .await
+}
+
+async fn fixture_with_setup(
+    access_state: &str,
+    per_principal_rate: Option<u32>,
+    global_rate: Option<u32>,
+    provider_base_url: &str,
+    models: &[&str],
+    model_routers: BTreeMap<String, ModelRouterConfig>,
+) -> Fixture {
+    let fixture_models: Vec<String> = models.iter().map(|model| (*model).to_owned()).collect();
     let database = Database::open(DatabaseConfig::default())
         .await
         .expect("database opens");
@@ -74,6 +104,7 @@ async fn fixture_with_rates(
         .await
         .expect("database migrates");
     let access_state_value = access_state.to_owned();
+    let database_models = fixture_models.clone();
     database
         .call(move |connection| {
             connection.execute(
@@ -96,11 +127,13 @@ async fn fixture_with_rates(
                  VALUES (1, ?1, 'UNUSED', 1, ?2)",
                 (ACCOUNT_NAME, PROVIDER_ID),
             )?;
-            connection.execute(
-                "INSERT INTO models (model_id, protocol, provider_id, resolution_status) \
-                 VALUES (?1, 'openai', ?2, 'resolved')",
-                (MODEL_ID, PROVIDER_ID),
-            )?;
+            for model_id in &database_models {
+                connection.execute(
+                    "INSERT INTO models (model_id, protocol, provider_id, resolution_status) \
+                     VALUES (?1, 'openai', ?2, 'resolved')",
+                    (model_id, PROVIDER_ID),
+                )?;
+            }
             Ok(())
         })
         .await
@@ -131,9 +164,10 @@ async fn fixture_with_rates(
     let mut config = Config::default();
     config.admission_fairness.requests_per_minute_per_principal = per_principal_rate;
     config.admission_fairness.global_requests_per_minute = global_rate;
+    config.model_routers = model_routers;
     let mut provider = ProviderConfig {
         id: PROVIDER_ID.to_owned(),
-        base_url: "http://127.0.0.1:1/v1".to_owned(),
+        base_url: provider_base_url.to_owned(),
         protocols: vec!["openai".to_owned()],
         auth: ProviderAuthConfig {
             mode: "none".to_owned(),
@@ -162,13 +196,19 @@ async fn fixture_with_rates(
         .expect("account registry builds");
     let mut catalog = ModelCatalogCache::default();
     catalog.set_account_provider(ACCOUNT_NAME, PROVIDER_ID);
-    let mut model = ModelInput::new(MODEL_ID);
-    model.protocol = Some("openai".to_owned());
-    model.protocol_source = Some("fixture".to_owned());
-    model.resolution_status = ProtocolResolutionStatus::Resolved;
+    let inputs: Vec<ModelInput> = fixture_models
+        .iter()
+        .map(|model_id| {
+            let mut model = ModelInput::new(model_id.clone());
+            model.protocol = Some("openai".to_owned());
+            model.protocol_source = Some("fixture".to_owned());
+            model.resolution_status = ProtocolResolutionStatus::Resolved;
+            model
+        })
+        .collect();
     catalog
-        .update_from_account(ACCOUNT_NAME, PROVIDER_ID, &[model], true, true)
-        .expect("catalog model is seeded");
+        .update_from_account(ACCOUNT_NAME, PROVIDER_ID, &inputs, true, true)
+        .expect("catalog models are seeded");
     let health = HealthManager::new();
     for account in registry.all() {
         health.register_account(account.account_id, &account.account_name);
@@ -214,7 +254,9 @@ async fn fixture_with_rates(
         RetryPolicy::default(),
     );
     let known_providers = BTreeSet::from([PROVIDER_ID.to_owned()]);
-    let model_router = ModelRouterRegistry::empty();
+    let model_router = config
+        .compile_model_router_registry()
+        .expect("model router registry builds");
     let inference = InferenceState::from_parts_with_model_policy(
         finite,
         streaming,
@@ -260,7 +302,7 @@ fn openai_chat_profile() -> ConfiguredWireProfile {
     }
 }
 
-fn inference_request(token: &str) -> Request<Body> {
+fn inference_request_for(token: &str, model: &str) -> Request<Body> {
     Request::builder()
         .method("POST")
         .uri("/v1/chat/completions")
@@ -268,13 +310,26 @@ fn inference_request(token: &str) -> Request<Body> {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(Bytes::from(
             json!({
-                "model": MODEL_ID,
+                "model": model,
                 "messages": [{"role": "user", "content": "a request"}],
                 "max_tokens": 8
             })
             .to_string(),
         )))
         .expect("inference request builds")
+}
+
+fn inference_request(token: &str) -> Request<Body> {
+    inference_request_for(token, MODEL_ID)
+}
+
+fn models_request(token: &str) -> Request<Body> {
+    Request::builder()
+        .method("GET")
+        .uri("/v1/models")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .expect("models request builds")
 }
 
 fn inference_request_without_credential() -> Request<Body> {
@@ -960,4 +1015,505 @@ async fn a_member_without_a_policy_profile_keeps_its_own_status_and_body() {
         "the model refusal keeps the endpoint's own body"
     );
     fixture.database.close().await.expect("database closes");
+}
+
+struct Upstream {
+    base_url: String,
+    requests: Arc<AtomicUsize>,
+    models: Arc<Mutex<Vec<String>>>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Upstream {
+    async fn start() -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("fixture upstream binds");
+        let address = listener.local_addr().expect("fixture upstream address");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        let models = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&models);
+        let (shutdown, mut stop) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = &mut stop => break,
+                    accepted = listener.accept() => accepted,
+                };
+                let Ok((mut stream, _)) = accepted else {
+                    break;
+                };
+                let counter = Arc::clone(&counter);
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buffer = [0_u8; 2048];
+                    let header_end = loop {
+                        if let Some(index) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break index + 4;
+                        }
+                        let Ok(read) = stream.read(&mut buffer).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buffer[..read]);
+                    };
+                    let head = String::from_utf8_lossy(&request[..header_end]);
+                    let content_length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while request.len() < header_end + content_length {
+                        let Ok(read) = stream.read(&mut buffer).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buffer[..read]);
+                    }
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let requested_model =
+                        serde_json::from_slice::<serde_json::Value>(&request[header_end..])
+                            .ok()
+                            .and_then(|body| {
+                                body.get("model")
+                                    .and_then(|model| model.as_str())
+                                    .map(str::to_owned)
+                            })
+                            .unwrap_or_else(|| MODEL_ID.to_owned());
+                    recorded
+                        .lock()
+                        .expect("upstream model log is not poisoned")
+                        .push(requested_model.clone());
+                    let body = serde_json::to_vec(&json!({
+                        "id": "chatcmpl-fused",
+                        "object": "chat.completion",
+                        "model": requested_model,
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "0"},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                    }))
+                    .expect("fixture response serializes");
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                });
+            }
+        });
+        Self {
+            base_url: format!("http://{address}/v1"),
+            requests,
+            models,
+            shutdown: Some(shutdown),
+            task: Some(task),
+        }
+    }
+
+    fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn count(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+
+    fn recorded_models(&self) -> Vec<String> {
+        self.models
+            .lock()
+            .expect("upstream model log is not poisoned")
+            .clone()
+    }
+
+    async fn stop(mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+async fn restrict_member(fixture: &Fixture, profile_id: &str, allow: &[&str], deny: &[&str]) {
+    fixture
+        .policy
+        .create_profile(
+            profile_id,
+            "Resolution probe profile",
+            "deny",
+            ProfileRateTier::default(),
+            ADMIN_ID,
+        )
+        .await
+        .expect("probe profile created");
+    for model in allow {
+        fixture
+            .policy
+            .set_profile_rule(profile_id, model, "allow", ADMIN_ID)
+            .await
+            .expect("allow rule saved");
+    }
+    for model in deny {
+        fixture
+            .policy
+            .set_profile_rule(profile_id, model, "deny", ADMIN_ID)
+            .await
+            .expect("deny rule saved");
+    }
+    fixture
+        .policy
+        .assign_profile(MEMBER_ID, profile_id, ADMIN_ID)
+        .await
+        .expect("probe profile assigned");
+}
+
+fn single_route_router(
+    selector_model: &str,
+    route_model: &str,
+) -> BTreeMap<String, ModelRouterConfig> {
+    BTreeMap::from([(
+        "virtual-route".to_owned(),
+        ModelRouterConfig {
+            selector_model: selector_model.to_owned(),
+            default_model: route_model.to_owned(),
+            routes: BTreeMap::from([(
+                "default".to_owned(),
+                ModelRouteConfig {
+                    model: route_model.to_owned(),
+                    description: "default route".to_owned(),
+                },
+            )]),
+            sticky: false,
+            affinity_ttl_s: 60.0,
+            selector_timeout_s: 2.0,
+            max_input_bytes: 2048,
+            repair_attempts: 0,
+        },
+    )])
+}
+
+#[tokio::test]
+async fn catalog_ids_ending_in_a_provider_name_use_exact_id_policy_rules() {
+    let upstream = Upstream::start().await;
+    let exact = "vendor/fused-provider";
+    let fixture = fixture_with_setup(
+        "managed",
+        None,
+        None,
+        upstream.base_url(),
+        &[MODEL_ID, exact],
+        BTreeMap::new(),
+    )
+    .await;
+    restrict_member(&fixture, "slash-profile", &["vendor", MODEL_ID], &[]).await;
+
+    let listed = fixture
+        .app
+        .clone()
+        .oneshot(models_request(&fixture.member_token))
+        .await
+        .expect("models request completes");
+    assert_eq!(listed.status(), StatusCode::OK);
+    let body = json_body(listed).await;
+    let ids: Vec<&str> = body["data"]
+        .as_array()
+        .expect("model data array")
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    assert!(
+        !ids.contains(&exact),
+        "a bare vendor rule must not authorize the exact catalog id: {ids:?}"
+    );
+    assert!(
+        ids.contains(&MODEL_ID),
+        "the unqualified model remains allowed: {ids:?}"
+    );
+
+    let denied = fixture
+        .app
+        .clone()
+        .oneshot(inference_request_for(&fixture.member_token, exact))
+        .await
+        .expect("admission request completes");
+    assert_eq!(
+        denied.status(),
+        StatusCode::FORBIDDEN,
+        "admission agrees with discovery on exact-id policy"
+    );
+    assert_eq!(upstream.count(), 0);
+    fixture.database.close().await.expect("database closes");
+    upstream.stop().await;
+}
+
+#[tokio::test]
+async fn exact_catalog_id_policy_allow_survives_a_bare_instance_denial() {
+    let upstream = Upstream::start().await;
+    let exact = "vendor/fused-provider";
+    let fixture = fixture_with_setup(
+        "managed",
+        None,
+        None,
+        upstream.base_url(),
+        &[MODEL_ID, exact],
+        BTreeMap::new(),
+    )
+    .await;
+    restrict_member(&fixture, "exact-profile", &[exact], &[]).await;
+    fixture
+        .policy
+        .set_instance_denial("vendor", ADMIN_ID, true)
+        .await
+        .expect("instance denial written");
+
+    let listed = fixture
+        .app
+        .clone()
+        .oneshot(models_request(&fixture.member_token))
+        .await
+        .expect("models request completes");
+    assert_eq!(listed.status(), StatusCode::OK);
+    let body = json_body(listed).await;
+    let ids: Vec<&str> = body["data"]
+        .as_array()
+        .expect("model data array")
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    assert!(
+        ids.contains(&exact),
+        "the exact allow survives a denial on the bare vendor name: {ids:?}"
+    );
+
+    let allowed = fixture
+        .app
+        .clone()
+        .oneshot(inference_request_for(&fixture.member_token, exact))
+        .await
+        .expect("admission request completes");
+    assert_eq!(
+        allowed.status(),
+        StatusCode::OK,
+        "admission allows the exact catalog id"
+    );
+    assert_eq!(upstream.count(), 1);
+    fixture.database.close().await.expect("database closes");
+    upstream.stop().await;
+}
+
+/// Run a virtual-route fixture on a dedicated larger stack.
+///
+/// Resolving a virtual alias nests a full selector dispatch inside the outer
+/// inference pipeline, and an unoptimized build's poll frames exceed the
+/// default test thread stack.
+fn with_virtual_stack<F>(future: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let outcome = std::thread::Builder::new()
+        .name("virtual-route-policy".to_owned())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("virtual-route runtime builds")
+                .block_on(future);
+        })
+        .expect("virtual-route test thread spawns")
+        .join();
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[test]
+fn virtual_route_policy_checks_the_qualified_route_target() {
+    with_virtual_stack(async {
+        let upstream = Upstream::start().await;
+        let route_model = "fused-model/fused-provider";
+        let fixture = fixture_with_setup(
+            "managed",
+            None,
+            None,
+            upstream.base_url(),
+            &[MODEL_ID],
+            single_route_router(MODEL_ID, route_model),
+        )
+        .await;
+        fixture
+            .policy
+            .set_profile_rule(PROFILE_ID, route_model, "deny", ADMIN_ID)
+            .await
+            .expect("qualified target denial saves");
+
+        let denied = fixture
+            .app
+            .clone()
+            .oneshot(inference_request_for(
+                &fixture.member_token,
+                "virtual-route",
+            ))
+            .await
+            .expect("virtual request completes");
+        assert_eq!(
+            denied.status(),
+            StatusCode::FORBIDDEN,
+            "the qualified route denial applies after virtual resolution"
+        );
+        assert!(
+            upstream.count() <= 1,
+            "the concrete route target is not dispatched after denial"
+        );
+        fixture.database.close().await.expect("database closes");
+        upstream.stop().await;
+    });
+}
+
+#[test]
+fn virtual_route_policy_accepts_a_qualified_only_target_allowance() {
+    with_virtual_stack(async {
+        let upstream = Upstream::start().await;
+        let route_model = "fused-model/fused-provider";
+        let fixture = fixture_with_setup(
+            "managed",
+            None,
+            None,
+            upstream.base_url(),
+            &[MODEL_ID, "selector-model"],
+            single_route_router("selector-model", route_model),
+        )
+        .await;
+        restrict_member(
+            &fixture,
+            "virtual-profile",
+            &["virtual-route", "selector-model", route_model],
+            &[],
+        )
+        .await;
+
+        let allowed = fixture
+            .app
+            .clone()
+            .oneshot(inference_request_for(
+                &fixture.member_token,
+                "virtual-route",
+            ))
+            .await
+            .expect("virtual request completes");
+        assert_eq!(
+            allowed.status(),
+            StatusCode::OK,
+            "a rule allowing only the qualified route target admits the route"
+        );
+        assert!(upstream.count() >= 1);
+        fixture.database.close().await.expect("database closes");
+        upstream.stop().await;
+    });
+}
+
+#[test]
+fn virtual_route_selector_keeps_an_exact_catalog_id_ending_in_a_provider_name() {
+    with_virtual_stack(async {
+        let upstream = Upstream::start().await;
+        let selector = "selector-model/fused-provider";
+        let fixture = fixture_with_setup(
+            "managed",
+            None,
+            None,
+            upstream.base_url(),
+            &[MODEL_ID, "selector-model", selector],
+            single_route_router(selector, MODEL_ID),
+        )
+        .await;
+        restrict_member(
+            &fixture,
+            "selector-exact-profile",
+            &["virtual-route", selector, MODEL_ID],
+            &[],
+        )
+        .await;
+
+        let response = fixture
+            .app
+            .clone()
+            .oneshot(inference_request_for(
+                &fixture.member_token,
+                "virtual-route",
+            ))
+            .await
+            .expect("virtual request completes");
+        assert_eq!(response.status(), StatusCode::OK);
+        let models = upstream.recorded_models();
+        assert_eq!(
+            models.first().map(String::as_str),
+            Some(selector),
+            "the selector dispatch keeps the exact catalog id: {models:?}"
+        );
+        fixture.database.close().await.expect("database closes");
+        upstream.stop().await;
+    });
+}
+
+#[test]
+fn virtual_route_selector_policy_disable_uses_the_exact_catalog_pair() {
+    with_virtual_stack(async {
+        let upstream = Upstream::start().await;
+        let selector = "selector-model/fused-provider";
+        let fixture = fixture_with_setup(
+            "managed",
+            None,
+            None,
+            upstream.base_url(),
+            &[MODEL_ID, "selector-model", selector],
+            single_route_router(selector, MODEL_ID),
+        )
+        .await;
+        restrict_member(
+            &fixture,
+            "selector-policy-profile",
+            &["virtual-route", selector, MODEL_ID],
+            &[],
+        )
+        .await;
+        RoutingPolicyService::new(fixture.database.clone())
+            .set_model_policy(PROVIDER_ID, selector, false, ADMIN_ID)
+            .await
+            .expect("exact selector pair disable saves");
+
+        let response = fixture
+            .app
+            .clone()
+            .oneshot(inference_request_for(
+                &fixture.member_token,
+                "virtual-route",
+            ))
+            .await
+            .expect("virtual request completes");
+        assert_eq!(response.status(), StatusCode::OK);
+        let models = upstream.recorded_models();
+        assert!(
+            !models.iter().any(|model| model == "selector-model"),
+            "the disabled exact pair must not dispatch the bare model: {models:?}"
+        );
+        fixture.database.close().await.expect("database closes");
+        upstream.stop().await;
+    });
 }

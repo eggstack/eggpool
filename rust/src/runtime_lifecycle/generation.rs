@@ -1,4 +1,5 @@
 use std::{
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -75,6 +76,10 @@ pub struct RuntimeGeneration {
     public_site: Arc<crate::public_site::PublicSiteBranding>,
     billing_delivery: Option<crate::billing::delivery::BillingDeliveryClient>,
     content_digest: String,
+    /// The configuration path this generation was built from, retained so
+    /// leased duties and status projections resolve environment-backed secrets
+    /// from the same adjacent env file the candidate validation used.
+    config_path: Option<PathBuf>,
     inference: Arc<InferenceState>,
     resources: Arc<GenerationResources>,
 }
@@ -109,6 +114,7 @@ impl RuntimeGeneration {
         public_site: Arc<crate::public_site::PublicSiteBranding>,
         billing_delivery: Option<crate::billing::delivery::BillingDeliveryClient>,
         capacity: crate::deployment::ResolvedCapacity,
+        config_path: Option<PathBuf>,
     ) -> Self {
         let deployment_profile = config.deployment_profile();
         Self {
@@ -119,6 +125,7 @@ impl RuntimeGeneration {
             public_site,
             billing_delivery,
             content_digest,
+            config_path,
             inference: Arc::new(inference),
             resources: Arc::new(GenerationResources::new(provider_clients, finalization)),
         }
@@ -159,6 +166,7 @@ impl RuntimeGeneration {
             public_site,
             billing_delivery,
             content_digest,
+            config_path: None,
             inference,
             resources: Arc::new(GenerationResources::new(provider_clients, finalization)),
         })
@@ -170,6 +178,11 @@ impl RuntimeGeneration {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// The configuration path this generation was built from, when known.
+    pub fn config_path(&self) -> Option<&Path> {
+        self.config_path.as_deref()
     }
 
     /// The profile this generation was published under.
@@ -428,6 +441,46 @@ pub enum CandidateOwnership {
 
 type WirePreferenceRollback = Option<(WireResolver, Vec<(String, String, WireSurface, bool)>)>;
 
+/// Owns the pre-candidate wire preferences while a candidate is being built.
+///
+/// Installing replaces the process-wide configured preferences and keeps the
+/// previous set; dropping the guard restores them unless ownership was handed
+/// to a [`PreparedGeneration`] through [`WirePreferenceGuard::into_rollback`].
+struct WirePreferenceGuard {
+    resolver: WireResolver,
+    previous: Vec<(String, String, WireSurface, bool)>,
+    armed: bool,
+}
+
+impl WirePreferenceGuard {
+    fn install(
+        resolver: WireResolver,
+        preferences: impl IntoIterator<Item = (String, String, WireSurface, bool)>,
+    ) -> Self {
+        let previous = resolver.get_configured_preferences();
+        resolver.set_configured_preferences(preferences);
+        Self {
+            resolver,
+            previous,
+            armed: true,
+        }
+    }
+
+    fn into_rollback(mut self) -> WirePreferenceRollback {
+        self.armed = false;
+        Some((self.resolver.clone(), std::mem::take(&mut self.previous)))
+    }
+}
+
+impl Drop for WirePreferenceGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.resolver
+                .set_configured_preferences(std::mem::take(&mut self.previous));
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CandidateInner {
     state: CandidateOwnership,
@@ -653,9 +706,8 @@ impl RuntimeGenerationFactory {
             .await
     }
 
-    /// Prepare a candidate using a preflighted durable-account projection.
-    /// This lets reload construct a complete graph for newly configured
-    /// accounts without mutating SQLite before the acceptance window.
+    /// Prepare a candidate using a preflighted durable-account projection so
+    /// reload constructs the complete graph before the acceptance window.
     pub async fn prepare_with_durable_accounts(
         process: &ProcessRuntime,
         config: Config,
@@ -691,15 +743,19 @@ impl RuntimeGenerationFactory {
         // covers direct Rust callers that hand the factory an unvalidated
         // snapshot, so an operator-public profile can never become a
         // publishable generation without its declared prerequisites.
-        let deployment_profile = config.deployment.resolve(&config)?;
+        let config_path = process.config_path();
+        let deployment_profile = config.deployment.resolve_near(&config, config_path)?;
         // The capacity posture is resolved by the same authority that
         // validates it, so a direct Rust caller cannot publish a generation
         // whose declared posture was never checked.
-        let capacity = config.capacity()?;
+        let capacity = config.capacity_near(config_path)?;
         let billing_delivery = if deployment_profile == DeploymentProfile::PublicPaid {
             Some(
-                crate::billing::delivery::BillingDeliveryClient::new(&config.billing)
-                    .map_err(|_| GenerationBuildError::BillingDeliveryClient)?,
+                crate::billing::delivery::BillingDeliveryClient::new_near(
+                    &config.billing,
+                    config_path,
+                )
+                .map_err(|_| GenerationBuildError::BillingDeliveryClient)?,
             )
         } else {
             None
@@ -738,26 +794,19 @@ impl RuntimeGenerationFactory {
                         })
                 })
         });
-        // Snapshot live preferences before mutating so an aborted candidate
-        // prepare restores them instead of leaking candidate prefs into live
-        // traffic.
-        let previous_preferences = process.wire_profile_resolver().get_configured_preferences();
-        process
-            .wire_profile_resolver()
-            .set_configured_preferences(configured_preferences);
+        // The guard owns the rollback snapshot so an error, panic, or
+        // cancelled build restores live preferences instead of leaking
+        // candidate preferences into active traffic.
+        let wire_preferences =
+            WirePreferenceGuard::install(process.wire_profile_resolver(), configured_preferences);
 
         // The process-owned handles are cloned only after structural
         // compilation succeeds.  They remain untouched by candidate abort.
         let affinity = process.model_router_affinity();
         let wire_resolver = process.wire_profile_resolver();
-        let provider_clients = match ProviderClientPool::from_config(&config) {
+        let provider_clients = match ProviderClientPool::from_config_near(&config, config_path) {
             Ok(pool) => pool,
-            Err(error) => {
-                process
-                    .wire_profile_resolver()
-                    .set_configured_preferences(previous_preferences);
-                return Err(error.into());
-            }
+            Err(error) => return Err(error.into()),
         };
         let inference = match match durable_accounts {
             Some(accounts) => {
@@ -771,6 +820,8 @@ impl RuntimeGenerationFactory {
                     provider_profiles,
                     Some(accounts),
                     process.config_path(),
+                    process.coordination(),
+                    process.capacity_registry(),
                 )
                 .await
             }
@@ -784,15 +835,14 @@ impl RuntimeGenerationFactory {
                     model_registry,
                     provider_profiles,
                     process.config_path(),
+                    process.coordination(),
+                    process.capacity_registry(),
                 )
                 .await
             }
         } {
             Ok(inference) => inference,
             Err(detail) => {
-                process
-                    .wire_profile_resolver()
-                    .set_configured_preferences(previous_preferences);
                 return Err(GenerationBuildError::Graph {
                     detail,
                     provider_clients: provider_clients.close(),
@@ -810,10 +860,76 @@ impl RuntimeGenerationFactory {
             public_site,
             billing_delivery,
             capacity,
+            config_path.map(Path::to_path_buf),
         ));
         Ok(PreparedGeneration::new(
             generation,
-            Some((process.wire_profile_resolver(), previous_preferences)),
+            wire_preferences.into_rollback(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WirePreferenceGuard;
+    use crate::coordinator::{WireResolver, WireResolverConfig};
+    use crate::wire::WireSurface;
+
+    fn preference(provider: &str, model: &str, fixed: bool) -> (String, String, WireSurface, bool) {
+        (
+            provider.to_owned(),
+            model.to_owned(),
+            WireSurface::OpenaiResponses,
+            fixed,
+        )
+    }
+
+    #[test]
+    fn dropping_the_guard_restores_the_previous_preferences() {
+        let resolver = WireResolver::new(WireResolverConfig::default());
+        let previous = preference("provider-a", "model-a", false);
+        resolver.set_configured_preferences([previous.clone()]);
+        let candidate = preference("provider-b", "model-b", true);
+        let guard = WirePreferenceGuard::install(resolver.clone(), [candidate.clone()]);
+        assert_eq!(resolver.get_configured_preferences(), vec![candidate]);
+        drop(guard);
+        assert_eq!(resolver.get_configured_preferences(), vec![previous]);
+    }
+
+    #[test]
+    fn panic_unwind_restores_the_previous_preferences() {
+        let resolver = WireResolver::new(WireResolverConfig::default());
+        let previous = preference("provider-a", "model-a", false);
+        resolver.set_configured_preferences([previous.clone()]);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = WirePreferenceGuard::install(
+                resolver.clone(),
+                [preference("provider-b", "model-b", true)],
+            );
+            panic!("candidate construction panicked");
+        }));
+        assert!(panic.is_err());
+        assert_eq!(resolver.get_configured_preferences(), vec![previous]);
+    }
+
+    #[test]
+    fn rollback_ownership_transfer_keeps_candidate_preferences_live() {
+        let resolver = WireResolver::new(WireResolverConfig::default());
+        let previous = preference("provider-a", "model-a", false);
+        resolver.set_configured_preferences([previous.clone()]);
+        let candidate = preference("provider-b", "model-b", true);
+        let guard = WirePreferenceGuard::install(resolver.clone(), [candidate.clone()]);
+        let rollback = guard
+            .into_rollback()
+            .expect("rollback tuple is handed over");
+        assert_eq!(
+            resolver.get_configured_preferences(),
+            vec![candidate],
+            "transfer keeps the candidate preferences live for publication"
+        );
+        let (rollback_resolver, previous_preferences) = rollback;
+        assert_eq!(previous_preferences, vec![previous.clone()]);
+        rollback_resolver.set_configured_preferences(previous_preferences);
+        assert_eq!(resolver.get_configured_preferences(), vec![previous]);
     }
 }

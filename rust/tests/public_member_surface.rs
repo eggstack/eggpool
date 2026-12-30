@@ -147,7 +147,6 @@ fn public_config() -> Config {
     };
     provider.accounts.push(AccountConfig {
         name: "account-a".to_owned(),
-        redistribution_approved: true,
         ..AccountConfig::default()
     });
     config.providers.insert("provider-a".to_owned(), provider);
@@ -172,7 +171,21 @@ async fn start_server(
     database: &Database,
     config: Config,
 ) -> (SocketAddr, ServerRuntimeHandle, JoinHandle<()>) {
-    let process = ProcessRuntime::new(database.clone()).expect("process runtime");
+    start_server_with_config_path(database, config, None).await
+}
+
+/// Start the test server, optionally with the config path the personal
+/// upstream form needs to resolve its config-adjacent environment file.
+async fn start_server_with_config_path(
+    database: &Database,
+    config: Config,
+    config_path: Option<&std::path::Path>,
+) -> (SocketAddr, ServerRuntimeHandle, JoinHandle<()>) {
+    let process = match config_path {
+        Some(path) => ProcessRuntime::with_config_path(database.clone(), path),
+        None => ProcessRuntime::new(database.clone()),
+    }
+    .expect("process runtime");
     let candidate = RuntimeGenerationFactory::prepare(
         &process,
         config.clone(),
@@ -1366,6 +1379,85 @@ async fn the_request_log_pages_twenty_five_rows_with_the_same_cursor_at_both_end
 }
 
 #[tokio::test]
+async fn the_console_request_log_reaches_older_rows_through_the_same_cursor() {
+    let (_directory, database) = database().await;
+    let admin = bootstrap_admin(&database).await;
+    seed_member_profile(&database, &admin.id).await;
+    seed_runtime_account(&database).await;
+    let _member = register_member(&database).await;
+    seed_catalog_model(&database).await;
+    for index in 0..26 {
+        seed_request_row(&database, &admin.id, &format!("admin-request-{index}")).await;
+    }
+    let (address, handle, task) = start_server(&database, public_config()).await;
+    let (admin_cookies, _csrf, _location) =
+        sign_in(address, "admin", &ADMIN_PASSWORD.replace(' ', "+")).await;
+
+    let first_page = http_request(
+        address,
+        "GET",
+        "/my-account/requests",
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&first_page), 200, "{first_page}");
+    let first_body = response_body(&first_page);
+    assert!(
+        first_body.contains("/static/dashboard.css"),
+        "an administrator keeps the console: {first_body}"
+    );
+    assert_eq!(
+        first_body.matches("<tr>").count(),
+        26,
+        "the console page carries one header and twenty-five request rows"
+    );
+    assert_eq!(first_body.matches("Older requests").count(), 2);
+    assert!(
+        !first_body.contains("admin-request-0"),
+        "the oldest row waits on the next page: {first_body}"
+    );
+    let older = first_body
+        .find("Older requests")
+        .expect("cursor link renders");
+    let href_start = first_body[..older].rfind("href=\"").expect("cursor href") + 6;
+    let href_end = first_body[href_start..]
+        .find('"')
+        .expect("cursor href closes")
+        + href_start;
+    let next_path = first_body[href_start..href_end].replace("&amp;", "&");
+    let next_page = http_request(
+        address,
+        "GET",
+        &next_path,
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&next_page), 200, "{next_page}");
+    let next_body = response_body(&next_page);
+    assert_eq!(
+        next_body.matches("<tr>").count(),
+        2,
+        "the existing cursor carries the twenty-sixth row on the next page"
+    );
+    assert!(
+        next_body.contains("admin-request-0"),
+        "the oldest row is reachable from the console: {next_body}"
+    );
+    assert!(
+        !next_body.contains("Older requests"),
+        "the final page has no cursor"
+    );
+
+    stop_server(handle, task).await;
+}
+
+#[tokio::test]
 async fn an_administrator_keeps_the_console_on_the_milestone_pages() {
     let (_directory, database) = database().await;
     let admin = bootstrap_admin(&database).await;
@@ -1480,6 +1572,223 @@ async fn an_instance_without_a_declared_origin_refuses_the_client_configuration(
     assert!(
         !body.contains("127.0.0.1:"),
         "the refusal names no listen address: {body}"
+    );
+
+    stop_server(handle, task).await;
+}
+
+#[tokio::test]
+async fn the_member_surface_follows_separate_exposure_and_pair_policy() {
+    let (_directory, database) = database().await;
+    let admin = bootstrap_admin(&database).await;
+    seed_member_profile(&database, &admin.id).await;
+    seed_runtime_account(&database).await;
+    let member = register_member(&database).await;
+    seed_allowing_member(&database, &admin.id, &member.id).await;
+    seed_catalog_model(&database).await;
+    let routing = eggpool::routing_policy::RoutingPolicyService::new(database.clone());
+    routing
+        .set_exposure_mode(
+            eggpool::db::routing_policy::ExposureMode::Separate,
+            &admin.id,
+        )
+        .await
+        .expect("separate exposure saves");
+    let (address, handle, task) = start_server(&database, public_config()).await;
+    let (cookies, _csrf, _location) =
+        sign_in(address, MEMBER, &MEMBER_PASSWORD.replace(' ', "+")).await;
+
+    let models_page = http_request(
+        address,
+        "GET",
+        "/my-account/models",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&models_page), 200, "{models_page}");
+    let models_body = response_body(&models_page);
+    assert!(
+        models_body.contains("model-a/provider-a"),
+        "separate exposure advertises qualified ids on the member page: {models_body}"
+    );
+    let clients_page = http_request(
+        address,
+        "GET",
+        "/my-account/clients",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&clients_page), 200, "{clients_page}");
+    let clients_body = response_body(&clients_page);
+    assert!(
+        clients_body.contains("model-a/provider-a"),
+        "the copied client configuration uses the qualified id: {clients_body}"
+    );
+    let landing = http_request(
+        address,
+        "GET",
+        "/account/landing",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&landing), 200, "{landing}");
+    assert!(
+        response_body(&landing).contains("<dt>Models</dt><dd>1</dd>"),
+        "the overview counts the exposed model"
+    );
+    routing
+        .set_model_policy("provider-a", "model-a", false, &admin.id)
+        .await
+        .expect("pair disable saves");
+    let models_page = http_request(
+        address,
+        "GET",
+        "/my-account/models",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&models_page), 200, "{models_page}");
+    let models_body = response_body(&models_page);
+    assert!(
+        !models_body.contains("model-a/provider-a"),
+        "a disabled pair is absent from the member projection: {models_body}"
+    );
+    let landing = http_request(
+        address,
+        "GET",
+        "/account/landing",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&landing), 200, "{landing}");
+    assert!(
+        response_body(&landing).contains("<dt>Models</dt><dd>0</dd>"),
+        "the overview counts no pair after the disable"
+    );
+    stop_server(handle, task).await;
+}
+
+/// A member manages a personal upstream account on an operator-public
+/// instance whose console is disabled: the member surface and its form
+/// actions do not depend on the dashboard being enabled.
+#[tokio::test]
+async fn a_member_self_services_a_personal_upstream_without_the_console() {
+    let (directory, database) = database().await;
+    let admin = bootstrap_admin(&database).await;
+    seed_member_profile(&database, &admin.id).await;
+    seed_runtime_account(&database).await;
+    let member = register_member(&database).await;
+    eggpool::personal_upstream::set_instance_grant(
+        &database,
+        &admin.id,
+        eggpool::personal_upstream::GrantEffect::Allow,
+    )
+    .await
+    .expect("the instance grants personal-upstream self-service");
+    let config_path = directory.path().join("config.toml");
+    std::fs::write(&config_path, include_str!("../config.example.toml"))
+        .expect("the config fixture is written");
+    let mut config = public_config();
+    config.dashboard.enabled = false;
+    config.dashboard.public = false;
+    let (address, handle, task) =
+        start_server_with_config_path(&database, config, Some(&config_path)).await;
+    let (cookies, csrf, _location) =
+        sign_in(address, MEMBER, &MEMBER_PASSWORD.replace(' ', "+")).await;
+    let origin = format!("http://{address}");
+
+    let page = http_request(
+        address,
+        "GET",
+        "/my-account",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&page), 200, "{page}");
+    let body = response_body(&page);
+    assert!(
+        body.contains(r#"action="/my-account/upstreams""#),
+        "the member's account page renders the personal-upstream form: {body}"
+    );
+
+    let secret = "sk-personal-member-sentinel";
+    let added = http_request(
+        address,
+        "POST",
+        "/my-account/upstreams",
+        &format!("provider=opencode-go&name=personal-member&secret={secret}&csrf={csrf}"),
+        Some(&cookies),
+        Some(&origin),
+        Some(&format!("{origin}/my-account")),
+    )
+    .await;
+    assert_eq!(response_status(&added), 303, "{added}");
+    assert_eq!(response_header(&added, "location"), Some("/my-account"));
+    assert!(!added.contains(secret));
+    assert_eq!(
+        eggpool::personal_upstream::list_bindings(&database, Some(&member.id))
+            .await
+            .expect("bindings are readable")
+            .len(),
+        1
+    );
+
+    let page = http_request(
+        address,
+        "GET",
+        "/my-account",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    let body = response_body(&page);
+    assert!(
+        body.contains("personal-member"),
+        "the bound account is listed: {body}"
+    );
+    assert!(
+        body.contains(r#"action="/my-account/upstreams/remove""#),
+        "the bound account offers the remove action: {body}"
+    );
+    assert!(!body.contains(secret));
+
+    let removed = http_request(
+        address,
+        "POST",
+        "/my-account/upstreams/remove",
+        &format!("provider=opencode-go&name=personal-member&csrf={csrf}"),
+        Some(&cookies),
+        Some(&origin),
+        Some(&format!("{origin}/my-account")),
+    )
+    .await;
+    assert_eq!(response_status(&removed), 303, "{removed}");
+    assert_eq!(response_header(&removed, "location"), Some("/my-account"));
+    assert!(
+        eggpool::personal_upstream::list_bindings(&database, Some(&member.id))
+            .await
+            .expect("bindings are readable")
+            .is_empty()
     );
 
     stop_server(handle, task).await;

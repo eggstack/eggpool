@@ -113,6 +113,46 @@ pub(crate) fn cache_status(status: CacheCounterStatus) -> &'static str {
     }
 }
 
+/// Apply every observed canonical usage fact to a finalization payload.
+///
+/// Terminal, midstream-error, and cancellation/drop folds share this one
+/// bounded mapping so a stream that reports usage before losing its terminal
+/// records the same cache, reasoning, and reported counters as a completed
+/// stream.
+pub(crate) fn apply_usage_fields(data: &mut FinalizationData, usage: &CanonicalUsage) {
+    data.input_tokens = bounded_i64(usage.input_tokens);
+    data.output_tokens = bounded_i64(usage.output_tokens);
+    data.cache_read_tokens = bounded_i64(usage.cache_read_input_tokens);
+    data.cache_write_tokens = bounded_i64(
+        usage
+            .cache_write_input_tokens
+            .or(usage.cache_creation_input_tokens),
+    );
+    data.reasoning_tokens = bounded_i64(usage.reasoning_tokens);
+    data.cache_counter_status = Some(cache_status(usage.cache_counter_status).into());
+    data.cached_input_tokens = usage
+        .cached_input_tokens
+        .map(|value| bounded_i64(Some(value)));
+    data.cache_read_input_tokens = usage
+        .cache_read_input_tokens
+        .map(|value| bounded_i64(Some(value)));
+    data.cache_creation_input_tokens = usage
+        .cache_creation_input_tokens
+        .map(|value| bounded_i64(Some(value)));
+    data.cache_write_input_tokens = usage
+        .cache_write_input_tokens
+        .or(usage.cache_creation_input_tokens)
+        .map(|value| bounded_i64(Some(value)));
+    data.input_tokens_reported = usage
+        .input_tokens_reported
+        .map(|value| bounded_i64(Some(value)));
+    data.output_tokens_reported = usage.output_tokens.map(|value| bounded_i64(Some(value)));
+    data.total_tokens_reported = usage
+        .accounting()
+        .total_tokens
+        .map(|value| bounded_i64(Some(value)));
+}
+
 pub(crate) fn category_label(category: FailureCategory) -> &'static str {
     match category {
         FailureCategory::BadRequest => "bad_request",
@@ -169,11 +209,9 @@ pub(crate) async fn store_idle_timeout(
             );
         }
     };
-    if first {
-        apply_effects(router, parts.claim.clone(), &effects).await;
-    }
     // One terminal event, one outcome counter: an idle timeout is not also an
-    // upstream midstream transport error.
+    // upstream midstream transport error. Install the terminal state before the
+    // effects await so cancellation cannot rewrite the provider outcome.
     parts.diagnostics_record(
         OUTCOME_IDLE_TIMEOUT,
         facts.attempt_number,
@@ -182,7 +220,11 @@ pub(crate) async fn store_idle_timeout(
     );
     let mut data = effects_midstream_data(parts, facts, &effects, "StreamIdleTimeout");
     data.error_detail = Some(OUTCOME_IDLE_TIMEOUT.to_owned());
-    store_terminal(parts, data, StreamChunkError::IdleTimeout)
+    let terminal = store_terminal(parts, data, StreamChunkError::IdleTimeout);
+    if first {
+        apply_effects(router, parts.claim.clone(), &effects).await;
+    }
+    terminal
 }
 
 pub(crate) async fn store_midstream_transport(
@@ -204,9 +246,6 @@ pub(crate) async fn store_midstream_transport(
             );
         }
     };
-    if first {
-        apply_effects(router, parts.claim.clone(), &effects).await;
-    }
     parts.diagnostics_record(
         OUTCOME_UPSTREAM_MIDSTREAM_ERROR,
         facts.attempt_number,
@@ -214,7 +253,11 @@ pub(crate) async fn store_midstream_transport(
         parts.elapsed(),
     );
     let data = effects_midstream_data(parts, facts, &effects, "UpstreamTransport");
-    store_terminal(parts, data, StreamChunkError::UpstreamTransport)
+    let terminal = store_terminal(parts, data, StreamChunkError::UpstreamTransport);
+    if first {
+        apply_effects(router, parts.claim.clone(), &effects).await;
+    }
+    terminal
 }
 
 pub(crate) async fn store_translation_error(
@@ -258,9 +301,6 @@ pub(crate) async fn store_translation_error(
             );
         }
     };
-    if first {
-        apply_effects(router, parts.claim.clone(), &effects).await;
-    }
     parts.diagnostics_record(
         OUTCOME_UPSTREAM_MIDSTREAM_ERROR,
         facts.attempt_number,
@@ -268,7 +308,11 @@ pub(crate) async fn store_translation_error(
         parts.elapsed(),
     );
     let data = effects_midstream_data(parts, facts, &effects, "StreamTranslation");
-    store_terminal(parts, data, StreamChunkError::Translation)
+    let terminal = store_terminal(parts, data, StreamChunkError::Translation);
+    if first {
+        apply_effects(router, parts.claim.clone(), &effects).await;
+    }
+    terminal
 }
 
 fn store_local_midstream(
@@ -296,12 +340,17 @@ fn store_local_midstream(
 /// stream closes here instead of waiting for transport EOF. A provider that
 /// holds the socket open after its terminal must never turn a complete
 /// delivery into a midstream failure or a health penalty.
-pub(crate) fn store_forwarded_terminal(
+///
+/// `terminator_delivered` says whether the caller forwards the returned
+/// terminator bytes downstream. The cancellation caller discards the return
+/// value, so a terminator it never delivers must not count as emitted.
+pub(crate) async fn store_forwarded_terminal(
     parts: &mut PendingStreamFinalizationParts,
     facts: &AttemptStreamFacts,
     router: &RoutingRouter,
     wire_resolver: &WireResolver,
     terminal: ForwardedTerminal,
+    terminator_delivered: bool,
 ) -> Option<Result<Bytes, StreamChunkError>> {
     let usage = parts
         .stream
@@ -312,6 +361,12 @@ pub(crate) fn store_forwarded_terminal(
     // terminator the encoder still holds back belongs to this ending rather
     // than to transport EOF, which this path never reaches.
     let terminator = flush_client_terminator(parts);
+    if terminator_delivered
+        && let Some(bytes) = terminator.as_ref()
+        && let Some(stream) = parts.stream.as_mut()
+    {
+        stream.client_bytes = stream.client_bytes.saturating_add(bytes.len());
+    }
     match terminal {
         ForwardedTerminal::Completed => {
             wire_resolver.accept(
@@ -321,7 +376,8 @@ pub(crate) fn store_forwarded_terminal(
                 facts.wire_surface,
                 Instant::now(),
             );
-            if let Some(claim) = parts.claim.as_ref() {
+            let claim = parts.claim.clone();
+            if let Some(claim) = claim.as_ref() {
                 router.record_success(claim);
                 if let Some(usage) = usage.as_ref() {
                     router.record_usage(claim, usage);
@@ -339,6 +395,9 @@ pub(crate) fn store_forwarded_terminal(
             parts.terminal_stored = true;
             parts.data = data;
             parts.exhausted = true;
+            if let Some(claim) = claim.as_ref() {
+                router.record_durable_success(claim).await;
+            }
             terminator.map(Ok)
         }
         ForwardedTerminal::Incomplete | ForwardedTerminal::Failed => {
@@ -383,7 +442,16 @@ fn flush_client_terminator(
         .filter(|bytes| !bytes.is_empty())
 }
 
-pub(crate) fn store_eof(
+/// Count EOF tail bytes only on the branches that return them downstream.
+fn add_delivered_tail_bytes(parts: &mut PendingStreamFinalizationParts, tail_bytes: &[u8]) {
+    if !tail_bytes.is_empty()
+        && let Some(stream) = parts.stream.as_mut()
+    {
+        stream.client_bytes = stream.client_bytes.saturating_add(tail_bytes.len());
+    }
+}
+
+pub(crate) async fn store_eof(
     parts: &mut PendingStreamFinalizationParts,
     facts: &AttemptStreamFacts,
     router: &RoutingRouter,
@@ -423,9 +491,6 @@ pub(crate) fn store_eof(
                         && !bytes.is_empty()
                     {
                         tail_bytes.extend_from_slice(&bytes);
-                    }
-                    if !tail_bytes.is_empty() {
-                        stream.client_bytes = stream.client_bytes.saturating_add(tail_bytes.len());
                     }
                     Some(finalization.terminal.clone())
                 }
@@ -467,8 +532,12 @@ pub(crate) fn store_eof(
         (other, _) => other.clone(),
     };
     let downstream_started = parts.handoff.started();
+    // Tail bytes are delivered only on the success and terminal branches
+    // below. The EOF-failure branch drops them with the error, so they must
+    // not be counted as emitted there.
     match classification {
         StreamEofClass::Complete | StreamEofClass::Compatibility => {
+            add_delivered_tail_bytes(parts, &tail_bytes);
             let compat = matches!(classification, StreamEofClass::Compatibility);
             wire_resolver.accept(
                 &parts.identity.provider_id,
@@ -477,7 +546,8 @@ pub(crate) fn store_eof(
                 facts.wire_surface,
                 Instant::now(),
             );
-            if let Some(claim) = parts.claim.as_ref() {
+            let claim = parts.claim.clone();
+            if let Some(claim) = claim.as_ref() {
                 router.record_success(claim);
                 if let Some(usage) = tail_usage.as_ref() {
                     router.record_usage(claim, usage);
@@ -499,14 +569,19 @@ pub(crate) fn store_eof(
             parts.release_transport();
             parts.terminal_stored = true;
             parts.data = data;
-            if !tail_bytes.is_empty() {
-                parts.exhausted = true;
-                return Some(Ok(Bytes::from(tail_bytes)));
-            }
             parts.exhausted = true;
-            None
+            let result = if !tail_bytes.is_empty() {
+                Some(Ok(Bytes::from(tail_bytes)))
+            } else {
+                None
+            };
+            if let Some(claim) = claim.as_ref() {
+                router.record_durable_success(claim).await;
+            }
+            result
         }
         StreamEofClass::TerminalFailure | StreamEofClass::TerminalIncomplete => {
+            add_delivered_tail_bytes(parts, &tail_bytes);
             let failed = matches!(classification, StreamEofClass::TerminalFailure);
             parts.diagnostics_record(
                 if failed {
@@ -644,32 +719,13 @@ fn effects_midstream_data(
     effects: &FailureEffects,
     error_class: &str,
 ) -> FinalizationData {
-    let usage = parts.midstream_usage();
-    FinalizationData {
+    let mut data = FinalizationData {
         outcome: FinalizationOutcome::MidstreamError,
         // Midstream failures must never masquerade as 200 OK in durable
         // success-rate queries; the synthetic status stays absent.
         status_code: None,
-        input_tokens: bounded_i64(usage.as_ref().and_then(|usage| usage.input_tokens)),
-        output_tokens: bounded_i64(usage.as_ref().and_then(|usage| usage.output_tokens)),
-        cache_read_tokens: bounded_i64(
-            usage
-                .as_ref()
-                .and_then(|usage| usage.cache_read_input_tokens),
-        ),
-        cache_write_tokens: bounded_i64(usage.as_ref().and_then(|usage| {
-            usage
-                .cache_write_input_tokens
-                .or(usage.cache_creation_input_tokens)
-        })),
-        reasoning_tokens: bounded_i64(usage.as_ref().and_then(|usage| usage.reasoning_tokens)),
         cost_microdollars: 0,
-        cache_counter_status: Some(
-            usage
-                .as_ref()
-                .map(|usage| cache_status(usage.cache_counter_status).to_owned())
-                .unwrap_or_else(|| "not_reported".to_owned()),
-        ),
+        cache_counter_status: Some("not_reported".to_owned()),
         latency_ms: duration_i64(parts.elapsed()),
         first_byte_ms: parts.first_byte_ms(),
         bytes_received: bounded_usize(facts.request_bytes),
@@ -684,7 +740,11 @@ fn effects_midstream_data(
         transcoded: facts.transcoded,
         upstream_protocol: Some(facts.upstream_protocol.clone()),
         ..FinalizationData::default()
+    };
+    if let Some(usage) = parts.midstream_usage() {
+        apply_usage_fields(&mut data, &usage);
     }
+    data
 }
 
 fn local_midstream_data(
@@ -692,7 +752,7 @@ fn local_midstream_data(
     facts: &AttemptStreamFacts,
     error_class: &str,
 ) -> FinalizationData {
-    FinalizationData {
+    let mut data = FinalizationData {
         outcome: FinalizationOutcome::MidstreamError,
         // See effects_midstream_data: never record 200 for a failure.
         status_code: None,
@@ -711,7 +771,11 @@ fn local_midstream_data(
         transcoded: facts.transcoded,
         upstream_protocol: Some(facts.upstream_protocol.clone()),
         ..FinalizationData::default()
+    };
+    if let Some(usage) = parts.midstream_usage() {
+        apply_usage_fields(&mut data, &usage);
     }
+    data
 }
 
 fn success_terminal_data(
@@ -720,41 +784,10 @@ fn success_terminal_data(
     usage: Option<CanonicalUsage>,
 ) -> FinalizationData {
     let usage = usage.unwrap_or_default();
-    FinalizationData {
+    let mut data = FinalizationData {
         outcome: FinalizationOutcome::Completed,
         status_code: Some(StatusCode::OK.as_u16()),
-        input_tokens: bounded_i64(usage.input_tokens),
-        output_tokens: bounded_i64(usage.output_tokens),
-        cache_read_tokens: bounded_i64(usage.cache_read_input_tokens),
-        cache_write_tokens: bounded_i64(
-            usage
-                .cache_write_input_tokens
-                .or(usage.cache_creation_input_tokens),
-        ),
-        reasoning_tokens: bounded_i64(usage.reasoning_tokens),
         cost_microdollars: 0,
-        cache_counter_status: Some(cache_status(usage.cache_counter_status).into()),
-        cached_input_tokens: usage
-            .cached_input_tokens
-            .map(|value| bounded_i64(Some(value))),
-        cache_read_input_tokens: usage
-            .cache_read_input_tokens
-            .map(|value| bounded_i64(Some(value))),
-        cache_creation_input_tokens: usage
-            .cache_creation_input_tokens
-            .map(|value| bounded_i64(Some(value))),
-        cache_write_input_tokens: usage
-            .cache_write_input_tokens
-            .or(usage.cache_creation_input_tokens)
-            .map(|value| bounded_i64(Some(value))),
-        input_tokens_reported: usage
-            .input_tokens_reported
-            .map(|value| bounded_i64(Some(value))),
-        output_tokens_reported: usage.output_tokens.map(|value| bounded_i64(Some(value))),
-        total_tokens_reported: usage
-            .accounting()
-            .total_tokens
-            .map(|value| bounded_i64(Some(value))),
         transcoded: facts.transcoded,
         upstream_protocol: Some(facts.upstream_protocol.clone()),
         latency_ms: duration_i64(parts.elapsed()),
@@ -765,7 +798,9 @@ fn success_terminal_data(
         release_reason: Some("completed".into()),
         downstream_started: parts.handoff.started(),
         ..FinalizationData::default()
-    }
+    };
+    apply_usage_fields(&mut data, &usage);
+    data
 }
 
 fn responses_terminal_data(
@@ -811,4 +846,80 @@ fn eof_failure_data(
     data.is_retry_outcome = false;
     data.downstream_started = downstream_started;
     data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_usage_fields_maps_cache_write_cached_input_and_reported_counters() {
+        let usage = CanonicalUsage {
+            input_tokens: Some(70),
+            output_tokens: Some(40),
+            total_tokens: Some(140),
+            cached_input_tokens: Some(35),
+            cache_read_input_tokens: Some(30),
+            cache_creation_input_tokens: Some(5),
+            cache_write_input_tokens: Some(5),
+            reasoning_tokens: Some(12),
+            cache_counter_status: CacheCounterStatus::Reported,
+            input_tokens_reported: Some(100),
+        };
+        let mut data = FinalizationData::default();
+        apply_usage_fields(&mut data, &usage);
+        assert_eq!(data.input_tokens, 70);
+        assert_eq!(data.output_tokens, 40);
+        assert_eq!(data.cache_read_tokens, 30);
+        assert_eq!(data.cache_write_tokens, 5);
+        assert_eq!(data.reasoning_tokens, 12);
+        assert_eq!(data.cache_counter_status.as_deref(), Some("reported"));
+        assert_eq!(data.cached_input_tokens, Some(35));
+        assert_eq!(data.cache_read_input_tokens, Some(30));
+        assert_eq!(data.cache_creation_input_tokens, Some(5));
+        assert_eq!(data.cache_write_input_tokens, Some(5));
+        assert_eq!(data.input_tokens_reported, Some(100));
+        assert_eq!(data.output_tokens_reported, Some(40));
+        assert_eq!(data.total_tokens_reported, Some(140));
+    }
+
+    #[test]
+    fn apply_usage_fields_falls_back_to_cache_creation_and_bounds_values() {
+        let creation_only = CanonicalUsage {
+            cache_creation_input_tokens: Some(5),
+            ..CanonicalUsage::default()
+        };
+        let mut fallback = FinalizationData::default();
+        apply_usage_fields(&mut fallback, &creation_only);
+        assert_eq!(fallback.cache_write_tokens, 5);
+        assert_eq!(fallback.cache_write_input_tokens, Some(5));
+        assert_eq!(fallback.cached_input_tokens, None);
+        assert_eq!(
+            fallback.cache_counter_status.as_deref(),
+            Some("unknown_format")
+        );
+
+        let extreme = CanonicalUsage {
+            input_tokens: Some(u64::MAX),
+            output_tokens: Some(u64::MAX),
+            cache_read_input_tokens: Some(u64::MAX),
+            cache_creation_input_tokens: Some(u64::MAX),
+            cached_input_tokens: Some(u64::MAX),
+            reasoning_tokens: Some(u64::MAX),
+            input_tokens_reported: Some(u64::MAX),
+            ..CanonicalUsage::default()
+        };
+        let mut clamped = FinalizationData::default();
+        apply_usage_fields(&mut clamped, &extreme);
+        assert_eq!(clamped.input_tokens, i64::MAX);
+        assert_eq!(clamped.output_tokens, i64::MAX);
+        assert_eq!(clamped.cache_read_tokens, i64::MAX);
+        assert_eq!(clamped.cache_write_tokens, i64::MAX);
+        assert_eq!(clamped.reasoning_tokens, i64::MAX);
+        assert_eq!(clamped.cached_input_tokens, Some(i64::MAX));
+        assert_eq!(clamped.cache_creation_input_tokens, Some(i64::MAX));
+        assert_eq!(clamped.cache_write_input_tokens, Some(i64::MAX));
+        assert_eq!(clamped.input_tokens_reported, Some(i64::MAX));
+        assert_eq!(clamped.output_tokens_reported, Some(i64::MAX));
+    }
 }

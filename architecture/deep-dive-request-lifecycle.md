@@ -22,14 +22,17 @@ adapts the response, and converges durable state.
   extractor: it acquires a `GenerationLease`, reads the live
   `server.max_request_body_bytes`, and enforces it while the body streams.
   `is_inference_path()` covers exactly the four public inference routes.
-- The same middleware consults the process-local short-window fairness
-  limiter after authentication and generation acquisition but before reading
-  the body or reserving durable user/global budget. It keys buckets by
-  authenticated user ID, shares allowance across that user's credentials,
-  applies optional per-principal/global 60-second token buckets, and bounds
-  retained principal state. It never queues, writes SQLite, or changes
-  provider routing. State resets on restart; absent rules allocate no bucket.
-  Throttles are 429 with `Retry-After` and
+- The same middleware applies the short-window fairness policy after
+  authentication and generation acquisition but before reading the body or
+  reserving durable user/global budget. It keys buckets by authenticated user
+  ID, shares allowance across credentials, supports per-principal/global
+  60-second buckets, and bounds retained principal state. Single mode uses the
+  process-local limiter; multi mode uses PostgreSQL shared buckets and fails
+  closed if coordination is unavailable. Shared-coordination transactions
+  acquire their session advisory locks before `BEGIN` so the serializable
+  snapshot follows the lock wait (M023); see
+  [database](deep-dive-database.md#multi-instance-coordination-m007). It never
+  queues or changes provider routing. Throttles are 429 with `Retry-After` and
   `short_window_rate_limited`; successful admissions expose bounded remaining
   allowance headers.
 - The effective rates are resolved once, in
@@ -44,10 +47,13 @@ adapts the response, and converges durable state.
   `local` or inherited posture resolves exactly the rates it resolved before.
 - Declared `Content-Length` above the live limit is rejected before polling
   (413); malformed `Content-Length` is 400. A 32 KiB initial
-  `RawBodyReservation` is taken against `effective_ceiling()` =
-  `max(64 MiB, live limit)` capped at 256 MiB (`request/resource_budget.rs`);
-  actual bytes grow the reservation (`try_grow`) so lying declarations cannot
-  under-reserve. Exhaustion is 429 with `Retry-After: 1`, not 503.
+  `RawBodyReservation` is taken against the node-local aggregate
+  `effective_ceiling()` = `max(64 MiB, live limit)` capped at 256 MiB
+  (`request/resource_budget.rs`); actual bytes grow the reservation so lying
+  declarations cannot under-reserve. In multi mode the declared-public
+  per-principal raw-body reservation is also shared through PostgreSQL; the
+  aggregate memory guard remains per node. Exhaustion is 429 with
+  `Retry-After: 1`, and coordination failures fail closed.
 - `authenticate`/`requires_auth` enforce constant-time `Bearer`/`x-api-key`
   auth; `/api/integrations/*`, `/api/stats/runtime`, `/api/stats/update`,
   `/api/status`, and all `/v1/*` stay authenticated.
@@ -78,17 +84,31 @@ adapts the response, and converges durable state.
   (`admit_resolved` wrapping `admit_parsed_request`), and constructs
   `FiniteRequest::from_admitted` or `StreamRequest::from_admitted`. Canonical
   `stream` must match the flag or the request is rejected.
-- Model resolution mutates the one parsed tree: `parse_provider_qualified_model`
-  strips a known `model/provider` qualifier (native no-rewrite path clones only
-  the ingress `Bytes` handle via refcount; provider-qualified rewrite
-  re-encodes only on an actual model-id change); virtual aliases resolve through
-  `SemanticSelector` over the same `FiniteCoordinator` with recursion refusal
-  and affinity commit in the endpoints layer only. The typed principal is
-  passed through virtual selection too; selector dispatches persist as
-  `internal_selector` children linked to the parent proxy request ID, so
+- Model resolution mutates the one parsed tree: `resolve_concrete` resolves
+  the reference through `RoutingRouter::resolve_model_reference`, where an
+  exact catalog id wins over a `model/provider` qualifier and otherwise the
+  final-slash qualifier supplies a provider pin. A model change rewrites only
+  the `model` field; the native no-rewrite path clones only the ingress `Bytes`
+  handle via refcount and a qualified rewrite re-encodes only on an actual
+  model-id change. Virtual aliases resolve through `SemanticSelector` over the
+  same `FiniteCoordinator` with recursion refusal and affinity commit in the
+  endpoints layer only; the selector resolves its own model through the same
+  exact-catalog rule and keeps that canonical id in its routing facts. The typed
+  principal is passed through virtual selection too; selector dispatches persist
+  as `internal_selector` children linked to the parent proxy request ID, so
   they remain attributable without counting as another logical user request.
 - `EndpointError::status` maps admission errors; `endpoint_error_body` shapes
-  OpenAI vs Messages envelopes truncated to 512 bytes. `new_proxy_request_id`
+  OpenAI vs Messages envelopes truncated to 512 bytes. PostgreSQL
+  publication/finalization `DatabaseError::BackendBusy` maps to
+  `EndpointError::BackendBusy`: `503`, `Retry-After: 5`, and the stable
+  `service_busy` code with a secret-free body. Every other database, SQLite
+  busy, or internal failure keeps its existing status and gains no retry hint.
+  `server/inference.rs` builds endpoint error responses (status, body, content
+  type, request-id headers, optional `Retry-After`) through one helper;
+  pre-response compact/finite finalization failures use the busy mapping when
+  their typed error is `FinalizationError::BackendBusy` and keep the fixed 503
+  body otherwise, while post-header stream completion is log-only and cannot
+  change the status. `new_proxy_request_id`
   mints the opaque proxy identity; `coordinator/attempt.rs::add_forwarded_headers`
   strips `HOP_BY_HOP_HEADERS` + `LOCAL_HEADERS` + `Connection`-listed tokens
   before upstream dispatch.
@@ -116,12 +136,14 @@ adapts the response, and converges durable state.
 - A managed inference request acquires the storage gate once before
   publication: the authentication middleware pins the active generation, then
   one `ReadKind::CredentialAdmission` acquisition composes the access-state
-  and optional personal-credential read (`identity.rs`) with the
-  admission-facts read (`request/admission_facts.rs`: member-policy revision,
-  routing-policy revision, and the funding-source facts the request already
-  needs). Each fact keeps its owner and its owner keeps its SQL; the composer
-  only sequences the owner-supplied connection-level reads inside one
-  acquisition. The request-local seed carries that lease and those facts into
+  and optional personal-credential read from `db/domains/identity.rs` with the
+  admission-facts read assembled by `db/domains/admission.rs`. That composer
+  reads member/routing revisions through their persistence owners and accounting
+  funding facts through `db/domains/funding_source.rs`;
+  `request/admission_facts.rs` applies those raw facts to the owner-held policy
+  caches. Each owner keeps its SQL, and the composer only sequences those
+  owner-supplied connection-level reads inside one acquisition. The request-local
+  seed carries that lease and those facts into
   `admit_inference_body`; when the active generation has moved, or the lease
   could not be acquired at authentication, the body path re-acquires and
   re-reads admission facts rather than reusing stale policy. Browser-session
@@ -167,23 +189,44 @@ adapts the response, and converges durable state.
   dispatch; the immutable owner fields travel in `FinalizationIdentity` and
   must still match before terminalization. Null user IDs remain explicitly
   legacy/unattributed history. The worker survives caller cancellation and
-  compensates lost delivery.
+  compensates lost delivery. The compatibility `RequestRepository`
+  get/list/create-pending/complete operations are owned by
+  `db/domains/request.rs` and re-exported through the `db` facade; durable
+  coordinator transitions use their dedicated
+  `db/domains/coordinator_*.rs` owners.
 - `FinalizationSupervisor::register`/`wait` retains terminal ownership;
   registration is lossless at the job capacity: when the job map is full an
   accepted completion waits for a released slot and re-checks duplicate and
   compatibility under the jobs lock, so a burst above capacity converges on
   the live instance rather than being refused. The waiting command owns its
-  finalization inputs; a cancellation or shutdown before admission releases
-  the selection claim, states that the durable attempt remains for startup
-  reconciliation, and never logs the completion as lost. `SupervisorSnapshot`
+  finalization inputs; if the caller stops waiting (cancellation, disconnect,
+  or shutdown) before admission, the guard re-drives the same command through
+  the supervisor and stays visible in `waiting_registrations` across the
+  handoff, so its durable request still converges and its claim is released
+  exactly once. Only when no runtime context exists does the guard release
+  the selection claim and leave the durable attempt for startup
+  reconciliation; the completion is never logged as lost. `SupervisorSnapshot`
   carries the bounded secret-free counters (`active_jobs`,
   `waiting_registrations`, `capacity_waits`, `abandoned_registrations`,
   `refused_registrations`, `failed_jobs`), and a capacity wave emits one
   structured warning with scalar fields only.
-  `DurableFinalizer::finalize_request` vs `finalize_failed_attempt` separate
-  terminal from retry-cleanup convergence. `CrashReconciler::reconcile_once`
-  converges crash leftovers to interrupted/released without replay or
-  double-charge.
+  The supervisor preserves a cloneable typed busy marker through its watch
+  channel: `run_command` retains the last typed failure and returns
+  `FinalizationError::BackendBusy` when its bounded retries end on
+  `DatabaseError::BackendBusy`; `FinalizationHandle::wait()` returns that
+  variant so a pre-response completion can answer the overload `503`, while
+  every other failure stays `RetryExhausted(detail)` and keeps the existing
+  fixed 503 body. `DurableFinalizer::finalize_request` vs
+  `finalize_failed_attempt` separate terminal from retry-cleanup convergence. Every admitted finite or streaming
+  request reaches one terminal state and one settlement/reservation
+  disposition across normal completion, disconnect, cancellation, upstream
+  error/timeout, backpressure, and cancellation racing finalization. A live
+  finalizer write that exhausts its bounded retries records the failure and
+  leaves the durable pending row and active reservation reachable; no accepted
+  command is dropped before admission. `CrashReconciler::reconcile_once`
+  converges those leftovers and crash state at startup to
+  interrupted/released, including active billing reservation splits on
+  interrupted requests, without replay, ledger posting, or double-charge.
 - A terminal detail is sanitized once, in `coordinator/finalization.rs`, before
   it is bound into a durable statement: control characters other than newline
   and tab are dropped, the value is capped at 512 characters, and
@@ -230,14 +273,16 @@ adapts the response, and converges durable state.
   concurrent users cannot both take the final slot and retries never
   double-count. Global usage folds the same attempt rows at terminal
   settlement; absent global rules, no global hold or row is written.
-- Crash recovery converges budget holds without folding usage. A restart
-  interrupts every `pending` request, and the same reconciliation pass
-  releases each active user/instance hold on those requests (`active →
-  released`, never settled): the logical request can never settle
-  afterwards, so the release is compensation, not credit, and unknown
-  upstream usage stays unknown. Settled holds and folded buckets are
-  untouched, and a stale duplicate terminal command conflicts instead of
-  re-folding. A retry under the same proxy ID after interruption is refused
+- Crash recovery converges budget holds and billing reservation splits
+  without folding usage or moving money. A restart interrupts every
+  `pending` request, and the same bounded reconciliation releases each active
+  user/instance hold and each active billing reservation split on those
+  requests (`active → released`, never settled): the logical request can
+  never settle afterwards, so the release is compensation, not credit, and
+  unknown upstream usage stays unknown. Splits left active on already
+  interrupted requests are released on a later bounded pass without posting.
+  Settled holds, settled/released splits, and folded buckets are untouched,
+  and a stale duplicate terminal command conflicts instead of re-folding. A retry under the same proxy ID after interruption is refused
   at the duplicate gate (non-pending requests never re-enter admission), so
   no hold is resurrected on dead work. Cancel terminalizes through the
   normal terminal path and settles the hold conservatively at the held
