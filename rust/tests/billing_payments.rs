@@ -1891,6 +1891,82 @@ async fn topup_terminal_retry_limit_disables_auto_topup_once() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn administrator_grant_form_uses_the_plans_authored_allowance() {
+    let fixture = member_http_fixture().await;
+    let origin = format!("http://{}", fixture.address);
+    let (_, csrf, cookies) = admin_login(&fixture).await;
+    let admin_id = identity::list_users(&fixture.database)
+        .await
+        .expect("users list")
+        .into_iter()
+        .find(|user| user.username == "admin")
+        .expect("bootstrapped admin exists")
+        .id;
+    let service = eggpool::commercial_plan::CommercialPlanService::new(fixture.database.clone());
+    let plan = |id: &str, grant: i64| eggpool::commercial_plan::PlanDefinition {
+        id: id.to_owned(),
+        name: "Allowance Plan".to_owned(),
+        description: String::new(),
+        policy_profile_id: None,
+        price_microdollars: 20_000_000,
+        grant_microdollars: grant,
+        grant_multiplier_bps: None,
+        interval: "month".to_owned(),
+        limits: Vec::new(),
+    };
+    service
+        .create(&admin_id, &plan("grant-plan", 25_000_000))
+        .await
+        .expect("plan with allowance is authored");
+    service
+        .create(&admin_id, &plan("zero-grant-plan", 0))
+        .await
+        .expect("zero-grant plan is authored");
+
+    let referer = format!("{origin}/admin/billing");
+    let granted = browser_form_post(
+        fixture.address,
+        "/admin/billing/grant",
+        &format!(
+            "account_id={}&plan_id=grant-plan&period_start=2026-01-01+00%3A00%3A00&period_end=2027-01-01+00%3A00%3A00&csrf={csrf}",
+            fixture.first_member_id
+        ),
+        Some(&cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert_eq!(response_status(&granted), 303, "{granted}");
+    let balance = ledger::member_balance(&fixture.database, &fixture.first_member_id)
+        .await
+        .expect("balance reads after the grant");
+    assert_eq!(balance.plan_microdollars, 25_000_000);
+
+    let refused = browser_form_post(
+        fixture.address,
+        "/admin/billing/grant",
+        &format!(
+            "account_id={}&plan_id=zero-grant-plan&period_start=2026-01-01+00%3A00%3A00&period_end=2027-01-01+00%3A00%3A00&csrf={csrf}",
+            fixture.first_member_id
+        ),
+        Some(&cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert_eq!(response_status(&refused), 400, "{refused}");
+    assert!(
+        response_body(&refused).contains("no resolvable allowance"),
+        "{refused}"
+    );
+    let balance = ledger::member_balance(&fixture.database, &fixture.first_member_id)
+        .await
+        .expect("balance reads after the refused grant");
+    assert_eq!(balance.plan_microdollars, 25_000_000);
+    stop_member_server(fixture).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn administrator_adjustment_form_accepts_signed_whole_dollars() {
     let fixture = member_http_fixture().await;
     let origin = format!("http://{}", fixture.address);

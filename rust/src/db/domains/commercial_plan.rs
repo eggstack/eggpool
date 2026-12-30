@@ -166,14 +166,17 @@ impl CommercialPlanService {
                 connection.execute(
                     "INSERT INTO commercial_plans(
                         id, name, description, policy_profile_id, price_microdollars,
+                        grant_microdollars, grant_multiplier_bps,
                         interval, version, created_by, updated_by)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?9)",
                     params![
                         definition.id,
                         definition.name,
                         definition.description,
                         definition.policy_profile_id,
                         definition.price_microdollars,
+                        definition.grant_microdollars,
+                        definition.grant_multiplier_bps,
                         definition.interval,
                         actor_id,
                     ],
@@ -218,8 +221,9 @@ impl CommercialPlanService {
                 }
                 let changed = connection.execute(
                     "UPDATE commercial_plans SET name = ?2, description = ?3,
-                            policy_profile_id = ?4, price_microdollars = ?5, interval = ?6,
-                            version = version + 1, updated_by = ?7,
+                            policy_profile_id = ?4, price_microdollars = ?5,
+                            grant_microdollars = ?6, grant_multiplier_bps = ?7,
+                            interval = ?8, version = version + 1, updated_by = ?9,
                             updated_at = datetime('now')
                      WHERE id = ?1",
                     params![
@@ -228,6 +232,8 @@ impl CommercialPlanService {
                         definition.description,
                         definition.policy_profile_id,
                         definition.price_microdollars,
+                        definition.grant_microdollars,
+                        definition.grant_multiplier_bps,
                         definition.interval,
                         actor_id,
                     ],
@@ -320,6 +326,7 @@ impl CommercialPlanService {
             .sql_call(|connection| {
                 let mut statement = connection.prepare(
                     "SELECT id, name, description, policy_profile_id, price_microdollars,
+                            grant_microdollars, grant_multiplier_bps,
                             interval, version, created_by, updated_by, created_at, updated_at
                      FROM commercial_plans ORDER BY id",
                 )?;
@@ -331,12 +338,14 @@ impl CommercialPlanService {
                             description: row.get(2)?,
                             policy_profile_id: row.get(3)?,
                             price_microdollars: row.get(4)?,
-                            interval: row.get(5)?,
-                            version: row.get(6)?,
-                            created_by: row.get(7)?,
-                            updated_by: row.get(8)?,
-                            created_at: row.get(9)?,
-                            updated_at: row.get(10)?,
+                            grant_microdollars: row.get(5)?,
+                            grant_multiplier_bps: row.get(6)?,
+                            interval: row.get(7)?,
+                            version: row.get(8)?,
+                            created_by: row.get(9)?,
+                            updated_by: row.get(10)?,
+                            created_at: row.get(11)?,
+                            updated_at: row.get(12)?,
                         })
                     })?
                     .collect::<Result<Vec<_>, _>>()
@@ -352,6 +361,7 @@ impl CommercialPlanService {
                 let plans = {
                     let mut statement = connection.prepare(
                         "SELECT id, name, description, policy_profile_id, price_microdollars,
+                                grant_microdollars, grant_multiplier_bps,
                                 interval, version, created_by, updated_by, created_at, updated_at
                          FROM commercial_plans ORDER BY id",
                     )?;
@@ -363,12 +373,14 @@ impl CommercialPlanService {
                                 description: row.get(2)?,
                                 policy_profile_id: row.get(3)?,
                                 price_microdollars: row.get(4)?,
-                                interval: row.get(5)?,
-                                version: row.get(6)?,
-                                created_by: row.get(7)?,
-                                updated_by: row.get(8)?,
-                                created_at: row.get(9)?,
-                                updated_at: row.get(10)?,
+                                grant_microdollars: row.get(5)?,
+                                grant_multiplier_bps: row.get(6)?,
+                                interval: row.get(7)?,
+                                version: row.get(8)?,
+                                created_by: row.get(9)?,
+                                updated_by: row.get(10)?,
+                                created_at: row.get(11)?,
+                                updated_at: row.get(12)?,
                             })
                         })?
                         .collect::<Result<Vec<_>, _>>()?
@@ -837,6 +849,7 @@ fn read_plan_with_lock(
 ) -> Result<Option<CommercialPlan>, sql::Error> {
     let query = format!(
         "SELECT id, name, description, policy_profile_id, price_microdollars,
+                grant_microdollars, grant_multiplier_bps,
                 interval, version, created_by, updated_by, created_at, updated_at
          FROM commercial_plans WHERE id = ?1{lock}"
     );
@@ -848,12 +861,14 @@ fn read_plan_with_lock(
                 description: row.get(2)?,
                 policy_profile_id: row.get(3)?,
                 price_microdollars: row.get(4)?,
-                interval: row.get(5)?,
-                version: row.get(6)?,
-                created_by: row.get(7)?,
-                updated_by: row.get(8)?,
-                created_at: row.get(9)?,
-                updated_at: row.get(10)?,
+                grant_microdollars: row.get(5)?,
+                grant_multiplier_bps: row.get(6)?,
+                interval: row.get(7)?,
+                version: row.get(8)?,
+                created_by: row.get(9)?,
+                updated_by: row.get(10)?,
+                created_at: row.get(11)?,
+                updated_at: row.get(12)?,
             })
         })
         .optional()

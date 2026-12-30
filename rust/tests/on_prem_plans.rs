@@ -134,6 +134,8 @@ fn plan_definition(id: &str, day_requests: i64) -> PlanDefinition {
         description: "A starter plan".to_owned(),
         policy_profile_id: None,
         price_microdollars: 0,
+        grant_microdollars: 0,
+        grant_multiplier_bps: None,
         interval: "none".to_owned(),
         limits: vec![
             CommercialPlanLimit {
@@ -1121,6 +1123,73 @@ async fn a_profileless_plan_keeps_the_members_own_profile_for_rate_tiers() {
         own_tier,
         "the member's own profile still supplies the prepaid rate tier"
     );
+    fixture.database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn plans_store_and_resolve_their_grant_allowance() {
+    let fixture = fixture().await;
+    let plans = CommercialPlanService::new(fixture.database.clone());
+
+    let mut definition = plan_definition("allowance", 2);
+    definition.price_microdollars = 20_000_000;
+    definition.grant_multiplier_bps = Some(15_000);
+    plans
+        .create("plan-admin", &definition)
+        .await
+        .expect("plan with multiplier allowance created");
+    let stored = plans
+        .show("allowance")
+        .await
+        .expect("plan with grant fields reads back");
+    assert_eq!(stored.plan.grant_microdollars, 0);
+    assert_eq!(stored.plan.grant_multiplier_bps, Some(15_000));
+    let opened = eggpool::billing::ledger::open_plan_period(
+        &fixture.database,
+        eggpool::billing::ledger::PlanGrantRequest {
+            account_id: "plan-member",
+            plan_id: "allowance",
+            actor: "plan-admin",
+            period_start: "2026-01-01 00:00:00",
+            period_end: "2027-01-01 00:00:00",
+            rail_reference: None,
+            rail_amount_microdollars: None,
+        },
+    )
+    .await
+    .expect("period opens with the multiplier allowance");
+    assert_eq!(opened.grant_microdollars, 30_000_000);
+
+    let mut absolute = plan_definition("absolute", 2);
+    absolute.grant_microdollars = 12_500_000;
+    absolute.grant_multiplier_bps = Some(50_000);
+    plans
+        .create("plan-admin", &absolute)
+        .await
+        .expect("plan with absolute allowance created");
+    let stored = plans.show("absolute").await.expect("plan reads back");
+    assert_eq!(stored.plan.grant_microdollars, 12_500_000);
+    assert_eq!(stored.plan.grant_multiplier_bps, Some(50_000));
+    let resolved = eggpool::billing::ledger::resolve_grant(
+        stored.plan.price_microdollars,
+        stored.plan.grant_microdollars,
+        stored.plan.grant_multiplier_bps,
+    )
+    .expect("absolute allowance wins");
+    assert_eq!(resolved, 12_500_000);
+
+    let mut negative = plan_definition("negative-grant", 2);
+    negative.grant_microdollars = -1;
+    assert!(matches!(
+        plans.create("plan-admin", &negative).await,
+        Err(CommercialPlanError::InvalidPlan)
+    ));
+    let mut zero_multiplier = plan_definition("zero-multiplier", 2);
+    zero_multiplier.grant_multiplier_bps = Some(0);
+    assert!(matches!(
+        plans.create("plan-admin", &zero_multiplier).await,
+        Err(CommercialPlanError::InvalidPlan)
+    ));
     fixture.database.close().await.unwrap();
 }
 

@@ -76,6 +76,13 @@ pub struct PlanDefinition {
     pub description: String,
     pub policy_profile_id: Option<String>,
     pub price_microdollars: i64,
+    /// The frozen dollar allowance the plan grants when a period opens, in
+    /// microdollars. Zero leaves the allowance to `grant_multiplier_bps`.
+    pub grant_microdollars: i64,
+    /// An optional basis-point multiplier over the price, used only when
+    /// `grant_microdollars` is zero. It describes the allowance; it is not the
+    /// authority (ADR-0015 decision 3).
+    pub grant_multiplier_bps: Option<i64>,
     pub interval: String,
     pub limits: Vec<CommercialPlanLimit>,
 }
@@ -90,6 +97,8 @@ impl PlanDefinition {
             && self.name.len() <= 64
             && self.description.len() <= 512
             && self.price_microdollars >= 0
+            && self.grant_microdollars >= 0
+            && self.grant_multiplier_bps.is_none_or(|bps| bps > 0)
             && PLAN_INTERVALS.contains(&self.interval.as_str())
     }
 
@@ -128,6 +137,8 @@ pub struct CommercialPlan {
     pub description: String,
     pub policy_profile_id: Option<String>,
     pub price_microdollars: i64,
+    pub grant_microdollars: i64,
+    pub grant_multiplier_bps: Option<i64>,
     pub interval: String,
     pub version: i64,
     pub created_by: Option<String>,

@@ -1207,7 +1207,7 @@ async fn the_pricing_page_publishes_the_plan_offer_and_the_active_rates() {
         .await
         .expect("the pricing fixture is inserted");
 
-    let app = build_router(app_state(public_config(), database).await);
+    let app = build_router(app_state(public_config(), database.clone()).await);
     let (status, _headers, body) = get(&app, "/site/pricing").await;
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("M021 Starter"), "{body}");
@@ -1215,7 +1215,8 @@ async fn the_pricing_page_publishes_the_plan_offer_and_the_active_rates() {
     assert!(body.contains("100 requests"), "{body}");
     assert!(body.contains("5,000,000 tokens"), "{body}");
     assert!(body.contains("4 concurrent requests"), "{body}");
-    assert!(body.contains("a 60 usage cap"), "{body}");
+    assert!(body.contains("a usage cap of 60"), "{body}");
+    assert!(!body.contains("a usage cap of 60 USD"), "{body}");
     assert!(body.contains("per day"), "{body}");
     assert!(body.contains("Metered rates"), "{body}");
     assert!(body.contains("m021-model"), "{body}");
@@ -1236,6 +1237,24 @@ async fn the_pricing_page_publishes_the_plan_offer_and_the_active_rates() {
             "the pricing page discloses {forbidden}: {body}"
         );
     }
+
+    database
+        .call(|connection| {
+            connection.execute(
+                "UPDATE public_site_state SET currency_label = 'USD' WHERE singleton = 1",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the currency label is configured");
+    let (status, _headers, body) = get(&app, "/site/pricing").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("a usage cap of 60 USD"), "{body}");
+    assert!(
+        body.contains(r#"<span class="site-plan-currency">USD</span>"#),
+        "{body}"
+    );
 }
 
 // ---------------------------------------------------------------------------

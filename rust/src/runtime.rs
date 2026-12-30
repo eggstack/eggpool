@@ -1239,10 +1239,13 @@ async fn users(path: &Path, command: crate::cli::UsersCommand) -> Result<(), Boo
                     }
                     for plan in plans {
                         println!(
-                            "{}  {}  price={} microdollars  interval={}  profile={}",
+                            "{}  {}  price={} microdollars  grant={} microdollars  multiplier={}  interval={}  profile={}",
                             plan.id,
                             plan.name,
                             plan.price_microdollars,
+                            plan.grant_microdollars,
+                            plan.grant_multiplier_bps
+                                .map_or_else(|| "-".to_owned(), |bps| format!("{bps} bps")),
                             plan.interval,
                             plan.policy_profile_id.as_deref().unwrap_or("-"),
                         );
@@ -1259,6 +1262,14 @@ async fn users(path: &Path, command: crate::cli::UsersCommand) -> Result<(), Boo
                     println!(
                         "  price: {} microdollars (display metadata, not an invoice)",
                         detail.plan.price_microdollars
+                    );
+                    println!("  grant: {} microdollars", detail.plan.grant_microdollars);
+                    println!(
+                        "  grant multiplier: {}",
+                        detail
+                            .plan
+                            .grant_multiplier_bps
+                            .map_or_else(|| "-".to_owned(), |bps| format!("{bps} bps"))
                     );
                     println!("  interval: {}", detail.plan.interval);
                     println!(
@@ -3399,6 +3410,8 @@ fn plan_definition(
         description: args.description.clone(),
         policy_profile_id: args.policy_profile_id.clone(),
         price_microdollars: args.price_microdollars,
+        grant_microdollars: args.grant_microdollars,
+        grant_multiplier_bps: args.grant_multiplier_bps,
         interval: args.interval.clone(),
         limits,
     })

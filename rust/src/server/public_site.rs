@@ -2666,7 +2666,7 @@ fn render_plan_cards(
         let interval = interval_markup(&plan.interval);
         let mut limits = String::new();
         for limit in &plan.limits {
-            let phrase = plan_limit_phrase(limit);
+            let phrase = plan_limit_phrase(limit, currency_label);
             if phrase.is_empty() {
                 continue;
             }
@@ -2698,7 +2698,13 @@ fn interval_markup(interval: &str) -> String {
 }
 
 /// One published cap row, in the words a buyer reads.
-fn plan_limit_phrase(limit: &crate::public_site_content::PublicPlanLimit) -> String {
+///
+/// A spend cap keeps its unit in wording: the configured currency label is
+/// appended when the operator set one, and never invented when it is absent.
+fn plan_limit_phrase(
+    limit: &crate::public_site_content::PublicPlanLimit,
+    currency_label: Option<&str>,
+) -> String {
     let mut caps: Vec<String> = Vec::new();
     if let Some(value) = limit.max_requests {
         caps.push(format!("{} requests", group_digits(value)));
@@ -2710,7 +2716,13 @@ fn plan_limit_phrase(limit: &crate::public_site_content::PublicPlanLimit) -> Str
         caps.push(format!("{} concurrent requests", group_digits(value)));
     }
     if let Some(value) = limit.max_microdollars {
-        caps.push(format!("a {} usage cap", decimal_microdollars(value)));
+        let amount = decimal_microdollars(value);
+        caps.push(
+            match currency_label.filter(|label| !label.trim().is_empty()) {
+                Some(label) => format!("a usage cap of {amount} {label}"),
+                None => format!("a usage cap of {amount}"),
+            },
+        );
     }
     if caps.is_empty() {
         return String::new();
@@ -4412,15 +4424,20 @@ fn render_period_traffic(
                     published,
                 ));
             }
-            None => html.push_str(&format!(
-                r#"<p class="site-note">No {} were recorded for this period.</p>"#,
-                html_escape(metric.empty_note().to_lowercase())
-            )),
+            None => html.push_str(&render_empty_metric_note(metric)),
         }
         html.push_str("</div>");
     }
     html.push_str("</div></section>");
     html
+}
+
+/// One metric panel's empty-state sentence.
+fn render_empty_metric_note(metric: TrafficMetric) -> String {
+    format!(
+        r#"<p class="site-note">{}</p>"#,
+        html_escape(metric.empty_note())
+    )
 }
 
 /// The models' own leaderboard: one card per model.
@@ -5607,8 +5624,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{
-        PageValidator, PublishedRead, benchmark_scalar, catalog_rows_to_parse, group_digits,
-        parse_published_facts, percent_decode, plan_limit_phrase, render_model_methodology,
+        PageValidator, PublishedRead, TrafficMetric, benchmark_scalar, catalog_rows_to_parse,
+        group_digits, parse_published_facts, percent_decode, plan_limit_phrase,
+        render_empty_metric_note, render_model_methodology, render_plan_cards,
         render_stats_methodology,
     };
 
@@ -5736,18 +5754,62 @@ mod tests {
 
     #[test]
     fn a_plan_window_scopes_every_published_cap() {
-        let phrase = plan_limit_phrase(&crate::public_site_content::PublicPlanLimit {
-            model_id: None,
-            window: "day".to_owned(),
-            max_requests: Some(500),
-            max_tokens: Some(2_000_000),
-            max_microdollars: None,
-            max_concurrent: Some(4),
-        });
+        let phrase = plan_limit_phrase(
+            &crate::public_site_content::PublicPlanLimit {
+                model_id: None,
+                window: "day".to_owned(),
+                max_requests: Some(500),
+                max_tokens: Some(2_000_000),
+                max_microdollars: None,
+                max_concurrent: Some(4),
+            },
+            None,
+        );
         assert_eq!(
             phrase,
             "per day: 500 requests · 2,000,000 tokens · 4 concurrent requests"
         );
+    }
+
+    #[test]
+    fn a_plan_spend_cap_names_the_configured_currency_without_inventing_one() {
+        let limit = crate::public_site_content::PublicPlanLimit {
+            model_id: None,
+            window: "month".to_owned(),
+            max_requests: None,
+            max_tokens: None,
+            max_microdollars: Some(60_000_000),
+            max_concurrent: None,
+        };
+        assert_eq!(
+            plan_limit_phrase(&limit, Some("USD")),
+            "per month: a usage cap of 60 USD"
+        );
+        assert_eq!(
+            plan_limit_phrase(&limit, None),
+            "per month: a usage cap of 60"
+        );
+        let plan = crate::public_site_content::PublicPlan {
+            id: "starter".to_owned(),
+            name: "Starter".to_owned(),
+            description: "A plan".to_owned(),
+            price_microdollars: 15_000_000,
+            interval: "month".to_owned(),
+            limits: vec![limit],
+        };
+        let html = render_plan_cards(&[plan], Some("USD"), false);
+        assert!(html.contains("a usage cap of 60 USD"), "{html}");
+    }
+
+    #[test]
+    fn an_empty_metric_panel_states_one_complete_sentence() {
+        let note = render_empty_metric_note(TrafficMetric::Requests);
+        assert_eq!(
+            note,
+            r#"<p class="site-note">No requests were recorded in this window.</p>"#
+        );
+        assert!(!note.contains("No no"), "{note}");
+        assert!(!note.contains("for this period"), "{note}");
     }
 
     #[test]

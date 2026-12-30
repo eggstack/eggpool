@@ -14,6 +14,29 @@ fn money(microdollars: i64) -> String {
     format!("{unit}{dollars}.{cents:02}")
 }
 
+/// Render one microdollar amount with its fractional precision intact.
+///
+/// Tariff and settlement amounts can be smaller than one cent, so this keeps
+/// at least two and at most six decimal places and trims only trailing zeros.
+/// Integer arithmetic only: a money value is never a float.
+pub(in crate::server::dashboard) fn precise_money(microdollars: i64) -> String {
+    let negative = microdollars < 0;
+    let magnitude = microdollars.unsigned_abs();
+    let dollars = magnitude / 1_000_000;
+    let fraction = magnitude % 1_000_000;
+    let fractional = format!("{fraction:06}");
+    let trimmed = fractional.trim_end_matches('0');
+    let digits = if trimmed.is_empty() {
+        "00".to_owned()
+    } else if trimmed.len() == 1 {
+        format!("{trimmed}0")
+    } else {
+        trimmed.to_owned()
+    };
+    let unit = if negative { "-$" } else { "$" };
+    format!("{unit}{dollars}.{digits}")
+}
+
 /// A body row that says the table has no row to show.
 ///
 /// An empty `<tbody>` beneath a header reads as a rendering fault rather
@@ -68,7 +91,15 @@ fn render_tariff_rows(tariffs: &[crate::billing::tariff::TariffListingEntry]) ->
                 crate::billing::tariff::TariffPriceStatus::Unpriced => "unpriced",
             };
             let amount = |value: Option<i64>| {
-                value.map_or_else(|| "—".to_owned(), |value| value.to_string())
+                value.map_or_else(
+                    || "—".to_owned(),
+                    |value| {
+                        format!(
+                            r#"<span title="{value} microdollars per million tokens">{}</span>"#,
+                            precise_money(value)
+                        )
+                    },
+                )
             };
             format!(
                 r#"<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>"#,
@@ -203,9 +234,10 @@ pub(in crate::server::dashboard) fn render_billing_admin(inputs: BillingAdminInp
                 String::new()
             };
             format!(
-                r#"<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{retry}</td></tr>"#,
+                r#"<tr><td>{}</td><td>{}</td><td>{}</td><td title="{} microdollars">{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{retry}</td></tr>"#,
                 html_escape(&row.settlement_id), html_escape(&row.request_id),
                 html_escape(&row.user_id), row.amount_microdollars,
+                precise_money(row.amount_microdollars),
                 if row.free { "yes" } else { "no" }, html_escape(&row.state),
                 row.attempts, row.last_outcome.as_deref().map(html_escape).unwrap_or_else(|| "—".to_owned()),
             )
@@ -289,18 +321,17 @@ pub(in crate::server::dashboard) fn render_billing_admin(inputs: BillingAdminInp
     format!(
         r#"<section class="panel"><h1>Billing</h1><p>Active tariff revision: <strong>{revision}</strong></p>
         <h2>Billing diagnostics</h2>{diagnostic_summary}
-        <h2>Prepaid accounting</h2>{accounting_note}
-        <h2>Balances</h2><div class="table-scroll">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Member</th><th>Account</th><th>Plan allowance</th><th>Prepaid</th><th>Period ends</th><th>Overflow</th><th>Cache</th></tr></thead><tbody>{balance_rows}</tbody></table></div>
-        <h2>Reconciliation</h2>{reconciliation_note}
-        <h2>Grant a plan allowance</h2><form method="post" action="/admin/billing/grant"><input type="hidden" name="csrf" value="{}"><p><label>Account ID <input name="account_id" required maxlength="128"></label> <label>Plan ID <input name="plan_id" required maxlength="128"></label></p><p><label>Period start (UTC) <input name="period_start" required maxlength="32" placeholder="YYYY-MM-DD HH:MM:SS"></label> <label>Period end (UTC) <input name="period_end" required maxlength="32" placeholder="YYYY-MM-DD HH:MM:SS"></label></p><button type="submit">Open the period and post the grant</button></form>
-        <h2>Adjust a bucket</h2><form method="post" action="/admin/billing/adjustment"><input type="hidden" name="csrf" value="{}"><p><label>Account ID <input name="account_id" required maxlength="128"></label> <label>Bucket <select name="bucket"><option value="prepaid">Prepaid</option><option value="plan_allowance">Plan allowance</option></select></label> <label>Amount (dollars, negative to debit) <input name="amount_dollars" type="number" step="1" required></label> <label>Reason <input name="reason" maxlength="128"></label></p><button type="submit">Post adjustment</button></form>
-        <h2>Payment boundary</h2>{payments_summary}
-        <h2>Pending and failed top-ups</h2><div class="table-scroll">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Request</th><th>Account</th><th>Amount</th><th>State</th><th>Attempts</th><th>Last outcome</th><th>Action</th></tr></thead><tbody>{topup_rows}</tbody></table></div>
-        <h2>Current tariff</h2><div class="table-scroll">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Provider</th><th>Model</th><th>Input</th><th>Output</th><th>Cache read</th><th>Cache write</th><th>Status</th></tr></thead><tbody>{tariff_rows}</tbody></table></div>
-        <h2>Set tariff path</h2><p>A catalogued path without a complete tariff is unpriced, not free. Mark a path free only with a complete zero-price row.</p><form method="post" action="/admin/billing/tariff"><input type="hidden" name="csrf" value="{}">
-        <p><label>Provider <input name="provider_id" required maxlength="2048"></label> <label>Model <input name="model_id" required maxlength="2048"></label></p>
-        <p><label>Input price <input type="number" min="0" name="input_price" required></label> <label>Output price <input type="number" min="0" name="output_price" required></label> <label>Cache-read price <input type="number" min="0" name="cache_read_price" required></label> <label>Cache-write price <input type="number" min="0" name="cache_write_price" required></label> <label><input type="checkbox" name="free"> Free</label></p><button type="submit">Create tariff revision</button></form>
-        <h2>Recent settlements</h2><div class="table-scroll">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Settlement</th><th>Request</th><th>User</th><th>Microdollars</th><th>Free</th><th>State</th><th>Attempts</th><th>Last outcome</th><th>Action</th></tr></thead><tbody>{settlement_rows}</tbody></table></div></section>"#,
+        <h2>Prepaid accounting</h2>{accounting_note}</section>
+        <section class="panel"><h2>Balances</h2><div class="table-scroll">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Member</th><th>Account</th><th>Plan allowance</th><th>Prepaid</th><th>Period ends (UTC)</th><th>Overflow</th><th>Cache</th></tr></thead><tbody>{balance_rows}</tbody></table></div>
+        <h2>Reconciliation</h2>{reconciliation_note}</section>
+        <section class="panel"><h2>Grant a plan allowance</h2><p>The amount comes from the plan's stored allowance, not from this form. Configure the allowance or multiplier on <a href="/admin/plans">Plans</a>; a plan with no resolvable allowance cannot open a period.</p><form method="post" action="/admin/billing/grant"><input type="hidden" name="csrf" value="{}"><div class="form-stack"><div class="form-field"><label>Account ID <input name="account_id" required maxlength="128"></label></div><div class="form-field"><label>Plan ID <input name="plan_id" required maxlength="128"></label></div><div class="form-field"><label>Period start (UTC) <input name="period_start" required maxlength="32" placeholder="YYYY-MM-DD HH:MM:SS"></label></div><div class="form-field"><label>Period end (UTC) <input name="period_end" required maxlength="32" placeholder="YYYY-MM-DD HH:MM:SS"></label></div></div><button type="submit">Open the period and post the grant</button></form></section>
+        <section class="panel"><h2>Adjust a bucket</h2><form method="post" action="/admin/billing/adjustment"><input type="hidden" name="csrf" value="{}"><div class="form-stack"><div class="form-field"><label>Account ID <input name="account_id" required maxlength="128"></label></div><div class="form-field"><label>Bucket <select name="bucket"><option value="prepaid">Prepaid</option><option value="plan_allowance">Plan allowance</option></select></label></div><div class="form-field"><label>Amount (whole dollars, negative to debit) <input name="amount_dollars" type="number" step="1" required></label></div><div class="form-field"><label>Reason <input name="reason" maxlength="128"></label></div></div><button type="submit">Post adjustment</button></form></section>
+        <section class="panel"><h2>Payment boundary</h2>{payments_summary}
+        <h2>Pending and failed top-ups</h2><div class="table-scroll">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Request</th><th>Account</th><th>Amount</th><th>State</th><th>Attempts</th><th>Last outcome</th><th>Action</th></tr></thead><tbody>{topup_rows}</tbody></table></div></section>
+        <section class="panel"><h2>Current tariff</h2><p>Tariff prices are stored in integer microdollars per million tokens and shown here in dollars (1,000,000 microdollars = $1.00). Hover a price for its stored microdollar value.</p><div class="table-scroll">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Provider</th><th>Model</th><th>Input ($/1M tokens)</th><th>Output ($/1M tokens)</th><th>Cache read ($/1M tokens)</th><th>Cache write ($/1M tokens)</th><th>Status</th></tr></thead><tbody>{tariff_rows}</tbody></table></div>
+        <h2>Set tariff path</h2><p>Enter prices in integer microdollars per million tokens; 1,000,000 microdollars is $1.00, so $3.00 per million tokens is 3000000. A catalogued path without a complete tariff is unpriced, not free. Mark a path free only with a complete zero-price row.</p><form method="post" action="/admin/billing/tariff"><input type="hidden" name="csrf" value="{}">
+        <div class="form-stack"><div class="form-field"><label>Provider <input name="provider_id" required maxlength="2048"></label></div><div class="form-field"><label>Model <input name="model_id" required maxlength="2048"></label></div><div class="form-field"><label>Input price (microdollars per 1M tokens) <input type="number" min="0" name="input_price" required></label></div><div class="form-field"><label>Output price (microdollars per 1M tokens) <input type="number" min="0" name="output_price" required></label></div><div class="form-field"><label>Cache-read price (microdollars per 1M tokens) <input type="number" min="0" name="cache_read_price" required></label></div><div class="form-field"><label>Cache-write price (microdollars per 1M tokens) <input type="number" min="0" name="cache_write_price" required></label></div></div><p><label><input type="checkbox" name="free"> Free</label></p><button type="submit">Create tariff revision</button></form></section>
+        <section class="panel"><h2>Recent settlements</h2><p>Amounts are shown in dollars with microdollar precision; hover a value for its stored integer microdollars.</p><div class="table-scroll">{DASHBOARD_TABLE_OPEN}<thead><tr><th>Settlement</th><th>Request</th><th>User</th><th>Amount ($)</th><th>Free</th><th>State</th><th>Attempts</th><th>Last outcome</th><th>Action</th></tr></thead><tbody>{settlement_rows}</tbody></table></div></section>"#,
         html_escape(csrf),
         html_escape(csrf),
         html_escape(csrf),
@@ -522,11 +553,22 @@ pub(in crate::server::dashboard) fn render_member_billing(
         selected_plan_only = selected_plan_only,
         selected_prepaid_first = selected_prepaid_first,
     );
+    let overflow_checked = if balance.overflow_enabled {
+        " checked"
+    } else {
+        ""
+    };
+    let overflow_form = format!(
+        r#"<form class="site-form" method="post" action="/account/billing/overflow"><input type="hidden" name="csrf" value="{csrf}"><p><label><input type="checkbox" name="enabled"{overflow_checked}> Overflow: use prepaid balance when the plan allowance cannot cover a request</label></p><p>When unchecked, requests are limited to the plan allowance and the prepaid balance is not used.</p><button type="submit">Save overflow</button></form>"#,
+        csrf = html_escape(csrf),
+        overflow_checked = overflow_checked,
+    );
     let balance_body = format!(
-        "<ul class=\"site-list\"><li>Plan allowance: <strong>{plan}</strong></li><li>Prepaid balance: <strong>{prepaid}</strong></li><li>Current plan period ends: {period_end}</li></ul>{spend_form}",
+        "<ul class=\"site-list\"><li>Plan allowance: <strong>{plan}</strong></li><li>Prepaid balance: <strong>{prepaid}</strong></li><li>Current plan period ends (UTC): {period_end}</li></ul>{overflow_form}{spend_form}",
         plan = money(balance.plan_microdollars),
         prepaid = money(balance.prepaid_microdollars),
         period_end = period_end,
+        overflow_form = overflow_form,
         spend_form = spend_form,
     );
     let funds_body = format!(
@@ -617,7 +659,52 @@ mod tests {
         assert!(html.contains("same work may therefore cost more"));
         assert!(html.contains("unused plan allowance untouched"));
         assert!(html.contains("free model consumes neither source"));
-        assert!(!html.contains("/account/billing/overflow"));
+        assert!(html.contains(r#"action="/account/billing/overflow""#));
+        assert!(html.contains(r#"name="enabled" checked"#));
+        assert!(html.contains("Current plan period ends (UTC): no open period"));
+    }
+
+    #[test]
+    fn member_billing_overflow_toggle_reflects_a_disabled_balance() {
+        let balance = crate::billing::ledger::MemberBalance {
+            account_id: "member-1".to_owned(),
+            plan_microdollars: 10_000_000,
+            prepaid_microdollars: 5_000_000,
+            period_end: Some("2027-01-30 00:00:00".to_owned()),
+            overflow_enabled: false,
+            auto_topup_enabled: false,
+            auto_topup_amount_microdollars: None,
+            auto_topup_threshold_microdollars: None,
+        };
+        let preference = SpendPreferenceState {
+            preference: SpendPreference::PlanOnly,
+            until: None,
+            acknowledged_at: None,
+            effective_order: SpendOrder::PlanFirst,
+        };
+        let payments = PaymentsAdminFacts::default();
+        let html = render_member_billing(
+            MemberBillingInputs {
+                balance: &balance,
+                preference: &preference,
+                consent_current: false,
+                history: &[],
+                plans: &[],
+                payments: &payments,
+                csrf: "csrf",
+            },
+            MemberVocabulary::Public,
+        );
+        assert!(html.contains(r#"action="/account/billing/overflow""#));
+        assert!(html.contains(r#"name="enabled">"#), "{html}");
+        assert!(!html.contains(r#"name="enabled" checked"#), "{html}");
+        assert!(html.contains("Current plan period ends (UTC): 2027-01-30 00:00:00"));
+        assert!(
+            html.contains(
+                "class=\"site-form\" method=\"post\" action=\"/account/billing/overflow\""
+            ),
+            "{html}"
+        );
     }
 
     #[test]
@@ -725,5 +812,14 @@ mod tests {
         }
         assert!(rendered.contains("<td>unpriced</td>"));
         assert!(rendered.contains("<td>—</td>"));
+        assert!(
+            rendered.contains("$0.00001"),
+            "small tariff prices keep microdollar precision: {rendered}"
+        );
+        assert!(rendered.contains("$0.00"), "{rendered}");
+        assert!(
+            rendered.contains(r#"title="10 microdollars per million tokens""#),
+            "{rendered}"
+        );
     }
 }

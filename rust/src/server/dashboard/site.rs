@@ -526,6 +526,8 @@ pub(in crate::server) struct PlanAuthoringForm {
     name: Option<String>,
     description: Option<String>,
     price_microdollars: Option<String>,
+    grant_microdollars: Option<String>,
+    grant_multiplier_bps: Option<String>,
     interval: Option<String>,
     policy_profile_id: Option<String>,
     limits: Option<String>,
@@ -567,6 +569,38 @@ fn plan_definition(
     if price_microdollars < 0 {
         return Err("The price must not be negative.");
     }
+    let grant = form
+        .grant_microdollars
+        .as_deref()
+        .unwrap_or_default()
+        .trim();
+    let grant_microdollars = if grant.is_empty() {
+        0
+    } else {
+        grant
+            .parse::<i64>()
+            .map_err(|_| "The plan allowance must be a whole number of microdollars.")?
+    };
+    if grant_microdollars < 0 {
+        return Err("The plan allowance must not be negative.");
+    }
+    let multiplier = form
+        .grant_multiplier_bps
+        .as_deref()
+        .unwrap_or_default()
+        .trim();
+    let grant_multiplier_bps = if multiplier.is_empty() {
+        None
+    } else {
+        Some(
+            multiplier
+                .parse::<i64>()
+                .map_err(|_| "The allowance multiplier must be a whole number of basis points.")?,
+        )
+    };
+    if grant_multiplier_bps.is_some_and(|bps| bps <= 0) {
+        return Err("The allowance multiplier must be positive.");
+    }
     let interval =
         crate::commercial_plan::parse_interval(form.interval.as_deref().unwrap_or("none").trim())
             .map_err(|_| "The interval must be one of none, day, week, or month.")?;
@@ -593,6 +627,8 @@ fn plan_definition(
         description: description.to_owned(),
         policy_profile_id,
         price_microdollars,
+        grant_microdollars,
+        grant_multiplier_bps,
         interval,
         limits,
     })

@@ -369,6 +369,9 @@ pub(in crate::server) async fn grant_account_allowance(
     .await
     {
         Ok(_) => Redirect::to("/admin/billing").into_response(),
+        Err(crate::billing::BillingError::InvalidAmount) => bad_form(
+            "The plan has no resolvable allowance; set its allowance or multiplier on /admin/plans before opening a period.",
+        ),
         Err(error) => refusal(error, "Could not open that plan period."),
     }
 }

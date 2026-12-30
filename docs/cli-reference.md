@@ -127,10 +127,10 @@ response, no credential, and no member identity.
 | `eggpool users budget remove USER --window day\|month` | Remove the matching user/model budget rule |
 | `eggpool users global-budget set --window day\|month` | Set an instance-wide ceiling intersected with every per-user rule (`--model-id` scopes an exact model; `--enforcement hard\|estimated`, default `estimated`) |
 | `eggpool users global-budget remove --window day\|month` | Remove the matching instance-wide ceiling |
-| `eggpool users plan create ID --name NAME [--description TEXT] [--policy-profile-id ID] [--price-microdollars N] [--interval none|day|week|month] [--limit KEY=VALUE,...]` | Create a commercial plan. A limit is a comma-separated list of `window`, `model_id`, `max_requests`, `max_tokens`, `max_microdollars`, `max_concurrent`, and `enforcement`; repeat `--limit` for several limits |
-| `eggpool users plan update ID --name NAME [--limit KEY=VALUE,...]` | Replace a plan's metadata and limits |
-| `eggpool users plan list` | List every plan with its price, interval, and profile |
-| `eggpool users plan show ID` | Show one plan and its per-window limits |
+| `eggpool users plan create ID --name NAME [--description TEXT] [--policy-profile-id ID] [--price-microdollars N] [--grant-microdollars N] [--grant-multiplier-bps N] [--interval none|day|week|month] [--limit KEY=VALUE,...]` | Create a commercial plan. `--grant-microdollars` is the allowance a period opens with; `--grant-multiplier-bps` applies only when the absolute grant is zero. A limit is a comma-separated list of `window`, `model_id`, `max_requests`, `max_tokens`, `max_microdollars`, `max_concurrent`, and `enforcement`; repeat `--limit` for several limits |
+| `eggpool users plan update ID --name NAME [--description TEXT] [--policy-profile-id ID] [--price-microdollars N] [--grant-microdollars N] [--grant-multiplier-bps N] [--interval none|day|week|month] [--limit KEY=VALUE,...]` | Replace a plan's metadata, allowance, and limits; it accepts the same fields as create |
+| `eggpool users plan list` | List every plan with its price, grant, multiplier, interval, and profile |
+| `eggpool users plan show ID` | Show one plan, its grant and multiplier, and its per-window limits |
 | `eggpool users plan assign USER --plan-id ID [--expected-version N]` | Assign a plan to a user. The assignment materializes the plan's rules and profile in one transaction; `--expected-version` fails closed when the stored version no longer matches |
 | `eggpool users plan unassign USER` | Clear a user's plan and restore the profile the plan overwrote |
 | `eggpool users plan remove ID` | Delete a plan that is not assigned to any user |

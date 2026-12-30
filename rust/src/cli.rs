@@ -368,6 +368,14 @@ pub struct UserPlanCreateArgs {
     /// Display metadata only. Nothing charges anybody.
     #[arg(long, default_value_t = 0)]
     pub price_microdollars: i64,
+    /// Frozen allowance the plan grants when a period opens, in microdollars.
+    /// Zero leaves it to --grant-multiplier-bps.
+    #[arg(long, default_value_t = 0)]
+    pub grant_microdollars: i64,
+    /// Allowance multiplier in basis points over the plan price, applied when
+    /// --grant-microdollars is zero. For example, 15000 is 150%.
+    #[arg(long)]
+    pub grant_multiplier_bps: Option<i64>,
     /// Display metadata only.
     #[arg(
         long,

@@ -3020,13 +3020,21 @@ async fn an_administrator_authors_and_updates_a_plan_from_the_console() {
         plans.contains("/admin/plans/create"),
         "the plans page offers the create form: {plans}"
     );
+    assert!(
+        plans.contains(r#"name="grant_microdollars""#),
+        "the plan form offers the allowance field: {plans}"
+    );
+    assert!(
+        plans.contains(r#"name="grant_multiplier_bps""#),
+        "the plan form offers the allowance multiplier field: {plans}"
+    );
     let field = hidden_csrf(&plans);
 
     let created = browser_form_post(
         address,
         "/admin/plans/create",
         &format!(
-            "plan_id=m021-plan&name=M021+Console+Plan&description=A+console+plan&price_microdollars=15000000&interval=month&limits=window%3Dday%2Cmax_requests%3D100&csrf={field}"
+            "plan_id=m021-plan&name=M021+Console+Plan&description=A+console+plan&price_microdollars=15000000&grant_microdollars=25000000&grant_multiplier_bps=15000&interval=month&limits=window%3Dday%2Cmax_requests%3D100&csrf={field}"
         ),
         Some(&admin_cookies),
         &origin,
@@ -3043,6 +3051,8 @@ async fn an_administrator_authors_and_updates_a_plan_from_the_console() {
     let service = eggpool::commercial_plan::CommercialPlanService::new(database.clone());
     let stored = service.show("m021-plan").await.expect("the plan is stored");
     assert_eq!(stored.plan.price_microdollars, 15_000_000);
+    assert_eq!(stored.plan.grant_microdollars, 25_000_000);
+    assert_eq!(stored.plan.grant_multiplier_bps, Some(15_000));
     assert_eq!(stored.plan.interval, "month");
     assert_eq!(stored.limits.len(), 1);
     assert_eq!(stored.limits[0].max_requests, Some(100));
@@ -3066,12 +3076,16 @@ async fn an_administrator_authors_and_updates_a_plan_from_the_console() {
         None,
     )
     .await;
+    assert!(
+        plans.contains("allowance: 25000000 microdollars ($25.00)"),
+        "the plans page states the resolved allowance: {plans}"
+    );
     let field = hidden_csrf(&plans);
     let updated = browser_form_post(
         address,
         "/admin/plans/update",
         &format!(
-            "plan_id=m021-plan&name=M021+Console+Plan&description=A+revised+plan&price_microdollars=25000000&interval=month&limits=window%3Dmonth%2Cmax_tokens%3D1000000&csrf={field}"
+            "plan_id=m021-plan&name=M021+Console+Plan&description=A+revised+plan&price_microdollars=25000000&grant_microdollars=0&grant_multiplier_bps=12000&interval=month&limits=window%3Dmonth%2Cmax_tokens%3D1000000&csrf={field}"
         ),
         Some(&admin_cookies),
         &origin,
@@ -3084,8 +3098,26 @@ async fn an_administrator_authors_and_updates_a_plan_from_the_console() {
         .await
         .expect("the plan is still stored");
     assert_eq!(stored.plan.price_microdollars, 25_000_000);
+    assert_eq!(stored.plan.grant_microdollars, 0);
+    assert_eq!(stored.plan.grant_multiplier_bps, Some(12_000));
     assert_eq!(stored.limits.len(), 1);
     assert_eq!(stored.limits[0].max_tokens, Some(1_000_000));
+    let plans = http_request(
+        address,
+        "GET",
+        "/admin/plans",
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        plans.contains(
+            "allowance: 30000000 microdollars ($30.00) from a 12000 bps price multiplier"
+        ),
+        "the plans page states the multiplier-derived allowance: {plans}"
+    );
     let audit = identity::admin_audit(&database, 20).await.unwrap();
     assert!(
         audit
@@ -3095,11 +3127,12 @@ async fn an_administrator_authors_and_updates_a_plan_from_the_console() {
     );
 
     // A zero cap is refused before any write, and the stored plan is unchanged.
+    let field = hidden_csrf(&plans);
     let refused = browser_form_post(
         address,
         "/admin/plans/update",
         &format!(
-            "plan_id=m021-plan&name=M021+Console+Plan&description=A+revised+plan&price_microdollars=99000000&interval=month&limits=window%3Dday%2Cmax_requests%3D0&csrf={field}"
+            "plan_id=m021-plan&name=M021+Console+Plan&description=A+revised+plan&price_microdollars=99000000&grant_microdollars=0&grant_multiplier_bps=12000&interval=month&limits=window%3Dday%2Cmax_requests%3D0&csrf={field}"
         ),
         Some(&admin_cookies),
         &origin,

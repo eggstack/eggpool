@@ -60,7 +60,7 @@ const DEFAULT_PRICING_COPY: &str = "This deployment does not publish plan prices
 ///
 /// It is a Rust constant rather than a file under the runtime asset tree so
 /// the public surface introduces no second asset-manifest scheme.
-pub(crate) const PUBLIC_PRESENTATION_REVISION: &str = "7b675bf9bf26c458";
+pub(crate) const PUBLIC_PRESENTATION_REVISION: &str = "13f69aa6bdc22010";
 
 pub const SITE_CSS: &str = r#":root{
 --site-page:#101213;
@@ -293,6 +293,7 @@ font-size:.7rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase}
    break-anywhere rule would break every value inside a word once the
    columns are narrow, and this table already scrolls. */
 .site-request-log th,.site-request-log td{overflow-wrap:normal;word-break:normal}
+.site-directory-table td{overflow-wrap:normal;word-break:normal}
 .site-table-wrap tbody tr:last-child td{border-bottom:0}
 .site-table-wrap tbody tr:hover{background:var(--site-surface-2)}
 .site-chart-wrap{width:100%;max-width:100%;min-width:0;overflow-x:auto;overscroll-behavior-x:contain;

@@ -311,7 +311,11 @@ console, and carries:
 - an optional model-policy profile it grants,
 - one limit per model scope and window, drawn from the same four windows as
   every other budget rule (`day`, `five_hour`, `week`, `month`),
-- display metadata: a price and a billing interval.
+- display metadata: a price and a billing interval,
+- the plan allowance a period opens with: an absolute grant in microdollars,
+  or a basis-point multiplier over the price used when no absolute grant is
+  set. The resolved grant is frozen into the period when it opens; a plan with
+  neither cannot open a period.
 
 Assigning a plan to a user materializes ordinary budget rules and a
 policy-profile assignment in one transaction. There is no second evaluator:
@@ -340,9 +344,10 @@ and an assignment carries a version so a stale operator action fails closed
 instead of overwriting a newer assignment.
 
 **Operator surfaces.** The dashboard's Plans page (`/admin/plans`) authors and
-prices plans and runs the assignment controls, and
+prices plans, sets the plan allowance, and runs the assignment controls, and
 `eggpool users plan create|update|list|show|assign|unassign` remains the CLI
 surface. Both authoring paths go through one service, so validation, the
 `plan.create`/`plan.update` audit rows, and the limit grammar are the same
 whichever surface wrote the plan. The dashboard shows every plan with its
-windows and limits, the current assignments, and the assignment controls.
+resolved allowance, windows, and limits, the current assignments, and the
+assignment controls.

@@ -407,6 +407,8 @@ struct PlanFormFields<'a> {
     name: &'a str,
     description: &'a str,
     price_microdollars: i64,
+    grant_microdollars: i64,
+    grant_multiplier_bps: Option<i64>,
     interval: &'a str,
     profile: &'a str,
     limits: &'a str,
@@ -419,13 +421,18 @@ fn plan_fields(fields: PlanFormFields<'_>) -> String {
         name,
         description,
         price_microdollars,
+        grant_microdollars,
+        grant_multiplier_bps,
         interval,
         profile,
         limits,
     } = fields;
+    let grant_multiplier = grant_multiplier_bps
+        .map(|bps| bps.to_string())
+        .unwrap_or_default();
     let id_field = if editable_id {
         format!(
-            r#"<label>Plan id <input name="plan_id" value="{}" maxlength="64" required></label>"#,
+            r#"<div class="form-field"><label>Plan id <input name="plan_id" value="{}" maxlength="64" required></label></div>"#,
             html_escape(plan_id)
         )
     } else {
@@ -436,7 +443,7 @@ fn plan_fields(fields: PlanFormFields<'_>) -> String {
     };
     let interval_select = interval_select(interval);
     format!(
-        r#"{id_field}<label>Name <input name="name" value="{}" maxlength="64" required></label><label>Description <textarea name="description" maxlength="512" rows="2">{}</textarea></label><label>Price in microdollars (15 USD = 15000000) <input type="number" min="0" step="1" name="price_microdollars" value="{price_microdollars}"></label>{interval_select}<label>Policy profile id (optional) <input name="policy_profile_id" value="{}" maxlength="64"></label><label>Limits, one comma-separated line per cap <textarea name="limits" rows="3" placeholder="window=day,max_requests=100">{}</textarea></label><button type="submit">Save plan</button>"#,
+        r#"{id_field}<div class="form-stack"><div class="form-field"><label>Name <input name="name" value="{}" maxlength="64" required></label></div><div class="form-field"><label>Description <textarea name="description" maxlength="512" rows="2">{}</textarea></label></div><div class="form-field"><label>Price in microdollars (15 USD = 15000000) <input type="number" min="0" step="1" name="price_microdollars" value="{price_microdollars}"></label></div><div class="form-field"><label>Plan allowance in microdollars (25 USD = 25000000) <input type="number" min="0" step="1" name="grant_microdollars" value="{grant_microdollars}"></label></div><div class="form-field"><label>Allowance multiplier in basis points over the price (optional; 15000 = 150%) <input type="number" min="1" step="1" name="grant_multiplier_bps" value="{grant_multiplier}"></label></div><div class="form-field">{interval_select}</div><div class="form-field"><label>Policy profile id (optional) <input name="policy_profile_id" value="{}" maxlength="64"></label></div><div class="form-field"><label>Limits, one comma-separated line per cap <textarea name="limits" rows="3" placeholder="window=day,max_requests=100">{}</textarea></label></div></div><button type="submit">Save plan</button>"#,
         html_escape(name),
         html_escape(description),
         html_escape(profile),
@@ -550,16 +557,46 @@ pub(in crate::server::dashboard) fn render_plans_admin(
                     name: &detail.plan.name,
                     description: &detail.plan.description,
                     price_microdollars: detail.plan.price_microdollars,
+                    grant_microdollars: detail.plan.grant_microdollars,
+                    grant_multiplier_bps: detail.plan.grant_multiplier_bps,
                     interval: &detail.plan.interval,
                     profile: detail.plan.policy_profile_id.as_deref().unwrap_or(""),
                     limits: &limit_lines,
                 }),
             );
+            let allowance = match crate::billing::ledger::resolve_grant(
+                detail.plan.price_microdollars,
+                detail.plan.grant_microdollars,
+                detail.plan.grant_multiplier_bps,
+            ) {
+                Ok(amount) => format!(
+                    "allowance: {} microdollars ({}){}",
+                    amount,
+                    super::billing::precise_money(amount),
+                    if detail.plan.grant_microdollars == 0 {
+                        format!(
+                            " from a {} bps price multiplier",
+                            detail.plan.grant_multiplier_bps.unwrap_or_default()
+                        )
+                    } else {
+                        String::new()
+                    }
+                ),
+                Err(_) => format!(
+                    "allowance: {} microdollars{} (not resolvable; set an allowance or multiplier before opening a period)",
+                    detail.plan.grant_microdollars,
+                    detail
+                        .plan
+                        .grant_multiplier_bps
+                        .map_or_else(String::new, |bps| format!(" with a {bps} bps multiplier"))
+                ),
+            };
             format!(
-                "<section class=\"panel\"><h3>{}</h3><p>ID: <code>{}</code> · price: {} microdollars (display metadata, not an invoice) · interval: {} · profile: {}</p><p>{}</p><p>{status_label}</p>{listing_controls}{edit_form}<ul>{limits}</ul></section>",
+                "<section class=\"panel\"><h3>{}</h3><p>ID: <code>{}</code> · price: {} microdollars (display metadata, not an invoice) · {} · interval: {} · profile: {}</p><p>{}</p><p>{status_label}</p>{listing_controls}{edit_form}<ul>{limits}</ul></section>",
                 html_escape(&detail.plan.name),
                 html_escape(&detail.plan.id),
                 detail.plan.price_microdollars,
+                allowance,
                 html_escape(&detail.plan.interval),
                 html_escape(detail.plan.policy_profile_id.as_deref().unwrap_or("-")),
                 html_escape(&detail.plan.description),
@@ -594,13 +631,15 @@ pub(in crate::server::dashboard) fn render_plans_admin(
             name: "",
             description: "",
             price_microdollars: 0,
+            grant_microdollars: 0,
+            grant_multiplier_bps: None,
             interval: "month",
             profile: "",
             limits: "",
         }),
     );
     format!(
-        "<h2>Plans</h2><p>A plan bundles model authorization with per-window limits. Assigning a plan materializes ordinary budget rules and a policy-profile assignment, so a plan can only tighten a rule and never loosens one. The price is display metadata and is never an invoice.</p><section class=\"panel\"><h3>Assign a plan</h3><form method=\"post\" action=\"/admin/users/plan\"><label>Plan <select name=\"plan_id\" required>{plan_options}</select></label><label>User <select name=\"user_id\" required>{user_options}</select></label><label>Expected version <input name=\"expected_version\" inputmode=\"numeric\"></label><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><button type=\"submit\">Assign plan</button></form></section><section class=\"panel\"><h3>Current assignments</h3><div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Plan assignments\">{DASHBOARD_TABLE_OPEN}<thead><tr><th>User</th><th>Plan</th><th>Version</th><th>Displaced profile</th><th>Actions</th></tr></thead><tbody>{assignment_rows}</tbody></table></div></section>{create_form}<section class=\"panel\"><h3>Defined plans</h3>{plan_sections}</section>",
+        "<h2>Plans</h2><p>A plan bundles model authorization with per-window limits. Assigning a plan materializes ordinary budget rules and a policy-profile assignment, so a plan can only tighten a rule and never loosens one. The price is display metadata and is never an invoice.</p><section class=\"panel\"><h3>Assign a plan</h3><form method=\"post\" action=\"/admin/users/plan\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><div class=\"form-stack\"><div class=\"form-field\"><label>Plan <select name=\"plan_id\" required>{plan_options}</select></label></div><div class=\"form-field\"><label>User <select name=\"user_id\" required>{user_options}</select></label></div><div class=\"form-field\"><label>Expected version <input name=\"expected_version\" inputmode=\"numeric\"></label></div></div><button type=\"submit\">Assign plan</button></form></section><section class=\"panel\"><h3>Current assignments</h3><div class=\"table-scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Plan assignments\">{DASHBOARD_TABLE_OPEN}<thead><tr><th>User</th><th>Plan</th><th>Version</th><th>Displaced profile</th><th>Actions</th></tr></thead><tbody>{assignment_rows}</tbody></table></div></section>{create_form}<section class=\"panel\"><h3>Defined plans</h3>{plan_sections}</section>",
         plan_options = plan_options,
         user_options = user_options,
         csrf = html_escape(csrf),
