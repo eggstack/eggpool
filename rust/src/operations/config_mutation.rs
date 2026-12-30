@@ -550,8 +550,7 @@ pub fn read_server_key(path: &Path) -> Result<Option<String>, MutationError> {
     let Some(env_name) = server.get("api_key_env").and_then(Value::as_str) else {
         return Ok(None);
     };
-    Ok(env::var(env_name)
-        .ok()
+    Ok(crate::config::secret_from_env(Some(path), env_name)
         .filter(|value| !value.trim().is_empty()))
 }
 
@@ -584,7 +583,7 @@ pub fn resolve_server_key(path: &Path) -> Result<(String, bool), MutationError> 
     if let Some(env_name) = server.get("api_key_env").and_then(Value::as_str)
         && !env_name.trim().is_empty()
     {
-        let key = env::var(env_name).map_err(|_| {
+        let key = crate::config::secret_from_env(Some(path), env_name).ok_or_else(|| {
                 MutationError::Invalid(
                     "[server].api_key_env is configured, but the referenced environment variable is not available to this process".into(),
                 )
@@ -1219,7 +1218,10 @@ pub fn list_accounts(path: &Path) -> Result<Vec<AccountMatch>, MutationError> {
                     .api_key
                     .as_ref()
                     .map(|secret| secret.expose_secret().to_owned())
-                    .or_else(|| env::var(&account.api_key_env).ok()),
+                    .or_else(|| {
+                        crate::config::secret_from_env(Some(path), &account.api_key_env)
+                            .filter(|value| !value.trim().is_empty())
+                    }),
             })
         })
         .collect())

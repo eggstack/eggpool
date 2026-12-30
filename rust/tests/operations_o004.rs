@@ -920,3 +920,46 @@ fn trailing_comments_on_table_headers_keep_mutations_in_their_own_section() {
     assert_eq!(matches[0].name, "account-one");
     assert_eq!(matches[0].api_key_env, "EXAMPLE_KEY");
 }
+
+#[test]
+fn server_key_and_account_secret_resolve_from_the_adjacent_env_file() {
+    let directory = tempdir().expect("temporary directory");
+    let root = directory.path();
+    let path = root.join("config.toml");
+    let env_name = format!("EGGPOOL_O004_ENV_FILE_KEY_{}", std::process::id());
+    fs::write(root.join(".env"), format!("{env_name}=\"file-secret\"\n")).expect("env file writes");
+    fs::write(
+        &path,
+        format!(
+            concat!(
+                "[server]\n",
+                "host = \"127.0.0.1\"\n",
+                "port = 11300\n",
+                "api_key_env = \"{env_name}\"\n\n",
+                "[providers.example]\n",
+                "id = \"example\"\n",
+                "base_url = \"https://example.invalid/v1\"\n",
+                "protocols = [\"openai\"]\n\n",
+                "[[providers.example.accounts]]\n",
+                "name = \"account-one\"\n",
+                "enabled = true\n",
+                "api_key_env = \"{env_name}\"\n"
+            ),
+            env_name = env_name
+        ),
+    )
+    .expect("config writes");
+
+    assert_eq!(
+        config_mutation::read_server_key(&path).expect("read key"),
+        Some("file-secret".to_owned())
+    );
+    assert_eq!(
+        config_mutation::resolve_server_key(&path).expect("resolve key"),
+        ("file-secret".to_owned(), false)
+    );
+    let matches = config_mutation::matching_accounts(&path, Some("file-secret"))
+        .expect("matches the env-file-backed secret");
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].name, "account-one");
+}

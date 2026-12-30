@@ -167,6 +167,20 @@ impl ProcessRuntime {
         Ok(runtime)
     }
 
+    /// Build a process runtime that resolves config-adjacent secrets without
+    /// installing the long-lived automatic-backup callback. Short-lived
+    /// operator commands use this so a generation can read the adjacent
+    /// `.env` file without registering a task-supervisor callback.
+    pub fn with_config_path_and_config_without_backup(
+        database: Database,
+        config_path: impl Into<PathBuf>,
+        config: &Config,
+    ) -> Result<Self, GenerationBuildError> {
+        let mut runtime = Self::new_with_config(database, config)?;
+        runtime.config_path = Some(config_path.into());
+        Ok(runtime)
+    }
+
     pub fn with_config_path_and_config(
         database: Database,
         config_path: impl Into<PathBuf>,

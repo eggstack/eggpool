@@ -3211,6 +3211,12 @@ impl Config {
 }
 
 pub(crate) fn account_secret_from_env(config_path: Option<&Path>, name: &str) -> Option<String> {
+    secret_from_env(config_path, name)
+}
+
+/// Resolve one secret reference from the process environment, then the
+/// resolved env file (see [`resolve_env_path`]). The value is never logged.
+pub(crate) fn secret_from_env(config_path: Option<&Path>, name: &str) -> Option<String> {
     if name.trim().is_empty() {
         return None;
     }
@@ -3228,7 +3234,9 @@ fn env_file_assignment(path: &Path, name: &str) -> Option<String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (key, raw) = line.split_once('=')?;
+        let Some((key, raw)) = line.split_once('=') else {
+            continue;
+        };
         if key.trim() != name {
             continue;
         }
@@ -4940,5 +4948,42 @@ mod tests {
             env_file_write_path_with(Path::new("config.toml"), None, &cwd, &home),
             PathBuf::from(".env")
         );
+    }
+
+    #[test]
+    fn env_file_lookup_skips_lines_without_assignments() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let env_file = directory.path().join(".env");
+        fs::write(
+            &env_file,
+            "BARE_LINE\n# comment\nOTHER=first\nTARGET=\"quoted\\\"value\"\n",
+        )
+        .expect("env file writes");
+        assert_eq!(
+            env_file_assignment(&env_file, "TARGET").as_deref(),
+            Some("quoted\"value")
+        );
+        assert_eq!(
+            env_file_assignment(&env_file, "OTHER").as_deref(),
+            Some("first")
+        );
+        assert_eq!(env_file_assignment(&env_file, "MISSING"), None);
+    }
+
+    #[test]
+    fn generic_secret_resolver_reads_the_adjacent_env_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let config_path = root.join("config.toml");
+        fs::write(
+            root.join(".env"),
+            "EGGPOOL_GENERIC_SECRET_RESOLVER_TEST=file-secret\n",
+        )
+        .expect("env file writes");
+        assert_eq!(
+            secret_from_env(Some(&config_path), "EGGPOOL_GENERIC_SECRET_RESOLVER_TEST").as_deref(),
+            Some("file-secret")
+        );
+        assert_eq!(secret_from_env(Some(&config_path), "   "), None);
     }
 }

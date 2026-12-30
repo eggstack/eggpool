@@ -1493,10 +1493,16 @@ async fn accounts(path: &Path, command: crate::cli::AccountsCommand) -> Result<(
     let config = config::Config::from_toml(path)?;
     match command {
         crate::cli::AccountsCommand::List => {
-            print_accounts_human(&crate::operations::operator::account_list(&config), false);
+            print_accounts_human(
+                &crate::operations::operator::account_list_near(&config, Some(path)),
+                false,
+            );
         }
         crate::cli::AccountsCommand::Status => {
-            print_accounts_human(&crate::operations::operator::account_status(&config), true);
+            print_accounts_human(
+                &crate::operations::operator::account_status_near(&config, Some(path)),
+                true,
+            );
         }
         crate::cli::AccountsCommand::Explain(args) => {
             let model = args
@@ -1504,8 +1510,9 @@ async fn accounts(path: &Path, command: crate::cli::AccountsCommand) -> Result<(
                 .as_deref()
                 .ok_or_else(|| command_error(EXIT_VALIDATION, "the --model option is required"))?;
             let database = open_operational_database(&config, false).await?;
-            let result = crate::operations::operator::explain_accounts(
+            let result = crate::operations::operator::explain_accounts_near(
                 &config,
+                Some(path),
                 &database,
                 model,
                 args.provider.as_deref(),

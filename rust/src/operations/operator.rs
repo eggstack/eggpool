@@ -37,22 +37,29 @@ pub const MAX_OPERATOR_ROWS: u32 = 10_000;
 pub const COST_REPRICING_BOUNDARY: &str = "An OpenAI-family or Gemini row with a positive cache read and a reported prompt count equal to stored input is treated as pre-change: stored input includes the cache read, so it is subtracted; missing or inconsistent facts default to canonical uncached input.";
 
 pub fn account_list(config: &Config) -> Vec<Value> {
+    account_list_near(config, None)
+}
+
+pub fn account_list_near(config: &Config, config_path: Option<&Path>) -> Vec<Value> {
     config
         .providers
         .iter()
         .flat_map(|(provider_id, provider)| {
             let provider_id = provider_id.clone();
             provider.accounts.iter().map(move |account| {
+                let credential_configured = account
+                    .api_key
+                    .as_ref()
+                    .is_some_and(|key| !key.expose_secret().trim().is_empty())
+                    || crate::config::secret_from_env(config_path, &account.api_key_env)
+                        .is_some_and(|key| !key.trim().is_empty());
                 json!({
                     "name": account.name,
                     "provider": provider_id,
                     "routing_priority": provider.routing_priority,
                     "enabled": account.enabled,
                     "weight": account.weight,
-                    "credential_configured": account
-                        .api_key
-                        .as_ref()
-                        .is_some_and(|key| !key.expose_secret().trim().is_empty()) || (!account.api_key_env.is_empty() && std::env::var(&account.api_key_env).is_ok()),
+                    "credential_configured": credential_configured,
                     "api_key_env": account.api_key_env,
                 })
             })
@@ -61,7 +68,11 @@ pub fn account_list(config: &Config) -> Vec<Value> {
 }
 
 pub fn account_status(config: &Config) -> Vec<Value> {
-    account_list(config)
+    account_status_near(config, None)
+}
+
+pub fn account_status_near(config: &Config, config_path: Option<&Path>) -> Vec<Value> {
+    account_list_near(config, config_path)
         .into_iter()
         .map(|mut row| {
             let status = if !row["enabled"].as_bool().unwrap_or(false) {
@@ -179,8 +190,7 @@ pub async fn refresh_catalog(
     config_path: &Path,
     database: &Database,
 ) -> Result<CatalogRefreshSummary, String> {
-    let process = ProcessRuntime::new_with_config(database.clone(), config)
-        .map_err(|error| error.to_string())?;
+    let process = operator_process_runtime(database, config, Some(config_path))?;
     let prepared =
         RuntimeGenerationFactory::prepare(&process, config.clone(), "operator".to_owned(), 1)
             .await
@@ -224,9 +234,27 @@ pub async fn refresh_catalog(
             skipped_accounts,
         }
     });
-    let _ = config_path;
     let _ = prepared.abort().await;
     summary
+}
+
+/// Build the short-lived process runtime used by operator commands. A config
+/// path is threaded through so the generation resolves config-adjacent secret
+/// references from the same env file the running server reads.
+fn operator_process_runtime(
+    database: &Database,
+    config: &Config,
+    config_path: Option<&Path>,
+) -> Result<ProcessRuntime, String> {
+    let result = match config_path {
+        Some(path) => ProcessRuntime::with_config_path_and_config_without_backup(
+            database.clone(),
+            path,
+            config,
+        ),
+        None => ProcessRuntime::new_with_config(database.clone(), config),
+    };
+    result.map_err(|error| error.to_string())
 }
 
 pub async fn explain_accounts(
@@ -238,8 +266,33 @@ pub async fn explain_accounts(
     include_scores: bool,
     include_gates: bool,
 ) -> Result<Value, String> {
-    let process = ProcessRuntime::new_with_config(database.clone(), config)
-        .map_err(|error| error.to_string())?;
+    explain_accounts_near(
+        config,
+        None,
+        database,
+        model_id,
+        provider_id,
+        protocol,
+        include_scores,
+        include_gates,
+    )
+    .await
+}
+
+/// Path-aware variant of [`explain_accounts`]. The query keeps the same
+/// seven inputs plus the config path needed to resolve the adjacent env file.
+#[allow(clippy::too_many_arguments)]
+pub async fn explain_accounts_near(
+    config: &Config,
+    config_path: Option<&Path>,
+    database: &Database,
+    model_id: &str,
+    provider_id: Option<&str>,
+    protocol: Option<&str>,
+    include_scores: bool,
+    include_gates: bool,
+) -> Result<Value, String> {
+    let process = operator_process_runtime(database, config, config_path)?;
     let prepared = RuntimeGenerationFactory::prepare(
         &process,
         config.clone(),
@@ -279,7 +332,7 @@ pub async fn explain_accounts(
             )
         })
         .collect::<BTreeMap<_, _>>();
-    let accounts = account_status(config)
+    let accounts = account_status_near(config, config_path)
         .into_iter()
         .map(|mut account| {
             let name = account["name"].as_str().unwrap_or_default().to_owned();
@@ -1064,5 +1117,76 @@ fn period_modifier(period: &str) -> &'static str {
         "7d" => "-7 days",
         "30d" => "-30 days",
         _ => "-24 hours",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AccountConfig, ProviderConfig};
+
+    fn provider_with_env_account(env_name: &str) -> Config {
+        let mut config = Config::default();
+        config.providers.insert(
+            "provider".to_owned(),
+            ProviderConfig {
+                id: "provider".to_owned(),
+                base_url: "https://provider.invalid/v1".to_owned(),
+                protocols: vec!["openai".to_owned()],
+                accounts: vec![AccountConfig {
+                    name: "account".to_owned(),
+                    enabled: true,
+                    api_key_env: env_name.to_owned(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        config
+    }
+
+    #[test]
+    fn account_status_resolves_the_adjacent_env_file_and_rejects_an_empty_value() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            root.join(".env"),
+            "EGGPOOL_OPERATOR_STATUS_TEST=secret-value\nEGGPOOL_OPERATOR_EMPTY_TEST=\n",
+        )
+        .expect("env file writes");
+
+        let configured = provider_with_env_account("EGGPOOL_OPERATOR_STATUS_TEST");
+        let status = account_status_near(&configured, Some(&config_path));
+        assert_eq!(status[0]["credential_configured"], Value::Bool(true));
+        assert_eq!(status[0]["status"], Value::String("configured".to_owned()));
+
+        let empty = provider_with_env_account("EGGPOOL_OPERATOR_EMPTY_TEST");
+        let status = account_status_near(&empty, Some(&config_path));
+        assert_eq!(status[0]["credential_configured"], Value::Bool(false));
+        assert_eq!(
+            status[0]["status"],
+            Value::String("missing_credential".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn operator_process_runtime_carries_the_config_path() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let database = Database::open(crate::db::DatabaseConfig {
+            path: directory
+                .path()
+                .join("usage.sqlite3")
+                .to_string_lossy()
+                .into_owned(),
+            ..crate::db::DatabaseConfig::default()
+        })
+        .await
+        .expect("database opens");
+        let config_path = directory.path().join("config.toml");
+        let process = operator_process_runtime(&database, &Config::default(), Some(&config_path))
+            .expect("operator process runtime");
+        assert_eq!(process.config_path(), Some(config_path.as_path()));
+        database.close().await.expect("database closes");
     }
 }
