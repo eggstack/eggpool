@@ -1704,6 +1704,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/my-account/clients", get(client_configuration_page))
         .route("/my-account/clients/{target}", get(client_target_page))
         .route("/my-account/requests", get(member_request_log_page))
+        // Personal upstream self-service belongs to the member surface, which
+        // exists whether or not the operator console is enabled.
+        .route("/my-account/upstreams", post(add_member_upstream))
+        .route("/my-account/upstreams/remove", post(remove_member_upstream))
         .route("/account/tokens", post(create_personal_token))
         .route("/account/tokens/revoke", post(revoke_personal_token))
         .route("/usage", get(usage_page))
@@ -1888,8 +1892,6 @@ pub fn build_router(state: AppState) -> Router {
                 "/admin/users/upstream/remove",
                 post(remove_upstream_account),
             )
-            .route("/my-account/upstreams", post(add_member_upstream))
-            .route("/my-account/upstreams/remove", post(remove_member_upstream))
             .route("/admin/budget/instance", post(set_instance_budget))
             .route(
                 "/admin/budget/instance/remove",

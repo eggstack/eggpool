@@ -171,7 +171,21 @@ async fn start_server(
     database: &Database,
     config: Config,
 ) -> (SocketAddr, ServerRuntimeHandle, JoinHandle<()>) {
-    let process = ProcessRuntime::new(database.clone()).expect("process runtime");
+    start_server_with_config_path(database, config, None).await
+}
+
+/// Start the test server, optionally with the config path the personal
+/// upstream form needs to resolve its config-adjacent environment file.
+async fn start_server_with_config_path(
+    database: &Database,
+    config: Config,
+    config_path: Option<&std::path::Path>,
+) -> (SocketAddr, ServerRuntimeHandle, JoinHandle<()>) {
+    let process = match config_path {
+        Some(path) => ProcessRuntime::with_config_path(database.clone(), path),
+        None => ProcessRuntime::new(database.clone()),
+    }
+    .expect("process runtime");
     let candidate = RuntimeGenerationFactory::prepare(
         &process,
         config.clone(),
@@ -1666,5 +1680,116 @@ async fn the_member_surface_follows_separate_exposure_and_pair_policy() {
         response_body(&landing).contains("<dt>Models</dt><dd>0</dd>"),
         "the overview counts no pair after the disable"
     );
+    stop_server(handle, task).await;
+}
+
+/// A member manages a personal upstream account on an operator-public
+/// instance whose console is disabled: the member surface and its form
+/// actions do not depend on the dashboard being enabled.
+#[tokio::test]
+async fn a_member_self_services_a_personal_upstream_without_the_console() {
+    let (directory, database) = database().await;
+    let admin = bootstrap_admin(&database).await;
+    seed_member_profile(&database, &admin.id).await;
+    seed_runtime_account(&database).await;
+    let member = register_member(&database).await;
+    eggpool::personal_upstream::set_instance_grant(
+        &database,
+        &admin.id,
+        eggpool::personal_upstream::GrantEffect::Allow,
+    )
+    .await
+    .expect("the instance grants personal-upstream self-service");
+    let config_path = directory.path().join("config.toml");
+    std::fs::write(&config_path, include_str!("../config.example.toml"))
+        .expect("the config fixture is written");
+    let mut config = public_config();
+    config.dashboard.enabled = false;
+    config.dashboard.public = false;
+    let (address, handle, task) =
+        start_server_with_config_path(&database, config, Some(&config_path)).await;
+    let (cookies, csrf, _location) =
+        sign_in(address, MEMBER, &MEMBER_PASSWORD.replace(' ', "+")).await;
+    let origin = format!("http://{address}");
+
+    let page = http_request(
+        address,
+        "GET",
+        "/my-account",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&page), 200, "{page}");
+    let body = response_body(&page);
+    assert!(
+        body.contains(r#"action="/my-account/upstreams""#),
+        "the member's account page renders the personal-upstream form: {body}"
+    );
+
+    let secret = "sk-personal-member-sentinel";
+    let added = http_request(
+        address,
+        "POST",
+        "/my-account/upstreams",
+        &format!("provider=opencode-go&name=personal-member&secret={secret}&csrf={csrf}"),
+        Some(&cookies),
+        Some(&origin),
+        Some(&format!("{origin}/my-account")),
+    )
+    .await;
+    assert_eq!(response_status(&added), 303, "{added}");
+    assert_eq!(response_header(&added, "location"), Some("/my-account"));
+    assert!(!added.contains(secret));
+    assert_eq!(
+        eggpool::personal_upstream::list_bindings(&database, Some(&member.id))
+            .await
+            .expect("bindings are readable")
+            .len(),
+        1
+    );
+
+    let page = http_request(
+        address,
+        "GET",
+        "/my-account",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    let body = response_body(&page);
+    assert!(
+        body.contains("personal-member"),
+        "the bound account is listed: {body}"
+    );
+    assert!(
+        body.contains(r#"action="/my-account/upstreams/remove""#),
+        "the bound account offers the remove action: {body}"
+    );
+    assert!(!body.contains(secret));
+
+    let removed = http_request(
+        address,
+        "POST",
+        "/my-account/upstreams/remove",
+        &format!("provider=opencode-go&name=personal-member&csrf={csrf}"),
+        Some(&cookies),
+        Some(&origin),
+        Some(&format!("{origin}/my-account")),
+    )
+    .await;
+    assert_eq!(response_status(&removed), 303, "{removed}");
+    assert_eq!(response_header(&removed, "location"), Some("/my-account"));
+    assert!(
+        eggpool::personal_upstream::list_bindings(&database, Some(&member.id))
+            .await
+            .expect("bindings are readable")
+            .is_empty()
+    );
+
     stop_server(handle, task).await;
 }
