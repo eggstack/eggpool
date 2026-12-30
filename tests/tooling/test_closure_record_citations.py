@@ -440,13 +440,13 @@ ANCHORS: tuple[tuple[str, str, int, str], ...] = (
     (
         "plans/closure/deployment-capacity/008-status.md",
         "rust/src/deployment.rs",
-        1426,
+        1459,
         "fn declared_public_scenario_uses_the_effective_global_rate_and_one_second",
     ),
     (
         "plans/closure/deployment-capacity/008-status.md",
         "rust/src/deployment.rs",
-        1448,
+        1481,
         "fn local_and_inherited_postures_do_not_get_a_scenario",
     ),
 )

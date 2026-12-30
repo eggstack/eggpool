@@ -8,6 +8,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
+    path::Path,
     pin::Pin,
     sync::{
         Arc, Mutex,
@@ -101,6 +102,7 @@ async fn run_billing_delivery_duties(
     billing: Option<&crate::billing::delivery::BillingDeliveryClient>,
     topup_payments: Option<&crate::config::PaymentsConfig>,
     budgets: BillingDutyBudgets,
+    config_path: Option<&Path>,
 ) -> bool {
     let mut failed = false;
     if accounting {
@@ -134,7 +136,7 @@ async fn run_billing_delivery_duties(
         }
     }
     if let Some(payments) = topup_payments {
-        match crate::billing::payments::TopupDeliveryClient::new(payments) {
+        match crate::billing::payments::TopupDeliveryClient::new_near(payments, config_path) {
             Ok(client) => {
                 let pass = crate::billing::payments::run_topup_pass_within(
                     database,
@@ -492,11 +494,11 @@ pub(crate) struct BillingDutyPlan {
 }
 
 impl BillingDutyPlan {
-    pub(crate) fn from_config(config: &crate::Config) -> Self {
+    pub(crate) fn from_config_near(config: &crate::Config, config_path: Option<&Path>) -> Self {
         let paid = config.deployment_profile() == crate::deployment::DeploymentProfile::PublicPaid;
         Self {
             expire_periods: config.billing.allowance_accounting,
-            deliver_settlements: paid && config.billing.is_deliverable(),
+            deliver_settlements: paid && config.billing.is_deliverable_near(config_path),
             deliver_topups: config.payments.topup_configured(),
         }
     }
@@ -512,6 +514,17 @@ impl BillingDutyPlan {
 pub fn runtime_task_specs_for_config(
     config: &crate::Config,
     include_update_checker: bool,
+) -> Vec<RuntimeTaskSpec> {
+    runtime_task_specs_for_config_near(config, include_update_checker, None)
+}
+
+/// Resolve the task inventory against the config values that R001 identifies as
+/// schedule gates, resolving environment-backed secret references from the
+/// process environment and the config-adjacent env file.
+pub fn runtime_task_specs_for_config_near(
+    config: &crate::Config,
+    include_update_checker: bool,
+    config_path: Option<&Path>,
 ) -> Vec<RuntimeTaskSpec> {
     let mut specs = runtime_task_inventory();
     for task in &mut specs {
@@ -546,7 +559,7 @@ pub fn runtime_task_specs_for_config(
                 // The same leased loop expires plan periods and delivers
                 // top-up requests, so it is enabled by any of the three
                 // duties rather than by the paid profile alone.
-                task.enabled = BillingDutyPlan::from_config(config).enabled();
+                task.enabled = BillingDutyPlan::from_config_near(config, config_path).enabled();
             }
             _ => {}
         }
@@ -834,8 +847,9 @@ impl TaskCallbackRegistry {
                         // shared with the schedule gate above. No second
                         // scheduler exists for money.
                         let config = lease.generation().config();
+                        let config_path = lease.generation().config_path();
                         let payments = config.payments.clone();
-                        let plan = BillingDutyPlan::from_config(config);
+                        let plan = BillingDutyPlan::from_config_near(config, config_path);
                         let billing = if plan.deliver_settlements {
                             lease.generation().billing_delivery_client()
                         } else {
@@ -849,6 +863,7 @@ impl TaskCallbackRegistry {
                             billing,
                             topup_payments,
                             BillingDutyBudgets::PRODUCTION,
+                            config_path,
                         )
                         .await
                         {
@@ -1549,11 +1564,23 @@ impl RuntimeTaskSupervisor {
         config: &crate::Config,
         include_update_checker: bool,
     ) -> Vec<RuntimeTaskSpec> {
+        self.available_specs_for_config_near(config, include_update_checker, None)
+    }
+
+    /// Resolve the runnable task inventory, resolving environment-backed
+    /// secret references from the process environment and the config-adjacent
+    /// env file.
+    pub fn available_specs_for_config_near(
+        &self,
+        config: &crate::Config,
+        include_update_checker: bool,
+        config_path: Option<&Path>,
+    ) -> Vec<RuntimeTaskSpec> {
         let available = self
             .available_callback_kinds()
             .into_iter()
             .collect::<BTreeSet<_>>();
-        runtime_task_specs_for_config(config, include_update_checker)
+        runtime_task_specs_for_config_near(config, include_update_checker, config_path)
             .into_iter()
             .filter(|spec| available.contains(&spec.callback_kind))
             .collect()
@@ -3493,6 +3520,7 @@ mod billing_duty_tests {
                 Some(&billing),
                 Some(&payments),
                 budgets,
+                None,
             )
             .await
         });
@@ -3566,7 +3594,15 @@ mod billing_duty_tests {
         };
         let failed = tokio::time::timeout(
             Duration::from_secs(2),
-            run_billing_delivery_duties(&database, false, true, None, Some(&payments), budgets),
+            run_billing_delivery_duties(
+                &database,
+                false,
+                true,
+                None,
+                Some(&payments),
+                budgets,
+                None,
+            ),
         )
         .await
         .expect("duty tick completes");
@@ -3600,7 +3636,7 @@ mod billing_duty_tests {
         config.payments.topup_url = "https://payments.example.test/topup".to_owned();
         config.payments.signing_key = Some("duty-signing-key".into());
         assert!(config.payments.topup_configured());
-        let plan = BillingDutyPlan::from_config(&config);
+        let plan = BillingDutyPlan::from_config_near(&config, None);
         assert!(plan.enabled(), "a configured top-up duty enables the loop");
         assert!(plan.deliver_topups);
         assert!(!plan.expire_periods);
@@ -3613,5 +3649,38 @@ mod billing_duty_tests {
             task.enabled,
             "the scheduled loop delivers top-ups with accounting off"
         );
+    }
+
+    #[test]
+    fn billing_duty_plan_reads_the_billing_token_from_the_adjacent_env_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let config_path = root.join("config.toml");
+        let env_name = format!("EGGPOOL_CYCLE17_DUTY_BILLING_{}", std::process::id());
+        std::fs::write(
+            root.join(".env"),
+            format!("{env_name}=duty-billing-token\n"),
+        )
+        .expect("env file writes");
+        let mut config = crate::Config::default();
+        config.deployment.profile = crate::deployment::DeploymentProfile::PublicPaid
+            .as_str()
+            .to_owned();
+        config.billing.endpoint = "https://billing.example.test/settlements".to_owned();
+        config.billing.token_env = env_name;
+        assert!(
+            BillingDutyPlan::from_config_near(&config, Some(&config_path)).deliver_settlements,
+            "the env-file token enables settlement delivery"
+        );
+        assert!(
+            !BillingDutyPlan::from_config_near(&config, None).deliver_settlements,
+            "without the path the unique token stays unresolved"
+        );
+        let specs = runtime_task_specs_for_config_near(&config, false, Some(&config_path));
+        let task = specs
+            .iter()
+            .find(|task| task.name == "billing_delivery")
+            .expect("billing delivery remains in the inventory");
+        assert!(task.enabled);
     }
 }

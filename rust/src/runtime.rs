@@ -793,7 +793,7 @@ async fn users(path: &Path, command: crate::cli::UsersCommand) -> Result<(), Boo
                 .await
                 .map_err(|error| command_error(EXIT_VALIDATION, error.to_string()))?;
             println!("Managed browser and personal-token access is enabled.");
-            warn_managed_config_hygiene(&config);
+            warn_managed_config_hygiene(&config, Some(path));
         }
         crate::cli::UsersCommand::List => {
             let users = crate::identity::list_users(&database)
@@ -859,7 +859,7 @@ async fn users(path: &Path, command: crate::cli::UsersCommand) -> Result<(), Boo
                 "Issue a personal inference token with `eggpool users token {}`.",
                 user.username
             );
-            warn_managed_config_hygiene(&config);
+            warn_managed_config_hygiene(&config, Some(path));
         }
         crate::cli::UsersCommand::Disable(args) => {
             let actor = policy_actor_id(&database, &args.actor).await?;
@@ -1471,8 +1471,8 @@ fn read_user_password(
     Ok(password)
 }
 
-fn warn_managed_config_hygiene(config: &config::Config) {
-    if config.resolved_server_api_key().is_some() || config.dashboard.public {
+fn warn_managed_config_hygiene(config: &config::Config, config_path: Option<&Path>) {
+    if config.resolved_server_api_key_near(config_path).is_some() || config.dashboard.public {
         eprintln!(
             "Managed access is active and the legacy shared key is rejected. For configuration hygiene, remove server.api_key/api_key_env and set dashboard.public = false."
         );
@@ -2983,8 +2983,8 @@ fn lifecycle_error(error: lifecycle::LifecycleError) -> BootstrapError {
     command_error(EXIT_VALIDATION, error.to_string())
 }
 
-fn billing_config_line(config: &config::Config) -> String {
-    if !config.billing.is_deliverable() {
+fn billing_config_line(config: &config::Config, config_path: Option<&Path>) -> String {
+    if !config.billing.is_deliverable_near(config_path) {
         return "not configured".to_owned();
     }
     let Some((origin, _)) = config.billing.endpoint_parts() else {
@@ -3096,8 +3096,11 @@ fn should_warn_inherited_capacity_posture(
     profile.is_operator_public() && declaration == crate::deployment::CapacityDeclaration::Inherited
 }
 
-fn inherited_capacity_notice(config: &config::Config) -> Option<String> {
-    let capacity = config.capacity().ok()?;
+fn inherited_capacity_notice_near(
+    config: &config::Config,
+    config_path: Option<&Path>,
+) -> Option<String> {
+    let capacity = config.capacity_near(config_path).ok()?;
     should_warn_inherited_capacity_posture(config.deployment_profile(), capacity.declaration)
         .then(|| {
             format!(
@@ -3107,8 +3110,8 @@ fn inherited_capacity_notice(config: &config::Config) -> Option<String> {
         })
 }
 
-fn warn_inherited_capacity_posture(config: &config::Config) {
-    if let Some(notice) = inherited_capacity_notice(config) {
+fn warn_inherited_capacity_posture_near(config: &config::Config, config_path: Option<&Path>) {
+    if let Some(notice) = inherited_capacity_notice_near(config, config_path) {
         eprintln!("{notice}");
     }
 }
@@ -3277,7 +3280,7 @@ fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
     // operator can see what would qualify before switching profiles. It is a
     // count: no account name, key, or environment value is echoed. Upstream
     // terms compliance is the operator's responsibility.
-    let capacity = config.capacity()?;
+    let capacity = config.capacity_near(Some(path))?;
     let listener_mode = listener_summary(
         &config.server.host,
         !config.security.trusted_proxies.is_empty(),
@@ -3312,12 +3315,13 @@ fn check_config(path: &Path, local: bool) -> Result<(), BootstrapError> {
         "enabled (no verification)".to_owned()
     };
     // Endpoint, transport, and sender only. No credential is read to print it.
-    let email_mode = match crate::email::EmailSettings::from_config(&config.email) {
+    let email_mode = match crate::email::EmailSettings::from_config_near(&config.email, Some(path))
+    {
         Ok(Some(settings)) => format!("configured ({})", settings.describe()),
         Ok(None) => "not configured".to_owned(),
         Err(_) => "configured but unusable".to_owned(),
     };
-    let billing_mode = billing_config_line(&config);
+    let billing_mode = billing_config_line(&config, Some(path));
     let accounting_mode = accounting_config_line(&config);
     let payments_mode = payments_config_line(&config);
     let model_info_sources = model_info_sources_check_line(&config);
@@ -3839,11 +3843,11 @@ async fn serve(path: &Path, args: &ServeArgs) -> Result<(), BootstrapError> {
     warn_without_accounts(&config);
     // This notice is emitted by the foreground invocation before it detaches,
     // so it reaches an operator on the ordinary, non-verbose serve path.
-    warn_inherited_capacity_posture(&config);
+    warn_inherited_capacity_posture_near(&config, Some(path));
     warn_retired_configuration_keys(&config);
     warn_inert_sqlite_database_settings(&config);
     if args.verbose {
-        if let Ok(capacity) = config.capacity()
+        if let Ok(capacity) = config.capacity_near(Some(path))
             && let Some(line) = declared_capacity_scenario_line(&config, &capacity)
         {
             println!("  {line}");
@@ -4557,7 +4561,7 @@ async fn status(path: &Path, json_output: bool) -> Result<(), BootstrapError> {
                     serde_json::to_string_pretty(&snapshot).unwrap_or_else(|_| "{}".to_owned())
                 );
             } else {
-                print_status_human(&snapshot, &config);
+                print_status_human(&snapshot, &config, Some(path));
             }
             let proxy_status = snapshot
                 .get("proxy")
@@ -4586,7 +4590,7 @@ async fn status(path: &Path, json_output: bool) -> Result<(), BootstrapError> {
                     serde_json::to_string_pretty(&snapshot).unwrap_or_else(|_| "{}".to_owned())
                 );
             } else {
-                print_offline_status_human(&snapshot, &config);
+                print_offline_status_human(&snapshot, &config, Some(path));
             }
             Err(command_error(EXIT_CONTROL_UNAVAILABLE, fetch_error))
         }
@@ -4657,7 +4661,7 @@ fn display_base_url(raw: &str, config: &config::Config) -> String {
     raw.replace("0.0.0.0", "127.0.0.1").replace("[::]", "[::1]")
 }
 
-fn print_status_human(snapshot: &Value, config: &config::Config) {
+fn print_status_human(snapshot: &Value, config: &config::Config, config_path: Option<&Path>) {
     let proxy = snapshot.get("proxy").unwrap_or(&Value::Null);
     let runtime = snapshot.get("runtime").unwrap_or(&Value::Null);
     let version = proxy
@@ -4699,7 +4703,7 @@ fn print_status_human(snapshot: &Value, config: &config::Config) {
     let configured = billing
         .get("configured")
         .and_then(Value::as_bool)
-        .unwrap_or_else(|| config.billing.is_deliverable());
+        .unwrap_or_else(|| config.billing.is_deliverable_near(config_path));
     let count = |name| {
         billing
             .get(name)
@@ -4780,7 +4784,11 @@ fn print_status_human(snapshot: &Value, config: &config::Config) {
     );
 }
 
-fn print_offline_status_human(snapshot: &Value, config: &config::Config) {
+fn print_offline_status_human(
+    snapshot: &Value,
+    config: &config::Config,
+    config_path: Option<&Path>,
+) {
     let proxy = snapshot.get("proxy").unwrap_or(&Value::Null);
     let version = proxy
         .get("version")
@@ -4796,7 +4804,7 @@ fn print_offline_status_human(snapshot: &Value, config: &config::Config) {
     println!("EggPool {version}  unavailable  {base_url}");
     println!(
         "Billing: {} pending=unknown failed=unknown",
-        if config.billing.is_deliverable() {
+        if config.billing.is_deliverable_near(config_path) {
             "configured"
         } else {
             "not configured"
@@ -4991,8 +4999,8 @@ fn format_bytes(value: Option<&Value>) -> String {
 mod tests {
     use super::{
         EXIT_VALIDATION, OnboardingKeyAction, PUBLIC_LISTENER_WARNING, apply_onboarding_server_key,
-        format_compact_duration, format_duration, inherited_capacity_notice, lifecycle_timeout,
-        listener_bind_scope, listener_summary, local_base_url, mutation_error,
+        format_compact_duration, format_duration, inherited_capacity_notice_near,
+        lifecycle_timeout, listener_bind_scope, listener_summary, local_base_url, mutation_error,
         onboarding_credential_guidance, retired_configuration_check_line,
         retired_configuration_notice, should_generate_legacy_server_key,
         should_warn_public_listener, whole_seconds,
@@ -5118,21 +5126,21 @@ mod tests {
     #[test]
     fn inherited_capacity_notice_is_limited_to_operator_public_profiles() {
         let mut config = crate::config::Config::default();
-        assert_eq!(inherited_capacity_notice(&config), None);
+        assert_eq!(inherited_capacity_notice_near(&config, None), None);
 
         for profile in [
             DeploymentProfile::PublicInvited,
             DeploymentProfile::PublicPaid,
         ] {
             config.deployment.profile = profile.as_str().to_owned();
-            let notice =
-                inherited_capacity_notice(&config).expect("inherited public posture warns");
+            let notice = inherited_capacity_notice_near(&config, None)
+                .expect("inherited public posture warns");
             assert!(notice.contains(crate::deployment::capacity_config_key()));
             assert!(!notice.contains("account"));
             assert!(!notice.contains("http"));
 
             config.deployment.capacity = CapacityPosture::Local.as_str().to_owned();
-            assert_eq!(inherited_capacity_notice(&config), None);
+            assert_eq!(inherited_capacity_notice_near(&config, None), None);
             config.deployment.capacity = capacity_inherit_value().to_owned();
         }
     }
@@ -5183,7 +5191,7 @@ mod tests {
             None
         );
         assert_eq!(
-            inherited_capacity_notice(&config).as_deref(),
+            inherited_capacity_notice_near(&config, None).as_deref(),
             Some(
                 "Warning: this operator-public instance inherits its capacity posture; set [deployment].capacity explicitly to declare it."
             )

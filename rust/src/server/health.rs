@@ -505,11 +505,13 @@ async fn readiness_snapshot(state: &AppState) -> status_service::ReadinessSnapsh
 
 pub(super) async fn status_api(State(state): State<AppState>) -> Response {
     let snapshot = build_status_snapshot(&state).await;
-    let configured = state
-        .runtime
-        .acquire()
-        .await
-        .is_ok_and(|lease| lease.generation().config().billing.is_deliverable());
+    let configured = state.runtime.acquire().await.is_ok_and(|lease| {
+        let generation = lease.generation();
+        generation
+            .config()
+            .billing
+            .is_deliverable_near(generation.config_path())
+    });
     let counts = crate::billing::summary::status_billing_counts(&state.database).await;
     match serde_json::to_value(&snapshot) {
         Ok(mut value) => {

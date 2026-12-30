@@ -39,7 +39,11 @@ pub(super) async fn credit_grant(
     body: Bytes,
 ) -> Response {
     let presented = super::middleware::provided_api_key(&headers);
-    if !crate::billing::payments::credential_matches(state.server.payments(), presented) {
+    if !crate::billing::payments::credential_matches_near(
+        state.server.payments(),
+        presented,
+        state.config_path(),
+    ) {
         state.record_security_event(
             crate::security_events::SecurityEventCode::PaymentGrantRejected,
             crate::security_events::SecurityEventOutcome::Denied,

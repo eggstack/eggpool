@@ -618,13 +618,14 @@ pub(in crate::server) async fn member_topup_checkout(
     if amount <= 0 {
         return bad_form("The amount must be a whole dollar figure.");
     }
-    match crate::billing::payments::checkout_url(
+    match crate::billing::payments::checkout_url_near(
         state.server.payments(),
         &session.user_id,
         crate::billing::payments::CheckoutPurpose::Topup,
         "",
         amount,
         unix_now(),
+        state.config_path(),
     ) {
         Ok(url) => Redirect::to(url.as_str()).into_response(),
         Err(error) => refusal(error, "Could not start a checkout."),
@@ -668,13 +669,14 @@ pub(in crate::server) async fn member_plan_checkout(
     if plan.price_microdollars <= 0 {
         return bad_form("That plan has no price to purchase.");
     }
-    match crate::billing::payments::checkout_url(
+    match crate::billing::payments::checkout_url_near(
         state.server.payments(),
         &session.user_id,
         crate::billing::payments::CheckoutPurpose::Plan,
         &plan.id,
         plan.price_microdollars,
         unix_now(),
+        state.config_path(),
     ) {
         Ok(url) => Redirect::to(url.as_str()).into_response(),
         Err(error) => refusal(error, "Could not start a checkout."),

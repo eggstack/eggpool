@@ -349,9 +349,9 @@ impl ProcessRuntime {
     ) -> Result<TaskTransition, TaskSpecError> {
         self.task_supervisor.set_generation_manager(manager);
         let current = self.task_supervisor.active_specs();
-        let candidate = self
-            .task_supervisor
-            .available_specs_for_config(config, true);
+        let candidate =
+            self.task_supervisor
+                .available_specs_for_config_near(config, true, self.config_path());
         let mut diff = self.task_supervisor.prepare_diff(&current, &candidate)?;
         diff.commit().await
     }

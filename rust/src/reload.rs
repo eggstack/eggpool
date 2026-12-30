@@ -493,7 +493,12 @@ impl ReloadService {
         };
         let supervisor = self.process.task_supervisor();
         let current_specs = supervisor.active_specs();
-        let candidate_specs = available_task_specs(&supervisor, &candidate_config, &current_specs);
+        let candidate_specs = available_task_specs(
+            &supervisor,
+            &candidate_config,
+            &current_specs,
+            self.process.config_path(),
+        );
         let mut task_diff = match supervisor.prepare_diff(&current_specs, &candidate_specs) {
             Ok(diff) => diff,
             Err(_) => {
@@ -1000,6 +1005,7 @@ fn available_task_specs(
     supervisor: &RuntimeTaskSupervisor,
     config: &Config,
     current: &[RuntimeTaskSpec],
+    config_path: Option<&std::path::Path>,
 ) -> Vec<RuntimeTaskSpec> {
     let available = supervisor
         .available_callback_kinds()
@@ -1009,7 +1015,7 @@ fn available_task_specs(
         .iter()
         .map(|spec| spec.name.as_str())
         .collect::<BTreeSet<_>>();
-    crate::task_supervisor::runtime_task_specs_for_config(config, true)
+    crate::task_supervisor::runtime_task_specs_for_config_near(config, true, config_path)
         .into_iter()
         .filter(|spec| {
             available.contains(&spec.callback_kind) || current_names.contains(spec.name.as_str())

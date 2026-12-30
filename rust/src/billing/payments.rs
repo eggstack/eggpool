@@ -1,6 +1,6 @@
 //! Payment boundary policy, signing, and network orchestration.
 
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, path::Path, time::Duration};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -83,7 +83,19 @@ fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
 /// Comparison is constant-time and a missing configuration never admits.
 #[must_use]
 pub fn credential_matches(config: &PaymentsConfig, presented: Option<&str>) -> bool {
-    let Some(expected) = config.resolved_grant_token() else {
+    credential_matches_near(config, presented, None)
+}
+
+/// Whether an inbound bearer credential matches the configured one, resolving
+/// an environment-backed grant token from the process environment and the
+/// config-adjacent env file.
+#[must_use]
+pub fn credential_matches_near(
+    config: &PaymentsConfig,
+    presented: Option<&str>,
+    config_path: Option<&Path>,
+) -> bool {
+    let Some(expected) = config.resolved_grant_token_near(config_path) else {
         return false;
     };
     let Some(presented) = presented.map(str::trim).filter(|value| !value.is_empty()) else {
@@ -163,8 +175,30 @@ pub fn checkout_url(
     amount_microdollars: i64,
     issued_at: i64,
 ) -> Result<String, BillingError> {
+    checkout_url_near(
+        config,
+        account_id,
+        purpose,
+        plan_id,
+        amount_microdollars,
+        issued_at,
+        None,
+    )
+}
+
+/// Build the signed checkout URL, resolving an environment-backed signing key
+/// from the process environment and the config-adjacent env file.
+pub fn checkout_url_near(
+    config: &PaymentsConfig,
+    account_id: &str,
+    purpose: CheckoutPurpose,
+    plan_id: &str,
+    amount_microdollars: i64,
+    issued_at: i64,
+    config_path: Option<&Path>,
+) -> Result<String, BillingError> {
     let key = config
-        .resolved_signing_key()
+        .resolved_signing_key_near(config_path)
         .ok_or(BillingError::PaymentsUnavailable)?;
     if account_id.trim().is_empty()
         || account_id.len() > 128
@@ -219,7 +253,18 @@ pub struct CheckoutParameters {
 /// contract can be exercised without guessing at it. EggPool itself never
 /// receives the return leg, and a redirect is never evidence of payment.
 pub fn verify_checkout(config: &PaymentsConfig, parameters: &CheckoutParameters, now: i64) -> bool {
-    let Some(key) = config.resolved_signing_key() else {
+    verify_checkout_near(config, parameters, now, None)
+}
+
+/// Verify one signed checkout link, resolving an environment-backed signing
+/// key from the process environment and the config-adjacent env file.
+pub fn verify_checkout_near(
+    config: &PaymentsConfig,
+    parameters: &CheckoutParameters,
+    now: i64,
+    config_path: Option<&Path>,
+) -> bool {
+    let Some(key) = config.resolved_signing_key_near(config_path) else {
         return false;
     };
     let Some(lifetime) = parameters.expires_at.checked_sub(parameters.issued_at) else {
@@ -297,6 +342,16 @@ impl std::fmt::Debug for TopupDeliveryClient {
 
 impl TopupDeliveryClient {
     pub fn new(config: &PaymentsConfig) -> Result<Self, BillingError> {
+        Self::new_near(config, None)
+    }
+
+    /// Build the top-up delivery client, resolving an environment-backed
+    /// signing key from the process environment and the config-adjacent env
+    /// file.
+    pub fn new_near(
+        config: &PaymentsConfig,
+        config_path: Option<&Path>,
+    ) -> Result<Self, BillingError> {
         let base = config.topup_url.trim();
         let (scheme, authority, path) = split_url(base).ok_or(BillingError::PaymentsUnavailable)?;
         let origin = format!("{scheme}://{authority}");
@@ -306,7 +361,7 @@ impl TopupDeliveryClient {
             path.to_owned()
         };
         let signing_key = config
-            .resolved_signing_key()
+            .resolved_signing_key_near(config_path)
             .ok_or(BillingError::PaymentsUnavailable)?;
         let mut transport =
             ProviderHttpConfig::new(&origin).map_err(|_| BillingError::PaymentsUnavailable)?;
@@ -484,3 +539,76 @@ pub use crate::db::domains::billing_payments::{
     BillingPaymentsOperation, TopupAdminRow, apply_credit_grant, billing_payments_operation_spec,
     member_consent, record_consent, reenable_auto_topup, set_auto_topup, topup_admin_rows,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PaymentsConfig;
+
+    #[test]
+    fn near_payment_helpers_read_keys_from_the_adjacent_env_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let config_path = root.join("config.toml");
+        let suffix = std::process::id();
+        let signing_env = format!("EGGPOOL_CYCLE17_PAY_SIGNING_{suffix}");
+        let grant_env = format!("EGGPOOL_CYCLE17_PAY_GRANT_{suffix}");
+        std::fs::write(
+            root.join(".env"),
+            format!(
+                "{signing_env}=payment-signing-secret\n\
+                 {grant_env}=payment-grant-secret\n"
+            ),
+        )
+        .expect("env file writes");
+        let config = PaymentsConfig {
+            checkout_base_url: "https://checkout.example.test/pay".to_owned(),
+            signing_key_env: signing_env,
+            grant_token_env: grant_env,
+            topup_url: "https://payments.example.test/topup".to_owned(),
+            ..PaymentsConfig::default()
+        };
+
+        assert!(credential_matches_near(
+            &config,
+            Some("payment-grant-secret"),
+            Some(&config_path)
+        ));
+        assert!(!credential_matches(&config, Some("payment-grant-secret")));
+
+        let url = checkout_url_near(
+            &config,
+            "member-1",
+            CheckoutPurpose::Topup,
+            "",
+            1_000_000,
+            1_700_000_000,
+            Some(&config_path),
+        )
+        .expect("checkout url");
+        assert!(url.starts_with("https://checkout.example.test/pay?"));
+        let signature = url
+            .split("sig=")
+            .nth(1)
+            .expect("signature query value")
+            .to_owned();
+        let parameters = CheckoutParameters {
+            account_id: "member-1".to_owned(),
+            purpose: CheckoutPurpose::Topup,
+            plan_id: String::new(),
+            amount_microdollars: 1_000_000,
+            issued_at: 1_700_000_000,
+            expires_at: 1_700_000_000 + CHECKOUT_LIFETIME_SECONDS,
+            signature,
+        };
+        assert!(verify_checkout_near(
+            &config,
+            &parameters,
+            1_700_000_100,
+            Some(&config_path)
+        ));
+        assert!(!verify_checkout(&config, &parameters, 1_700_000_100));
+        assert!(TopupDeliveryClient::new_near(&config, Some(&config_path)).is_ok());
+        assert!(TopupDeliveryClient::new(&config).is_err());
+    }
+}

@@ -263,7 +263,17 @@ impl DeploymentConfig {
         &self,
         config: &Config,
     ) -> Result<crate::deployment::DeploymentProfile, ConfigError> {
-        crate::deployment::resolve(&self.profile, config)
+        self.resolve_near(config, None)
+    }
+
+    /// Resolve and check the declared profile, resolving environment-backed
+    /// secrets from the process environment and the config-adjacent env file.
+    pub fn resolve_near(
+        &self,
+        config: &Config,
+        config_path: Option<&Path>,
+    ) -> Result<crate::deployment::DeploymentProfile, ConfigError> {
+        crate::deployment::resolve_near(&self.profile, config, config_path)
             .map_err(|error| ConfigError::validation(error.to_string()))
     }
 }
@@ -601,16 +611,17 @@ impl EmailConfig {
     /// The value is returned only to the mailer that must present it.
     #[must_use]
     pub fn resolved_password(&self) -> Option<String> {
+        self.resolved_password_near(None)
+    }
+
+    /// Resolve the SMTP password, inline value first, then the process
+    /// environment or the config-adjacent env file. The value is never logged.
+    #[must_use]
+    pub fn resolved_password_near(&self, config_path: Option<&Path>) -> Option<String> {
         self.password
             .as_ref()
             .map(|secret| secret.expose_secret().to_owned())
-            .or_else(|| {
-                if self.password_env.trim().is_empty() {
-                    None
-                } else {
-                    env::var(self.password_env.trim()).ok()
-                }
-            })
+            .or_else(|| secret_from_env(config_path, self.password_env.trim()))
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
     }
@@ -749,16 +760,17 @@ impl BillingConfig {
     /// rejects as unauthenticated while looking configured here.
     #[must_use]
     pub fn resolved_token(&self) -> Option<String> {
+        self.resolved_token_near(None)
+    }
+
+    /// Resolve the bearer credential, inline value first, then the process
+    /// environment or the config-adjacent env file. The value is never logged.
+    #[must_use]
+    pub fn resolved_token_near(&self, config_path: Option<&Path>) -> Option<String> {
         self.token
             .as_ref()
             .map(|secret| secret.expose_secret().to_owned())
-            .or_else(|| {
-                if self.token_env.trim().is_empty() {
-                    None
-                } else {
-                    env::var(self.token_env.trim()).ok()
-                }
-            })
+            .or_else(|| secret_from_env(config_path, self.token_env.trim()))
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
     }
@@ -778,7 +790,14 @@ impl BillingConfig {
     /// `local` configuration fail to load.
     #[must_use]
     pub fn is_deliverable(&self) -> bool {
-        self.has_endpoint() && self.resolved_token().is_some()
+        self.is_deliverable_near(None)
+    }
+
+    /// Whether the section can actually deliver with a credential resolved
+    /// from the process environment or the config-adjacent env file.
+    #[must_use]
+    pub fn is_deliverable_near(&self, config_path: Option<&Path>) -> bool {
+        self.has_endpoint() && self.resolved_token_near(config_path).is_some()
     }
 
     /// The endpoint split into the origin a transport is built from and the
@@ -908,16 +927,17 @@ impl PaymentsConfig {
     /// key, so an unresolved secret can never silently sign anything.
     #[must_use]
     pub fn resolved_signing_key(&self) -> Option<String> {
+        self.resolved_signing_key_near(None)
+    }
+
+    /// Resolve the redirect signing key, inline value first, then the process
+    /// environment or the config-adjacent env file. The value is never logged.
+    #[must_use]
+    pub fn resolved_signing_key_near(&self, config_path: Option<&Path>) -> Option<String> {
         self.signing_key
             .as_ref()
             .map(|secret| secret.expose_secret().to_owned())
-            .or_else(|| {
-                if self.signing_key_env.trim().is_empty() {
-                    None
-                } else {
-                    env::var(self.signing_key_env.trim()).ok()
-                }
-            })
+            .or_else(|| secret_from_env(config_path, self.signing_key_env.trim()))
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
     }
@@ -926,16 +946,17 @@ impl PaymentsConfig {
     /// first, then the environment.
     #[must_use]
     pub fn resolved_grant_token(&self) -> Option<String> {
+        self.resolved_grant_token_near(None)
+    }
+
+    /// Resolve the credential the operator service presents, inline value
+    /// first, then the process environment or the config-adjacent env file.
+    #[must_use]
+    pub fn resolved_grant_token_near(&self, config_path: Option<&Path>) -> Option<String> {
         self.grant_token
             .as_ref()
             .map(|secret| secret.expose_secret().to_owned())
-            .or_else(|| {
-                if self.grant_token_env.trim().is_empty() {
-                    None
-                } else {
-                    env::var(self.grant_token_env.trim()).ok()
-                }
-            })
+            .or_else(|| secret_from_env(config_path, self.grant_token_env.trim()))
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
     }
@@ -2718,10 +2739,21 @@ impl Config {
         crate::deployment::DeploymentProfile::parse(&self.deployment.profile).unwrap_or_default()
     }
 
-    /// Resolve the configured capacity posture. This accessor is deterministic
-    /// and I/O-free; validation and operator diagnostics share the same owner.
+    /// Resolve the configured capacity posture. This accessor is
+    /// deterministic and performs no network or database I/O; validation and
+    /// operator diagnostics share the same owner.
     pub fn capacity(&self) -> Result<crate::deployment::ResolvedCapacity, ConfigError> {
-        crate::deployment::resolve_capacity(self)
+        self.capacity_near(None)
+    }
+
+    /// Resolve the configured capacity posture, resolving environment-backed
+    /// proxy references from the process environment and the config-adjacent
+    /// env file.
+    pub fn capacity_near(
+        &self,
+        config_path: Option<&Path>,
+    ) -> Result<crate::deployment::ResolvedCapacity, ConfigError> {
+        crate::deployment::resolve_capacity_near(self, config_path)
             .map_err(|error| ConfigError::validation(error.to_string()))
     }
 
@@ -2764,11 +2796,22 @@ impl Config {
         &self,
         account: &AccountConfig,
     ) -> Result<Option<String>, ConfigError> {
+        self.resolve_account_proxy_url_near(account, None)
+    }
+
+    /// Resolve an account's explicit outbound proxy using the established
+    /// precedence contract, resolving environment-backed leaves from the
+    /// process environment and the config-adjacent env file.
+    pub fn resolve_account_proxy_url_near(
+        &self,
+        account: &AccountConfig,
+        config_path: Option<&Path>,
+    ) -> Result<Option<String>, ConfigError> {
         if let Some(proxy_url) = &account.proxy_url {
             return Ok(Some(proxy_url.clone()));
         }
         if let Some(env_name) = &account.proxy_url_env {
-            return Self::resolve_proxy_url_env(env_name, &account.name).map(Some);
+            return Self::resolve_proxy_url_env(env_name, &account.name, config_path).map(Some);
         }
         let Some(proxy_name) = &account.proxy else {
             return Ok(None);
@@ -2784,11 +2827,15 @@ impl Config {
         let Some(env_name) = &proxy.url_env else {
             return Err(ConfigError::validation("proxy url_env is not set"));
         };
-        Self::resolve_proxy_url_env(env_name, &account.name).map(Some)
+        Self::resolve_proxy_url_env(env_name, &account.name, config_path).map(Some)
     }
 
-    fn resolve_proxy_url_env(env_name: &str, account_name: &str) -> Result<String, ConfigError> {
-        let value = env::var(env_name).ok();
+    fn resolve_proxy_url_env(
+        env_name: &str,
+        account_name: &str,
+        config_path: Option<&Path>,
+    ) -> Result<String, ConfigError> {
+        let value = secret_from_env(config_path, env_name);
         Self::resolve_proxy_url_env_value(env_name, account_name, value)
     }
 
@@ -2854,7 +2901,7 @@ impl Config {
                 "configuration contains an unsupported field, type, or value: {error}"
             ))
         })?;
-        config.validate()?;
+        config.validate_near(Some(path))?;
         if config.server.port == 0 {
             return Err(ConfigError::validation(
                 "server.port must be between 1 and 65535 in production configuration",
@@ -2864,11 +2911,18 @@ impl Config {
     }
 
     pub fn validate(&mut self) -> Result<(), ConfigError> {
+        self.validate_near(None)
+    }
+
+    /// Validate the configuration, resolving environment-backed secret
+    /// references from the process environment and the config-adjacent env
+    /// file.
+    pub fn validate_near(&mut self, config_path: Option<&Path>) -> Result<(), ConfigError> {
         // Exposure posture first: a configuration that names an unimplemented
         // profile must never reach account, model, or account-credential work
         // that assumes an ordinary `local` instance.
-        self.deployment.resolve(self)?;
-        crate::deployment::resolve_capacity(self)
+        self.deployment.resolve_near(self, config_path)?;
+        crate::deployment::resolve_capacity_near(self, config_path)
             .map_err(|error| ConfigError::validation(error.to_string()))?;
         let cluster_mode = self.cluster_mode()?;
         if cluster_mode == ClusterMode::Multi {
@@ -3227,6 +3281,25 @@ pub(crate) fn secret_from_env(config_path: Option<&Path>, name: &str) -> Option<
     env_file_assignment(&path, name)
 }
 
+fn resolve_static_header_values(
+    headers: &mut [ProviderStaticHeaderConfig],
+    config_path: Option<&Path>,
+) {
+    for header in headers {
+        if header.value.is_some() {
+            continue;
+        }
+        let Some(name) = header.value_env.clone() else {
+            continue;
+        };
+        let Some(value) = secret_from_env(config_path, &name) else {
+            continue;
+        };
+        header.value = Some(SecretString::from(value));
+        header.value_env = None;
+    }
+}
+
 fn env_file_assignment(path: &Path, name: &str) -> Option<String> {
     let text = fs::read_to_string(path).ok()?;
     for line in text.lines() {
@@ -3324,13 +3397,40 @@ impl Config {
     /// Resolve the server key using the inline-before-environment rule.
     /// The value is used only by inbound authentication.
     pub fn resolved_server_api_key(&self) -> Option<String> {
+        self.resolved_server_api_key_near(None)
+    }
+
+    /// Resolve the server key using the inline-before-environment rule,
+    /// resolving an environment reference from the process environment and the
+    /// config-adjacent env file. The value is used only by inbound
+    /// authentication.
+    pub fn resolved_server_api_key_near(&self, config_path: Option<&Path>) -> Option<String> {
         self.server
             .api_key
             .as_ref()
             .map(|secret| secret.expose_secret().to_owned())
-            .or_else(|| env::var(&self.server.api_key_env).ok())
+            .or_else(|| secret_from_env(config_path, self.server.api_key_env.trim()))
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
+    }
+
+    /// Return a generation-local copy whose provider and wire-surface static
+    /// header environment references resolve from the process environment and
+    /// the config-adjacent env file.
+    ///
+    /// A resolved header moves its value into `value` and clears `value_env`,
+    /// preserving the exactly-one `value`/`value_env` invariant every
+    /// downstream consumer relies on. Unresolved references stay in place.
+    #[must_use]
+    pub fn with_resolved_static_headers_near(&self, config_path: Option<&Path>) -> Self {
+        let mut resolved = self.clone();
+        for provider in resolved.providers.values_mut() {
+            resolve_static_header_values(&mut provider.headers, config_path);
+            for surface in provider.wire_surfaces.values_mut() {
+                resolve_static_header_values(&mut surface.headers, config_path);
+            }
+        }
+        resolved
     }
 
     /// Parsed security settings that remain accepted for compatibility but
@@ -4968,6 +5068,270 @@ mod tests {
             Some("first")
         );
         assert_eq!(env_file_assignment(&env_file, "MISSING"), None);
+    }
+
+    #[test]
+    fn near_secret_resolvers_read_the_adjacent_env_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let config_path = root.join("config.toml");
+        let suffix = std::process::id();
+        let server_env = format!("EGGPOOL_CYCLE17_SERVER_KEY_{suffix}");
+        let email_env = format!("EGGPOOL_CYCLE17_EMAIL_PASSWORD_{suffix}");
+        let billing_env = format!("EGGPOOL_CYCLE17_BILLING_TOKEN_{suffix}");
+        let signing_env = format!("EGGPOOL_CYCLE17_SIGNING_KEY_{suffix}");
+        let grant_env = format!("EGGPOOL_CYCLE17_GRANT_TOKEN_{suffix}");
+        fs::write(
+            root.join(".env"),
+            format!(
+                "{server_env}=server-key-value\n\
+                 {email_env}=smtp-password-value\n\
+                 {billing_env}=billing-token-value\n\
+                 {signing_env}=signing-key-value\n\
+                 {grant_env}=grant-token-value\n"
+            ),
+        )
+        .expect("env file writes");
+
+        let mut config = Config::default();
+        config.server.api_key_env = server_env;
+        config.email.password_env = email_env;
+        config.billing.endpoint = "https://billing.example.test/settlements".to_owned();
+        config.billing.token_env = billing_env;
+        config.payments.signing_key_env = signing_env;
+        config.payments.grant_token_env = grant_env;
+
+        assert_eq!(
+            config
+                .resolved_server_api_key_near(Some(&config_path))
+                .as_deref(),
+            Some("server-key-value")
+        );
+        assert_eq!(
+            config
+                .email
+                .resolved_password_near(Some(&config_path))
+                .as_deref(),
+            Some("smtp-password-value")
+        );
+        assert_eq!(
+            config
+                .billing
+                .resolved_token_near(Some(&config_path))
+                .as_deref(),
+            Some("billing-token-value")
+        );
+        assert!(config.billing.is_deliverable_near(Some(&config_path)));
+        assert_eq!(
+            config
+                .payments
+                .resolved_signing_key_near(Some(&config_path))
+                .as_deref(),
+            Some("signing-key-value")
+        );
+        assert_eq!(
+            config
+                .payments
+                .resolved_grant_token_near(Some(&config_path))
+                .as_deref(),
+            Some("grant-token-value")
+        );
+
+        // Without a configuration path the unique references stay unresolved
+        // from the process environment.
+        assert_eq!(config.resolved_server_api_key(), None);
+        assert_eq!(config.email.resolved_password(), None);
+        assert_eq!(config.billing.resolved_token(), None);
+        assert!(!config.billing.is_deliverable());
+        assert_eq!(config.payments.resolved_signing_key(), None);
+        assert_eq!(config.payments.resolved_grant_token(), None);
+    }
+
+    #[test]
+    fn proxy_env_resolution_reads_the_adjacent_env_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let config_path = root.join("config.toml");
+        let suffix = std::process::id();
+        let direct_env = format!("EGGPOOL_CYCLE17_ACCOUNT_PROXY_{suffix}");
+        let named_env = format!("EGGPOOL_CYCLE17_NAMED_PROXY_{suffix}");
+        fs::write(
+            root.join(".env"),
+            format!(
+                "{direct_env}=http://direct-proxy.example:8080\n\
+                 {named_env}=socks5://named-proxy.example:1080\n"
+            ),
+        )
+        .expect("env file writes");
+        let mut config = Config::default();
+        config.proxies.insert(
+            "named".into(),
+            ProxyConfig {
+                url: None,
+                url_env: Some(named_env),
+            },
+        );
+        let account = AccountConfig {
+            name: "env-proxied".into(),
+            proxy_url_env: Some(direct_env),
+            ..Default::default()
+        };
+        assert_eq!(
+            config
+                .resolve_account_proxy_url_near(&account, Some(&config_path))
+                .unwrap(),
+            Some("http://direct-proxy.example:8080".into())
+        );
+        let named_account = AccountConfig {
+            name: "named-proxied".into(),
+            proxy: Some("named".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            config
+                .resolve_account_proxy_url_near(&named_account, Some(&config_path))
+                .unwrap(),
+            Some("socks5://named-proxy.example:1080".into())
+        );
+        assert!(config.resolve_account_proxy_url(&account).is_err());
+        assert!(config.resolve_account_proxy_url(&named_account).is_err());
+    }
+
+    #[test]
+    fn static_header_env_references_resolve_from_the_adjacent_env_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let config_path = root.join("config.toml");
+        let suffix = std::process::id();
+        let provider_env = format!("EGGPOOL_CYCLE17_PROVIDER_HEADER_{suffix}");
+        let surface_env = format!("EGGPOOL_CYCLE17_SURFACE_HEADER_{suffix}");
+        let unresolved_env = format!("EGGPOOL_CYCLE17_UNRESOLVED_HEADER_{suffix}");
+        fs::write(
+            root.join(".env"),
+            format!(
+                "{provider_env}=provider-header-secret\n\
+                 {surface_env}=surface-header-secret\n"
+            ),
+        )
+        .expect("env file writes");
+        let mut config = Config::default();
+        config.providers.insert(
+            "header-provider".into(),
+            ProviderConfig {
+                id: "header-provider".into(),
+                base_url: "https://provider.example/v1".into(),
+                headers: vec![
+                    ProviderStaticHeaderConfig {
+                        name: "x-provider".into(),
+                        value: None,
+                        value_env: Some(provider_env),
+                    },
+                    ProviderStaticHeaderConfig {
+                        name: "x-unresolved".into(),
+                        value: None,
+                        value_env: Some(unresolved_env.clone()),
+                    },
+                ],
+                wire_surfaces: BTreeMap::from([(
+                    "openai_responses".to_owned(),
+                    ProviderWireSurfaceConfig {
+                        path_template: "/responses".into(),
+                        headers: vec![ProviderStaticHeaderConfig {
+                            name: "x-surface".into(),
+                            value: None,
+                            value_env: Some(surface_env),
+                        }],
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            },
+        );
+
+        let resolved = config.with_resolved_static_headers_near(Some(&config_path));
+        let provider = resolved
+            .providers
+            .get("header-provider")
+            .expect("provider exists");
+        assert_eq!(
+            provider.headers[0]
+                .value
+                .as_ref()
+                .map(|secret| secret.expose_secret()),
+            Some("provider-header-secret")
+        );
+        assert!(provider.headers[0].value_env.is_none());
+        assert!(provider.headers[1].value.is_none());
+        assert_eq!(
+            provider.headers[1].value_env.as_deref(),
+            Some(unresolved_env.as_str())
+        );
+        let surface = provider
+            .wire_surfaces
+            .get("openai_responses")
+            .expect("surface exists");
+        assert_eq!(
+            surface.headers[0]
+                .value
+                .as_ref()
+                .map(|secret| secret.expose_secret()),
+            Some("surface-header-secret")
+        );
+        assert!(surface.headers[0].value_env.is_none());
+
+        // The original configuration keeps its environment references.
+        let original = config
+            .providers
+            .get("header-provider")
+            .expect("provider exists");
+        assert!(original.headers[0].value.is_none());
+        assert!(original.headers[0].value_env.is_some());
+    }
+
+    #[test]
+    fn validate_near_accepts_a_paid_profile_with_env_file_secrets() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let config_path = root.join("config.toml");
+        let suffix = std::process::id();
+        let billing_env = format!("EGGPOOL_CYCLE17_VALIDATE_BILLING_{suffix}");
+        let account_env = format!("EGGPOOL_CYCLE17_VALIDATE_ACCOUNT_{suffix}");
+        fs::write(
+            root.join(".env"),
+            format!(
+                "{billing_env}=validated-billing-token\n\
+                 {account_env}=validated-upstream-key\n"
+            ),
+        )
+        .expect("env file writes");
+        let mut config = Config::default();
+        config.deployment.profile = crate::deployment::DeploymentProfile::PublicPaid
+            .as_str()
+            .to_owned();
+        config.registration.base_url = "https://eggpool.example.test".to_owned();
+        config.billing.endpoint = "https://billing.example.test/settlements".to_owned();
+        config.billing.token_env = billing_env;
+        config.providers.insert(
+            "provider".to_owned(),
+            ProviderConfig {
+                id: "provider".to_owned(),
+                base_url: "http://127.0.0.1:1/v1".to_owned(),
+                protocols: vec!["openai".to_owned()],
+                max_connections: 64,
+                pool_timeout_s: 10.0,
+                accounts: vec![AccountConfig {
+                    name: "paid-account".to_owned(),
+                    enabled: true,
+                    api_key_env: account_env,
+                    ..AccountConfig::default()
+                }],
+                ..ProviderConfig::default()
+            },
+        );
+        assert!(config.validate_near(None).is_err());
+        config
+            .validate_near(Some(&config_path))
+            .expect("paid profile resolves with env-file secrets");
     }
 
     #[test]

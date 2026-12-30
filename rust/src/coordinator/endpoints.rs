@@ -1845,6 +1845,7 @@ pub(crate) async fn build_inference_state_with_shared_and_accounts(
     coordination: Option<Arc<SharedCoordination>>,
     capacity_registry: crate::routing::CapacityRegistry,
 ) -> Result<InferenceState, String> {
+    let effective_config = config.with_resolved_static_headers_near(config_path);
     let credentials = CredentialStore::from_config_near(config, config_path);
     let durable_accounts: Vec<Account> = match durable_accounts_override {
         Some(accounts) => accounts,
@@ -1896,7 +1897,7 @@ pub(crate) async fn build_inference_state_with_shared_and_accounts(
     }
     let shared_catalog = Arc::new(std::sync::Mutex::new(catalog));
     let catalog_service = Arc::new(CatalogService::with_shared_cache(
-        config.clone(),
+        effective_config.clone(),
         registry.clone(),
         database.clone(),
         client_pool.clone(),
@@ -1999,7 +2000,7 @@ pub(crate) async fn build_inference_state_with_shared_and_accounts(
             .with_accounting(accounting_enabled, topup_defaults),
     );
     let mut providers: BTreeMap<String, ProviderConfig> = BTreeMap::new();
-    for (provider_id, provider) in &config.providers {
+    for (provider_id, provider) in &effective_config.providers {
         providers.insert(provider_id.clone(), provider.clone());
     }
     let retry_policy = RetryPolicy {

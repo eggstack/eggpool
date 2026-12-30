@@ -68,15 +68,15 @@ def test_profile_vocabulary_is_the_documented_set() -> None:
 
 def test_every_load_path_resolves_through_the_owner() -> None:
     config = (RUST_SRC / "config.rs").read_text(encoding="utf-8")
-    assert len(re.findall(r"self\.deployment\.resolve\(", config)) == 1, (
+    assert len(re.findall(r"self\.deployment\.resolve(?:_near)?\(", config)) == 1, (
         "Config::validate must resolve the profile exactly once"
     )
     generation = (RUST_SRC / "runtime_lifecycle/generation.rs").read_text(
         encoding="utf-8"
     )
-    assert len(re.findall(r"config\.deployment\.resolve\(", generation)) == 1, (
-        "generation construction must re-check the profile before publication"
-    )
+    assert (
+        len(re.findall(r"config\.deployment\.resolve(?:_near)?\(", generation)) == 1
+    ), "generation construction must re-check the profile before publication"
 
 
 def test_profile_changes_require_a_restart() -> None:

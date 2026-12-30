@@ -71,14 +71,19 @@ use member_surface::{
 };
 use middleware::{
     admit_inference_body, authenticate, is_loopback_host, map_generation_error,
-    validate_server_access, validate_server_key,
+    validate_server_access, validate_server_access_near, validate_server_key,
+    validate_server_key_near,
 };
 use payments::credit_grant;
 
 /// Loud startup warning while a legacy loopback instance remains keyless.
-fn warn_if_unauthenticated_loopback(config: &Config, access_state: &str) {
+fn warn_if_unauthenticated_loopback(
+    config: &Config,
+    access_state: &str,
+    config_path: Option<&std::path::Path>,
+) {
     if access_state == "legacy_unmigrated"
-        && config.resolved_server_api_key().is_none()
+        && config.resolved_server_api_key_near(config_path).is_none()
         && is_loopback_host(&config.server.host)
     {
         tracing::warn!(
@@ -463,7 +468,8 @@ pub struct ServerRuntimeHandle {
 
 impl ServerRuntime {
     pub fn new(process: ProcessRuntime, manager: Arc<RuntimeManager>, config: Config) -> Self {
-        let server_state = ServerState::from_config(&config, process.database());
+        let server_state =
+            ServerState::from_config_near(&config, process.database(), process.config_path());
         Self {
             inner: Arc::new(ServerRuntimeInner {
                 process,
@@ -936,17 +942,25 @@ impl ServerState {
     /// handler share one answer. Every leaf it reads is restart-required, so
     /// the value cannot go stale under a running process.
     fn from_config(config: &Config, database: db::Database) -> Self {
+        Self::from_config_near(config, database, None)
+    }
+
+    fn from_config_near(
+        config: &Config,
+        database: db::Database,
+        config_path: Option<&std::path::Path>,
+    ) -> Self {
         let public_profile = config.deployment_profile().is_operator_public();
         let registration_enabled = public_profile && config.registration.is_enabled();
         let invitations_enabled = public_profile && config.registration.is_inviting();
         let self_service = if public_profile && config.registration.has_intake() {
-            let (mailer, email_error) = crate::email::build_mailer(&config.email);
+            let (mailer, email_error) = crate::email::build_mailer_near(&config.email, config_path);
             if let Some(error) = email_error {
                 // One secret-free diagnostic: the category carries no host,
                 // address, body, or credential.
                 tracing::warn!(category = %error, "email configuration was not usable");
             }
-            let summary = crate::email::EmailSettings::from_config(&config.email)
+            let summary = crate::email::EmailSettings::from_config_near(&config.email, config_path)
                 .ok()
                 .flatten()
                 .map(|settings| settings.describe());
@@ -977,7 +991,7 @@ impl ServerState {
             usable.then(|| declared.to_owned())
         };
         Self {
-            api_key: config.resolved_server_api_key(),
+            api_key: config.resolved_server_api_key_near(config_path),
             deployment_profile: config.deployment_profile(),
             cluster_mode: config.resolved_cluster_mode(),
             dashboard_enabled: config.dashboard.enabled,
@@ -1154,7 +1168,7 @@ pub async fn run_with_digest(
     content_digest: String,
     config_path: Option<std::path::PathBuf>,
 ) -> Result<(), ServerError> {
-    validate_server_key(&config)?;
+    validate_server_key_near(&config, config_path.as_deref())?;
     ensure_start_state(&config).await?;
     if config.server.threads != 1 {
         tracing::warn!(
@@ -1178,14 +1192,18 @@ pub async fn run_with_digest(
             return Err(error.into());
         }
     };
-    if config.resolved_server_api_key().is_none() && access_state == "fresh_uninitialized" {
+    if config
+        .resolved_server_api_key_near(config_path.as_deref())
+        .is_none()
+        && access_state == "fresh_uninitialized"
+    {
         let _ = database.close().await;
         return Err(ServerError::StartupConflict {
             detail: "fresh database requires `eggpool onboard` or `eggpool users bootstrap` before serving".to_owned(),
         });
     }
-    validate_server_access(&config, &access_state)?;
-    warn_if_unauthenticated_loopback(&config, &access_state);
+    validate_server_access_near(&config, &access_state, config_path.as_deref())?;
+    warn_if_unauthenticated_loopback(&config, &access_state, config_path.as_deref());
     warn_if_insecure_web_auth(&config);
     warn_if_reserved_security_settings(&config);
     warn_if_secret_file_permissions(&config, config_path.as_deref());
@@ -1193,8 +1211,12 @@ pub async fn run_with_digest(
         let _ = database.close().await;
         return Err(error);
     }
-    let process_result = match config_path {
-        Some(path) => ProcessRuntime::with_config_path_and_config(database.clone(), path, &config),
+    let process_result = match config_path.as_deref() {
+        Some(path) => ProcessRuntime::with_config_path_and_config(
+            database.clone(),
+            path.to_path_buf(),
+            &config,
+        ),
         None => ProcessRuntime::new_with_config(database.clone(), &config),
     };
     let process = match process_result {
@@ -1261,7 +1283,7 @@ pub async fn run_with_digest(
     let config_path_for_control = process.config_path().map(Path::to_path_buf);
     let control_path = crate::operations::paths::RuntimePaths::resolve().control_socket;
     let status_state = AppState {
-        server: ServerState::from_config(&config, database.clone()),
+        server: ServerState::from_config_near(&config, database.clone(), config_path.as_deref()),
         database: database.clone(),
         runtime: Arc::clone(&manager),
         process: Some(process.clone()),
@@ -1373,7 +1395,7 @@ pub async fn run_with_digest(
     // the number is never one only the code knows. It carries no account,
     // credential, or upstream URL.
     if let Some((requests_per_minute_per_principal, global_requests_per_minute)) =
-        declared_public_admission_ceilings(&config)
+        declared_public_admission_ceilings_near(&config, config_path.as_deref())
     {
         tracing::info!(
             requests_per_minute_per_principal,
@@ -1398,9 +1420,12 @@ pub async fn run_with_digest(
 /// ceiling is never a number only the code knows. The function returns
 /// `None` for an instance that did not declare a public posture, and it carries
 /// no account, credential, or upstream URL.
-fn declared_public_admission_ceilings(config: &Config) -> Option<(u32, u32)> {
+fn declared_public_admission_ceilings_near(
+    config: &Config,
+    config_path: Option<&std::path::Path>,
+) -> Option<(u32, u32)> {
     let declared = config
-        .capacity()
+        .capacity_near(config_path)
         .ok()
         .is_some_and(|capacity| capacity.is_declared_public());
     if !declared {
@@ -1460,7 +1485,7 @@ pub async fn serve_listener(
         });
     }
     validate_server_access(&config, &access_state)?;
-    warn_if_unauthenticated_loopback(&config, &access_state);
+    warn_if_unauthenticated_loopback(&config, &access_state, None);
     warn_if_insecure_web_auth(&config);
     warn_if_reserved_security_settings(&config);
     warn_if_secret_file_permissions(&config, None);
@@ -1553,7 +1578,7 @@ pub async fn serve_listener_with_inference(
     }
     let access_state = prepare_startup_database(&database).await?;
     validate_server_access(&config, &access_state)?;
-    warn_if_unauthenticated_loopback(&config, &access_state);
+    warn_if_unauthenticated_loopback(&config, &access_state, None);
     warn_if_insecure_web_auth(&config);
     warn_if_reserved_security_settings(&config);
     warn_if_secret_file_permissions(&config, None);
@@ -1961,7 +1986,7 @@ mod tests {
     #[test]
     fn a_declared_public_posture_names_both_effective_admission_ceilings() {
         assert_eq!(
-            declared_public_admission_ceilings(&capacity_config("public")),
+            declared_public_admission_ceilings_near(&capacity_config("public"), None),
             Some((120, 600_000)),
             "the unset per-principal half is the code-owned default"
         );
@@ -1971,13 +1996,13 @@ mod tests {
             .admission_fairness
             .requests_per_minute_per_principal = Some(45);
         assert_eq!(
-            declared_public_admission_ceilings(&configured),
+            declared_public_admission_ceilings_near(&configured, None),
             Some((45, 600_000)),
             "a configured rate is the one in force"
         );
 
         assert_eq!(
-            declared_public_admission_ceilings(&capacity_config("local")),
+            declared_public_admission_ceilings_near(&capacity_config("local"), None),
             None,
             "an instance without a declared public posture states no ceiling"
         );
@@ -2001,7 +2026,7 @@ mod tests {
             projected.is_declared_public(),
         );
         assert_eq!(
-            declared_public_admission_ceilings(&config),
+            declared_public_admission_ceilings_near(&config, None),
             Some((
                 effective
                     .requests_per_minute_per_principal
@@ -2226,6 +2251,27 @@ mod tests {
         })
         .await
         .expect("test database opens")
+    }
+
+    #[tokio::test]
+    async fn server_state_reads_the_api_key_from_the_adjacent_env_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let config_path = directory.path().join("config.toml");
+        let database_path = directory.path().join("state.sqlite3");
+        let env_name = format!("EGGPOOL_CYCLE17_SERVER_STATE_{}", std::process::id());
+        std::fs::write(
+            directory.path().join(".env"),
+            format!("{env_name}=server-state-file-key\n"),
+        )
+        .expect("env file writes");
+        let database = startup_test_database(&database_path).await;
+        let mut config = Config::default();
+        config.server.api_key_env = env_name;
+        let state = ServerState::from_config_near(&config, database.clone(), Some(&config_path));
+        assert_eq!(state.api_key.as_deref(), Some("server-state-file-key"));
+        let unresolved = ServerState::from_config(&config, database.clone());
+        assert_eq!(unresolved.api_key, None);
+        database.close().await.expect("test database closes");
     }
 
     async fn seed_version_ahead(path: &std::path::Path) {

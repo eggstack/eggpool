@@ -1,6 +1,6 @@
 //! Delivery policy, transport orchestration, and public persistence operation facade.
 
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, path::Path, time::Duration};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -105,11 +105,20 @@ impl std::fmt::Debug for BillingDeliveryClient {
 
 impl BillingDeliveryClient {
     pub fn new(config: &BillingConfig) -> Result<Self, BillingError> {
+        Self::new_near(config, None)
+    }
+
+    /// Build the delivery client, resolving an environment-backed token from
+    /// the process environment and the config-adjacent env file.
+    pub fn new_near(
+        config: &BillingConfig,
+        config_path: Option<&Path>,
+    ) -> Result<Self, BillingError> {
         let (origin, target) = config
             .endpoint_parts()
             .ok_or(BillingError::DeliveryClientConfiguration)?;
         let token = config
-            .resolved_token()
+            .resolved_token_near(config_path)
             .ok_or(BillingError::DeliveryClientConfiguration)?;
         let timeout = Duration::from_secs(config.timeout_s.clamp(1, 60));
         let mut transport = ProviderHttpConfig::new(&origin)

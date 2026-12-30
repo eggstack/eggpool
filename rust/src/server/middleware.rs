@@ -1276,7 +1276,14 @@ fn fairness_limited_response(
 }
 
 pub(super) fn validate_server_key(config: &Config) -> Result<(), ServerError> {
-    let key = config.resolved_server_api_key();
+    validate_server_key_near(config, None)
+}
+
+pub(super) fn validate_server_key_near(
+    config: &Config,
+    config_path: Option<&std::path::Path>,
+) -> Result<(), ServerError> {
+    let key = config.resolved_server_api_key_near(config_path);
     if key.as_deref().is_some_and(|value| !valid_key_shape(value)) {
         return Err(ServerError::InvalidApiKey);
     }
@@ -1287,8 +1294,18 @@ pub(super) fn validate_server_access(
     config: &Config,
     access_state: &str,
 ) -> Result<(), ServerError> {
-    validate_server_key(config)?;
-    if access_state == "fresh_uninitialized" && config.resolved_server_api_key().is_none() {
+    validate_server_access_near(config, access_state, None)
+}
+
+pub(super) fn validate_server_access_near(
+    config: &Config,
+    access_state: &str,
+    config_path: Option<&std::path::Path>,
+) -> Result<(), ServerError> {
+    validate_server_key_near(config, config_path)?;
+    if access_state == "fresh_uninitialized"
+        && config.resolved_server_api_key_near(config_path).is_none()
+    {
         return Err(ServerError::StartupConflict {
             detail: "fresh database requires local administrator bootstrap before serving"
                 .to_owned(),
@@ -1296,7 +1313,7 @@ pub(super) fn validate_server_access(
     }
     if access_state == "legacy_unmigrated"
         && !is_loopback_host(&config.server.host)
-        && config.resolved_server_api_key().is_none()
+        && config.resolved_server_api_key_near(config_path).is_none()
     {
         return Err(ServerError::InvalidApiKey);
     }
@@ -1392,6 +1409,30 @@ mod tests {
     use crate::server::ServerState;
     use axum::http::{HeaderMap, HeaderValue, header};
     use std::time::Instant;
+
+    #[test]
+    fn server_access_validation_reads_the_key_from_the_adjacent_env_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let config_path = root.join("config.toml");
+        let env_name = format!("EGGPOOL_CYCLE17_MIDDLEWARE_KEY_{}", std::process::id());
+        std::fs::write(
+            root.join(".env"),
+            format!("{env_name}=server-key-from-file\n"),
+        )
+        .expect("env file writes");
+        let mut config = crate::Config::default();
+        config.server.api_key_env = env_name;
+        assert!(
+            super::validate_server_access(&config, "fresh_uninitialized").is_err(),
+            "without the env file the fresh database has no server key"
+        );
+        assert!(
+            super::validate_server_access_near(&config, "fresh_uninitialized", Some(&config_path))
+                .is_ok(),
+            "the adjacent env file supplies a valid server key"
+        );
+    }
 
     #[test]
     fn global_server_key_is_valid_only_before_identity_cutover() {

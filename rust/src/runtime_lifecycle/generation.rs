@@ -1,4 +1,5 @@
 use std::{
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -75,6 +76,10 @@ pub struct RuntimeGeneration {
     public_site: Arc<crate::public_site::PublicSiteBranding>,
     billing_delivery: Option<crate::billing::delivery::BillingDeliveryClient>,
     content_digest: String,
+    /// The configuration path this generation was built from, retained so
+    /// leased duties and status projections resolve environment-backed secrets
+    /// from the same adjacent env file the candidate validation used.
+    config_path: Option<PathBuf>,
     inference: Arc<InferenceState>,
     resources: Arc<GenerationResources>,
 }
@@ -109,6 +114,7 @@ impl RuntimeGeneration {
         public_site: Arc<crate::public_site::PublicSiteBranding>,
         billing_delivery: Option<crate::billing::delivery::BillingDeliveryClient>,
         capacity: crate::deployment::ResolvedCapacity,
+        config_path: Option<PathBuf>,
     ) -> Self {
         let deployment_profile = config.deployment_profile();
         Self {
@@ -119,6 +125,7 @@ impl RuntimeGeneration {
             public_site,
             billing_delivery,
             content_digest,
+            config_path,
             inference: Arc::new(inference),
             resources: Arc::new(GenerationResources::new(provider_clients, finalization)),
         }
@@ -159,6 +166,7 @@ impl RuntimeGeneration {
             public_site,
             billing_delivery,
             content_digest,
+            config_path: None,
             inference,
             resources: Arc::new(GenerationResources::new(provider_clients, finalization)),
         })
@@ -170,6 +178,11 @@ impl RuntimeGeneration {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// The configuration path this generation was built from, when known.
+    pub fn config_path(&self) -> Option<&Path> {
+        self.config_path.as_deref()
     }
 
     /// The profile this generation was published under.
@@ -730,15 +743,19 @@ impl RuntimeGenerationFactory {
         // covers direct Rust callers that hand the factory an unvalidated
         // snapshot, so an operator-public profile can never become a
         // publishable generation without its declared prerequisites.
-        let deployment_profile = config.deployment.resolve(&config)?;
+        let config_path = process.config_path();
+        let deployment_profile = config.deployment.resolve_near(&config, config_path)?;
         // The capacity posture is resolved by the same authority that
         // validates it, so a direct Rust caller cannot publish a generation
         // whose declared posture was never checked.
-        let capacity = config.capacity()?;
+        let capacity = config.capacity_near(config_path)?;
         let billing_delivery = if deployment_profile == DeploymentProfile::PublicPaid {
             Some(
-                crate::billing::delivery::BillingDeliveryClient::new(&config.billing)
-                    .map_err(|_| GenerationBuildError::BillingDeliveryClient)?,
+                crate::billing::delivery::BillingDeliveryClient::new_near(
+                    &config.billing,
+                    config_path,
+                )
+                .map_err(|_| GenerationBuildError::BillingDeliveryClient)?,
             )
         } else {
             None
@@ -787,7 +804,7 @@ impl RuntimeGenerationFactory {
         // compilation succeeds.  They remain untouched by candidate abort.
         let affinity = process.model_router_affinity();
         let wire_resolver = process.wire_profile_resolver();
-        let provider_clients = match ProviderClientPool::from_config(&config) {
+        let provider_clients = match ProviderClientPool::from_config_near(&config, config_path) {
             Ok(pool) => pool,
             Err(error) => return Err(error.into()),
         };
@@ -843,6 +860,7 @@ impl RuntimeGenerationFactory {
             public_site,
             billing_delivery,
             capacity,
+            config_path.map(Path::to_path_buf),
         ));
         Ok(PreparedGeneration::new(
             generation,
