@@ -80,6 +80,14 @@ impl TryFrom<&str> for LossPolicy {
     }
 }
 
+impl core::str::FromStr for LossPolicy {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 /// Immutable policy input for one pure codec operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdaptationPolicy {

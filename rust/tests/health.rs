@@ -689,3 +689,57 @@ async fn a_policy_derived_deadline_survives_a_durable_write() {
     );
     database.close().await.expect("database closes");
 }
+
+#[test]
+fn health_string_parsers_preserve_durable_vocabularies() {
+    for expected in [
+        BackoffReason::AuthenticationFailed,
+        BackoffReason::QuotaExhausted,
+        BackoffReason::RateLimited,
+        BackoffReason::ModelUnavailable,
+        BackoffReason::ConnectTimeout,
+        BackoffReason::ConnectionFailure,
+        BackoffReason::UpstreamServerError,
+        BackoffReason::ProtocolError,
+        BackoffReason::ContextLimitExceeded,
+        BackoffReason::Unknown,
+    ] {
+        let input = expected.as_str();
+        assert_eq!(input.parse::<BackoffReason>(), Ok(expected));
+        assert_eq!(BackoffReason::try_from(input), Ok(expected));
+        assert_eq!(serde_json::to_value(expected).unwrap(), input);
+    }
+    for expected in [
+        QuarantineState::Healthy,
+        QuarantineState::Suspected,
+        QuarantineState::Quarantined,
+        QuarantineState::TerminalWithdrawn,
+    ] {
+        let input = expected.as_str();
+        assert_eq!(input.parse::<QuarantineState>(), Ok(expected));
+        assert_eq!(QuarantineState::try_from(input), Ok(expected));
+        assert_eq!(serde_json::to_value(expected).unwrap(), input);
+    }
+    for expected in [
+        EvidenceProvenance::RuntimeHttp,
+        EvidenceProvenance::ProviderCatalog,
+        EvidenceProvenance::ModelInfo,
+        EvidenceProvenance::ManualOverride,
+        EvidenceProvenance::OperatorAction,
+        EvidenceProvenance::MigrationLegacy,
+    ] {
+        let input = expected.as_str();
+        assert_eq!(input.parse::<EvidenceProvenance>(), Ok(expected));
+        assert_eq!(EvidenceProvenance::try_from(input), Ok(expected));
+        assert_eq!(serde_json::to_value(expected).unwrap(), input);
+    }
+
+    for input in ["", "Unknown", "healthy ", "runtime_http ", "invalid"] {
+        assert_eq!(input.parse::<BackoffReason>(), Err(()));
+        assert_eq!(BackoffReason::try_from(input), Err(()));
+        assert_eq!(input.parse::<QuarantineState>(), Err(()));
+        assert_eq!(QuarantineState::try_from(input), Err(()));
+        assert_eq!(input.parse::<EvidenceProvenance>(), Err(()));
+        assert_eq!(EvidenceProvenance::try_from(input), Err(()));
+    }
+}
