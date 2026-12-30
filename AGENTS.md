@@ -385,6 +385,6 @@ dir, then `serve` (it daemonizes), curl, `stop`.
   exact-pinned Eggress `1.0.12` `eggress-outbound` via `connect_tcp_detailed`
   with a typed kind/stage adapter (no message-string classifier).
   `operations/update.rs` remains a separate Hyper/Rustls owner. Downstream
-  HTTP/1 is exact-pinned `eggserve-server =0.4.0` with `tower` (server-owned
+  HTTP/1 is exact-pinned `eggserve-server =0.5.4` with `tower` (server-owned
   `TowerToEggserve` into the existing Axum router).
 - Branch `main`, imperative commits. Never commit secrets, API keys, or `.env`.
