@@ -207,7 +207,7 @@ authority and rejects unsafe absolute or authority-form relative targets
 before dispatch. The updater's bounded Hyper/Rustls client in
 `operations/update.rs` remains a separate owner and is not being migrated to
 Eggfetch. Downstream HTTP/1 is the separate exact-pinned
-`eggserve-server =0.4.0` with `tower` owner; direct
+`eggserve-server =0.5.4` with `tower` owner; direct
 `hyper`/`hyper-util`/`hyper-rustls`/`rustls`/`webpki-roots` dependencies
 remain only for that updater owner plus the `test-support` route-TLS seam.
 

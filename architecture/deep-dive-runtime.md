@@ -6,7 +6,7 @@ Back to [Architecture](README.md). See also [overview.md §§2,10](overview.md),
 
 - `rust/src/runtime.rs` adapts CLI commands to `operations/*` services; it owns prompts, presentation, and exit-code mapping only.
 - `rust/src/operations/lifecycle.rs` composes start/stop/restart/ensure-running/watchdog workflows over `process.rs`, `paths.rs`, and `control.rs`.
-- `rust/src/server/mod.rs` owns the pre-bound listener, route assembly, shared `AppState`, auth, body admission, signals, and shutdown reporting. Downstream HTTP/1 transport is EggServe-owned (`eggserve-server =0.4.0`, `tower` feature).
+- `rust/src/server/mod.rs` owns the pre-bound listener, route assembly, shared `AppState`, auth, body admission, signals, and shutdown reporting. Downstream HTTP/1 transport is EggServe-owned (`eggserve-server =0.5.4`, `tower` feature).
 - `rust/src/runtime_lifecycle/` owns the generation state machine; `rust/src/task_supervisor.rs` owns supervised background tasks; `rust/src/reload.rs` plus `rust/src/config_reload_policy.rs` own live publication.
 - `rust/src/operations/status.rs` owns the compact proxy/provider health snapshot (shared readiness evaluation with `readyz`, no outbound probes).
 
