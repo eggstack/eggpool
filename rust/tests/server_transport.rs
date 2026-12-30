@@ -1648,6 +1648,15 @@ async fn body_admission_uses_each_requests_leased_generation_limit() {
     assert!(!response.starts_with("HTTP/1.1 413"), "{response}");
 
     let old_slot = manager.active_slot();
+    // The wire-complete response can still own its lease during cleanup.
+    // Establish a zero baseline before using the count to witness admission.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while old_slot.active_lease_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("previous request released its lease");
     let mut admitted = TcpStream::connect(address)
         .await
         .expect("old-generation upload connects");
