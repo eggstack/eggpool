@@ -20,8 +20,16 @@ from scripts.verify_published_release import (
 )
 
 ROOT = Path(__file__).parents[2]
+CATALOG_PATH = ROOT / "rust/assets/catalog/installable-releases.json"
 WORKFLOW = ROOT / ".github/workflows/release.yml"
 MANIFEST = ROOT / "packaging/release/release-manifest.json"
+
+
+def _catalog_authority() -> dict[str, object]:
+    catalog = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
+    authority = catalog["version_authority"]
+    assert isinstance(authority, dict)
+    return authority
 
 
 def _manifest() -> dict[str, object]:
@@ -79,7 +87,9 @@ def test_workflow_has_immutable_jobs_and_separate_publish_authority() -> None:
         "connect-macos-arm64",
         "connect-windows-x86_64",
     ]
-    assert len(summary["jobs"]) == 13
+    assert len(summary["jobs"]) == 16
+    assert summary["container_platforms"] == ["linux/amd64", "linux/arm64"]
+    assert str(summary["container_base_digest"]).startswith("sha256:")
 
 
 def test_workflow_has_fail_closed_exact_bundle_pypi_recovery() -> None:
@@ -136,9 +146,10 @@ def test_workflow_rejects_supply_chain_contract_mutations(
 
 
 def test_release_identity_matches_cargo_and_packaging_contract() -> None:
+    authority = _catalog_authority()
     result = validate_release_identity()
     assert result["status"] == "pass"
-    assert result["version"] == "0.8.3"
+    assert result["version"] == authority["native_release_version"]
 
 
 def test_publication_verifier_accepts_exact_manifest_bytes() -> None:
@@ -146,7 +157,7 @@ def test_publication_verifier_accepts_exact_manifest_bytes() -> None:
     result = verify_publication(_manifest(), pypi, github)
     assert result == {
         "status": "pass",
-        "version": "0.8.3",
+        "version": _manifest()["release_version"],
         "wheels": 3,
         "raw_assets": 3,
         "connect_assets": 6,

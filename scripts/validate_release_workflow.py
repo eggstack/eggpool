@@ -69,6 +69,27 @@ FORBIDDEN_SECRET_MARKERS = (
     "PYPI_TOKEN",
     "TWINE_PASSWORD",
 )
+CONTAINER_JOBS = {
+    "build-container-linux-x86-64": {
+        "platform": "linux/amd64",
+        "target": "linux-x86_64",
+        "runner": "ubuntu-latest",
+        "artifact": "container-linux-amd64",
+        "directory": "dist/container-linux-amd64",
+    },
+    "build-container-linux-aarch64": {
+        "platform": "linux/arm64",
+        "target": "linux-aarch64",
+        "runner": "ubuntu-24.04-arm",
+        "artifact": "container-linux-arm64",
+        "directory": "dist/container-linux-arm64",
+    },
+}
+CONTAINER_PLATFORMS = frozenset(spec["platform"] for spec in CONTAINER_JOBS.values())
+DOCKERFILE = ROOT / "packaging/container/Dockerfile"
+CONTAINER_USER = "65532:65532"
+CONTAINER_DATA_DIR = "/var/lib/eggpool"
+CONTAINER_CONFIG = "/etc/eggpool/config.toml"
 
 
 class WorkflowValidationError(ValueError):
@@ -167,6 +188,114 @@ def catalog_release_versions() -> frozenset[str]:
     if not versions:
         raise WorkflowValidationError("release catalog has no release versions")
     return frozenset(versions)
+
+
+def validate_container_definition(text: str) -> dict[str, object]:
+    """Validate the OCI image build file against the container contract."""
+    if "\t" in text:
+        raise WorkflowValidationError("container build file must not use tabs")
+    instructions = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    joined = "\n".join(instructions)
+    from_lines = [line for line in instructions if re.match(r"(?i)^FROM\b", line)]
+    if len(from_lines) != 1:
+        raise WorkflowValidationError(
+            "container build file must have exactly one digest-pinned base image"
+        )
+    base_match = re.fullmatch(r"FROM\s+([^\s@]+)@(sha256:[0-9a-f]{64})", from_lines[0])
+    if base_match is None:
+        raise WorkflowValidationError(
+            "container base image must be pinned by an immutable digest"
+        )
+    for line in instructions:
+        if re.match(r"(?i)^(?:RUN|ADD|SHELL|HEALTHCHECK|ONBUILD|MAINTAINER)\b", line):
+            raise WorkflowValidationError(
+                "container build file must not run commands or add downloads"
+            )
+    lower = joined.lower()
+    for token in (
+        "/bin/sh",
+        "/bin/bash",
+        "apt-get",
+        "apk ",
+        "curl",
+        "wget",
+        "yum",
+        "dnf",
+        "powershell",
+        "sh -c",
+    ):
+        if token in lower:
+            raise WorkflowValidationError(
+                "container build file must not add a shell, downloader, or "
+                "package manager"
+            )
+    if re.search(r"(?i)(API_KEY|SECRET|PASSWORD|TOKEN)\s*=", joined):
+        raise WorkflowValidationError("container build file must not bake a credential")
+    copy_lines = [line for line in instructions if re.match(r"(?i)^COPY\b", line)]
+    if copy_lines != [
+        "COPY --chmod=0755 eggpool /usr/local/bin/eggpool",
+        "COPY --chown=65532:65532 data /var/lib/eggpool",
+    ]:
+        raise WorkflowValidationError(
+            "container build file must copy only the raw executable and data seed"
+        )
+    for required in (
+        f"EGGPOOL_CONFIG={CONTAINER_CONFIG}",
+        f"HOME={CONTAINER_DATA_DIR}",
+        "XDG_CONFIG_HOME=/var/lib/eggpool/.config",
+        "XDG_DATA_HOME=/var/lib/eggpool/.local/share",
+        "XDG_STATE_HOME=/var/lib/eggpool/.local/state",
+        "XDG_RUNTIME_DIR=/var/lib/eggpool/run",
+    ):
+        if required not in joined:
+            raise WorkflowValidationError(
+                "container runtime environment is missing required path settings"
+            )
+    for name, expected in (
+        ("USER", CONTAINER_USER),
+        ("WORKDIR", CONTAINER_DATA_DIR),
+        ("EXPOSE", "11300"),
+        ("ENTRYPOINT", '["/usr/local/bin/eggpool"]'),
+        ("CMD", '["serve", "--verbose"]'),
+    ):
+        matches = [line for line in instructions if re.match(rf"(?i)^{name}\b", line)]
+        if matches != [f"{name} {expected}"]:
+            raise WorkflowValidationError(
+                f"container build file has an unexpected {name} declaration"
+            )
+    for arg in ("ARG EGGPOOL_VERSION", "ARG EGGPOOL_REVISION"):
+        if not any(line.startswith(arg) for line in instructions):
+            raise WorkflowValidationError(
+                "container build file is missing release identity build arguments"
+            )
+    for label in (
+        "org.opencontainers.image.title",
+        "org.opencontainers.image.description",
+        "org.opencontainers.image.licenses",
+        "org.opencontainers.image.source",
+    ):
+        if label not in joined:
+            raise WorkflowValidationError("container build file is missing OCI labels")
+    if 'org.opencontainers.image.version="${EGGPOOL_VERSION}"' not in joined:
+        raise WorkflowValidationError(
+            "container version label must derive from the release build argument"
+        )
+    if 'org.opencontainers.image.revision="${EGGPOOL_REVISION}"' not in joined:
+        raise WorkflowValidationError(
+            "container revision label must derive from the release build argument"
+        )
+    return {
+        "base": base_match.group(1),
+        "digest": base_match.group(2),
+        "uid": "65532",
+        "gid": "65532",
+        "entrypoint": ["/usr/local/bin/eggpool"],
+        "cmd": ["serve", "--verbose"],
+    }
 
 
 def validate_version_derivation(text: str) -> dict[str, object]:
@@ -279,7 +408,10 @@ def validate_workflow_text(text: str) -> dict[str, object]:
         "build-connect-macos-arm64",
         "build-connect-windows-x86-64",
         "aggregate-release-manifest",
+        "build-container-linux-x86-64",
+        "build-container-linux-aarch64",
         "publish-testpypi",
+        "publish-container-image",
         "publish-pypi",
         "publish-github-release",
         "verify-production-release",
@@ -292,6 +424,7 @@ def validate_workflow_text(text: str) -> dict[str, object]:
 
     for job in required_jobs - {
         "publish-testpypi",
+        "publish-container-image",
         "publish-pypi",
         "publish-github-release",
         "verify-production-release",
@@ -299,7 +432,11 @@ def validate_workflow_text(text: str) -> dict[str, object]:
         block = blocks[job]
         if re.search(r"(?m)^    permissions:\s*$", block) is None:
             raise WorkflowValidationError(f"job permissions are not explicit: {job}")
-        if "id-token: write" in block or "contents: write" in block:
+        if (
+            "id-token: write" in block
+            or "contents: write" in block
+            or "packages: write" in block
+        ):
             raise WorkflowValidationError(
                 f"build/validation job is over-privileged: {job}"
             )
@@ -367,12 +504,290 @@ def validate_workflow_text(text: str) -> dict[str, object]:
         _require_in_block(
             blocks,
             job,
+            r"--public-surface-smoke",
+            f"packaged public-surface smoke is missing: {target}",
+        )
+        _require_in_block(
+            blocks,
+            job,
+            r"--version\s+\$\{\{\s*needs\.validate-release\.outputs\.version\s*\}\}",
+            f"wheel qualifier version is not derived: {target}",
+        )
+        if re.search(
+            r"--version\s+(?!\$\{\{\s*needs\.validate-release\.outputs\.version\s*\}\})",
+            blocks[job],
+        ):
+            raise WorkflowValidationError(
+                f"wheel qualifier asserts a non-derived version: {target}"
+            )
+        _require_in_block(
+            blocks,
+            job,
             r"upload-artifact",
             f"target artifact upload is missing: {target}",
         )
     for target in TARGETS:
         if text.count(target) < 2:
             raise WorkflowValidationError(f"target matrix is incomplete: {target}")
+    for job, spec in CONTAINER_JOBS.items():
+        block = blocks[job]
+        platform = spec["platform"]
+        target = spec["target"]
+        _require(
+            block,
+            r"needs:\s*\n\s+- validate-release\s*\n\s+- aggregate-release-manifest",
+            f"container build is not gated on the validated bundle: {job}",
+        )
+        _require(
+            block,
+            rf"runs-on:\s+{re.escape(spec['runner'])}",
+            f"container runner is wrong: {job}",
+        )
+        _require(
+            block,
+            r"name:\s+release-release-bundle",
+            f"container build must download the validated release bundle: {job}",
+        )
+        _require(
+            block,
+            r"prepare_container_context\.py",
+            f"container context staging is missing: {job}",
+        )
+        _require(
+            block,
+            rf"--target-class\s+{re.escape(target)}",
+            f"container target class is missing: {job}",
+        )
+        _require(
+            block,
+            r"--manifest\s+dist/publish/eggpool-\$\{\{\s*needs\.validate-release\.outputs\.version\s*\}\}-release-manifest\.json",
+            f"container context does not verify the release manifest: {job}",
+        )
+        _require(
+            block,
+            r"--raw-dir\s+dist/publish/raw",
+            f"container context does not consume validated raw artifacts: {job}",
+        )
+        _require(
+            block,
+            r"--version\s+\$\{\{\s*needs\.validate-release\.outputs\.version\s*\}\}",
+            f"container version is not derived: {job}",
+        )
+        _require(
+            block,
+            r"--output\s+dist/container-context",
+            f"container context output is missing: {job}",
+        )
+        _require(
+            block,
+            rf"docker\s+buildx\s+build\s+--platform\s+{re.escape(platform)}\s+--load",
+            f"container native architecture build is missing: {job}",
+        )
+        _require(
+            block,
+            r"--file\s+packaging/container/Dockerfile",
+            f"container build file selection is missing: {job}",
+        )
+        _require(
+            block,
+            r"--build-arg\s+EGGPOOL_VERSION=",
+            f"container version label argument is missing: {job}",
+        )
+        _require(
+            block,
+            r"--build-arg\s+EGGPOOL_REVISION=",
+            f"container revision label argument is missing: {job}",
+        )
+        _require(
+            block,
+            r"qualify_container_image\.py",
+            f"container qualification is missing: {job}",
+        )
+        qualification_arguments = block.split("qualify_container_image.py", 1)[1]
+        _require(
+            qualification_arguments,
+            rf"--platform\s+{re.escape(platform)}",
+            f"container qualification platform is missing: {job}",
+        )
+        _require(
+            block,
+            rf"--raw-artifact[^\n]*dist/publish/raw/eggpool-\$\{{version\}}-{re.escape(target)}",
+            f"container qualification does not consume the exact raw artifact: {job}",
+        )
+        _require(
+            block,
+            r"--revision[^\n]*GITHUB_SHA",
+            f"container qualification revision is missing: {job}",
+        )
+        _require(
+            block,
+            r"--output\s+dist/container-[a-z0-9-]+/qualification\.json",
+            f"container qualification output is missing: {job}",
+        )
+        _require(
+            block,
+            r"--require-runtime",
+            f"container qualification must require a live runtime: {job}",
+        )
+        _require(
+            block,
+            r"docker\s+save\s+--output\s+dist/container-[a-z0-9-]+/image\.tar",
+            f"container image archive export is missing: {job}",
+        )
+        _require(
+            block,
+            rf"name:\s+{re.escape(spec['artifact'])}",
+            f"container artifact upload name is missing: {job}",
+        )
+        _require(
+            block,
+            r"if-no-files-found:\s+error",
+            f"container artifact upload must fail when empty: {job}",
+        )
+        if re.search(
+            r"docker\s+login|docker\s+push|--push\b|packages:\s*write",
+            block,
+        ):
+            raise WorkflowValidationError(
+                f"container build job must not publish: {job}"
+            )
+        if re.search(
+            r"(?i)cargo|maturin|build_release_artifacts|rustc|\.whl",
+            block,
+        ):
+            raise WorkflowValidationError(
+                f"container build job must not rebuild the binary: {job}"
+            )
+    platform_values = set(
+        cast(
+            "list[str]",
+            re.findall(r"--platform(?:\s+|=)([A-Za-z0-9_./,-]+)", text),
+        )
+    )
+    if platform_values != set(CONTAINER_PLATFORMS):
+        raise WorkflowValidationError(
+            "container platform set disagrees with the supported Linux targets"
+        )
+    try:
+        dockerfile_text = DOCKERFILE.read_text(encoding="utf-8")
+    except OSError as error:
+        raise WorkflowValidationError("container build file is missing") from error
+    container_definition = validate_container_definition(dockerfile_text)
+    publish_container = blocks["publish-container-image"]
+    _require(
+        publish_container,
+        r"github\.event_name\s*==\s*'push'",
+        "container publication must be tag-push only",
+    )
+    _require(
+        publish_container,
+        r"github\.repository\s*==\s*'eggstack/eggpool'",
+        "container publication repository is not fixed",
+    )
+    _require(
+        publish_container,
+        r"github\.ref\s*==\s*format\('refs/tags/v\{0\}',\s*needs\.validate-release\.outputs\.version\)",
+        "container publication version/tag gate is missing",
+    )
+    if (
+        "workflow_dispatch" in publish_container
+        or "inputs.destination" in publish_container
+    ):
+        raise WorkflowValidationError(
+            "manual dispatch must not publish a container image"
+        )
+    for dependency in (
+        "validate-release",
+        "aggregate-release-manifest",
+        "build-container-linux-x86-64",
+        "build-container-linux-aarch64",
+    ):
+        _require(
+            publish_container,
+            rf"^\s+- {re.escape(dependency)}\s*$",
+            f"container publication is missing dependency: {dependency}",
+        )
+    _require(
+        publish_container,
+        r"permissions:\s*\n\s+contents:\s+read\s*\n\s+packages:\s+write",
+        "container publication permissions must be contents read and packages write",
+    )
+    write_permissions = re.findall(r"(?m)^\s+([a-z-]+):\s+write\s*$", publish_container)
+    if write_permissions != ["packages"]:
+        raise WorkflowValidationError(
+            "container publication must have only the scoped packages write permission"
+        )
+    for artifact_name in (
+        "release-release-bundle",
+        "container-linux-amd64",
+        "container-linux-arm64",
+    ):
+        _require(
+            publish_container,
+            rf"name:\s+{re.escape(artifact_name)}",
+            f"container publication is missing artifact: {artifact_name}",
+        )
+    _require(
+        publish_container,
+        r"publish_container_image\.py",
+        "container publication script is missing",
+    )
+    _require(
+        publish_container,
+        r"--version[^\n]*needs\.validate-release\.outputs\.version",
+        "container publication version is not derived",
+    )
+    _require(
+        publish_container,
+        r"--manifest[^\n]*needs\.validate-release\.outputs\.version[^\n]*release-manifest\.json",
+        "container publication manifest is not the derived release manifest",
+    )
+    _require(
+        publish_container,
+        r"--container-linux-amd64\s+dist/container-linux-amd64",
+        "container publication is missing the amd64 image artifact",
+    )
+    _require(
+        publish_container,
+        r"--container-linux-arm64\s+dist/container-linux-arm64",
+        "container publication is missing the arm64 image artifact",
+    )
+    _require(
+        publish_container,
+        r"--registry\s+ghcr\.io",
+        "container publication registry is not fixed",
+    )
+    _require(
+        publish_container,
+        r"--repository\s+eggstack/eggpool",
+        "container publication repository argument is missing",
+    )
+    _require(
+        publish_container,
+        r"--output\s+dist/container-publish-result\.json",
+        "container publication result output is missing",
+    )
+    if re.search(
+        r"docker\s+build|buildx\s+build|cargo|maturin|build_release_artifacts",
+        publish_container,
+    ):
+        raise WorkflowValidationError(
+            "container publication must not rebuild the proxy or container"
+        )
+    if re.search(r"(?i)(?<![a-z0-9_-]):latest\b", text):
+        raise WorkflowValidationError(
+            "container workflow must not publish a moving latest tag"
+        )
+    for job, block in blocks.items():
+        if job in CONTAINER_JOBS or job == "publish-container-image":
+            continue
+        if re.search(
+            r"(?i)Dockerfile|docker\s+build|docker\s+login|docker\s+push|qualify_container_image\.py|publish_container_image\.py",
+            block,
+        ):
+            raise WorkflowValidationError(
+                f"container build or publication appears in a forbidden job: {job}"
+            )
     proxy_text = without_helper_blocks(text, blocks)
     if "windows" in proxy_text.lower():
         raise WorkflowValidationError(
@@ -614,6 +1029,8 @@ def validate_workflow_text(text: str) -> dict[str, object]:
         "jobs": sorted(blocks),
         "targets": list(TARGETS),
         "connect_targets": list(CONNECT_TARGETS),
+        "container_platforms": sorted(CONTAINER_PLATFORMS),
+        "container_base_digest": container_definition["digest"],
     }
 
 

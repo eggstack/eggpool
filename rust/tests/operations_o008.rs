@@ -21,6 +21,23 @@ use tokio::{
     time::{Duration, timeout},
 };
 
+fn next_patch_version() -> String {
+    let current = env!("CARGO_PKG_VERSION");
+    let mut parts = current.split('.');
+    let major = parts.next().expect("major version");
+    let minor = parts.next().expect("minor version");
+    let patch: u32 = parts
+        .next()
+        .expect("patch version")
+        .parse()
+        .expect("numeric patch version");
+    assert!(
+        parts.next().is_none(),
+        "candidate version has three components"
+    );
+    format!("{major}.{minor}.{}", patch + 1)
+}
+
 async fn fake_release_server(metadata: String, artifact: Vec<u8>) -> (String, oneshot::Sender<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
     let address = listener.local_addr().expect("address");
@@ -280,15 +297,16 @@ async fn metadata_and_integrity_failures_are_typed_and_no_asset_is_explicit() {
 #[tokio::test]
 async fn checker_is_check_only_bounded_and_retains_latest_on_failure() {
     let artifact = b"unused".to_vec();
+    let next_version = next_patch_version();
     let metadata =
-        r#"{"tag_name":"v0.8.4","prerelease":false,"draft":false,"assets":[]}"#.to_owned();
+        format!(r#"{{"tag_name":"v{next_version}","prerelease":false,"draft":false,"assets":[]}}"#);
     let (api, stop) = fake_release_server(metadata, artifact).await;
     let service = UpdateService::with_release_api(&api).expect("service");
     let checker = UpdateCheckerState::new(service);
     let info = timeout(Duration::from_secs(2), checker.check_once())
         .await
         .expect("bounded check");
-    assert_eq!(info.latest_version, "0.8.4");
+    assert_eq!(info.latest_version, next_version);
     assert!(info.update_available);
     assert!(info.last_check_error.is_empty());
     let _ = stop.send(());

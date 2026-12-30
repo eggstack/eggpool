@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.create_release_manifest import create_manifest
+from scripts.create_release_manifest import create_manifest, release_version
 from scripts.inspect_connect_artifact import (
     CONNECT_BOOTSTRAPS,
     CONNECT_TARGETS,
@@ -26,7 +26,9 @@ WORKFLOW = ROOT / ".github/workflows/release.yml"
 POSIX_BOOTSTRAP = ROOT / "packaging/connect/eggpool-connect.sh"
 POWERSHELL_BOOTSTRAP = ROOT / "packaging/connect/eggpool-connect.ps1"
 
-VERSION = "0.8.3"
+# Derived from the catalog version authority so the manifest validator tracks
+# the current release rather than a hardcoded version.
+VERSION = release_version()
 
 NATIVE_PAYLOADS = {
     "elf-62": (b"\x7fELF" + b"\0" * 14 + (62).to_bytes(2, "little") + b"helper"),
@@ -246,7 +248,7 @@ def test_release_workflow_keeps_helper_matrix_typed() -> None:
     assert summary["status"] == "pass"
     assert summary["targets"] == ["linux-x86_64", "linux-aarch64", "macos-arm64"]
     assert sorted(summary["connect_targets"]) == sorted(CONNECT_TARGETS)
-    assert len(summary["jobs"]) == 13
+    assert len(summary["jobs"]) == 16
 
 
 def test_helper_dependency_surface_stays_narrow() -> None:

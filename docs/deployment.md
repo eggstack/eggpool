@@ -2359,6 +2359,87 @@ that operational evidence.
 
 ---
 
+## Container deployment (OCI images)
+
+EggPool publishes a minimal OCI image for the same native executable on Linux
+x86_64 (`linux/amd64`) and Linux aarch64 (`linux/arm64`). The release workflow
+packages the exact qualified raw release executables after verifying their
+SHA-256 digests against the aggregate manifest; the image contains no Python
+runtime and no container job compiles or rebuilds the proxy. Images are
+published only under the exact version tag
+`ghcr.io/eggstack/eggpool:<version>` (one multi-architecture index, with
+`<version>-linux-amd64` and `<version>-linux-arm64` architecture tags). No
+moving `latest`, minor, or major tag is published.
+
+The image is built on a digest-pinned distroless Debian 12 base, runs as the
+fixed non-root user `65532:65532`, and contains no shell, package manager,
+configuration, database, credential, or secret. Its entrypoint is
+`/usr/local/bin/eggpool` and its default command is `serve --verbose`, so the
+server runs in the foreground as PID 1. Runtime paths are fixed under
+`/var/lib/eggpool`: `/var/lib/eggpool` is the working directory and writable
+data volume, and `EGGPOOL_CONFIG` defaults to `/etc/eggpool/config.toml`.
+
+### Container configuration and data
+
+Provide the configuration file read-only at `/etc/eggpool/config.toml` and a
+persistent writable data volume at `/var/lib/eggpool`. Write the configuration
+on the host (for example with `eggpool init-config /etc/eggpool/config.toml`
+from an unpacked release or a temporary writable mount) before first start.
+Keep credentials in the mounted environment/`.env` mechanism or an
+operator-managed secret mount; never bake them into the image or repository.
+Validate the mounted configuration, then create the first administrator with
+the same exact image:
+
+```bash
+EGGPOOL_IMAGE=ghcr.io/eggstack/eggpool:<version> docker compose run --rm \
+  eggpool --config /etc/eggpool/config.toml check-config
+EGGPOOL_IMAGE=ghcr.io/eggstack/eggpool:<version> docker compose run --rm \
+  eggpool --config /etc/eggpool/config.toml users bootstrap admin --password-stdin
+```
+
+The foreground server still reads that same configuration path. Missing or
+unreadable configuration and an unwritable data directory fail closed at
+startup. Because the configuration mount is read-only, in-container
+configuration mutation and `rehash`-style writes are unavailable: edit the
+mounted file on the host and recreate or restart the container, matching the
+existing restart-required reload rules. There is no signal-based reload shim.
+
+The reference Compose file at `deploy/compose.yaml` runs one service with a
+read-only root filesystem, `cap_drop: ALL`, `no-new-privileges`, an empty
+`/tmp` tmpfs, the read-only `/etc/eggpool` bind, the named `eggpool-data`
+volume at `/var/lib/eggpool`, and `127.0.0.1:11300` published to the host.
+Set `EGGPOOL_IMAGE` to the exact version tag or immutable digest. The file has
+no healthcheck because the image carries no shell or HTTP client, and it does
+not bundle a database, TLS terminator, or reverse proxy.
+
+### Container probes, shutdown, and operator boundaries
+
+Probe the published listener externally:
+
+- `GET /v1/healthz` for liveness;
+- `GET /v1/readyz` for readiness.
+
+SIGTERM starts the existing graceful shutdown path. SIGKILL or an unclean stop
+may lose in-flight work but does not add a second persistence or recovery
+contract; restart the container with the same `eggpool-data` volume to keep the
+existing SQLite WAL/startup-recovery behavior.
+
+TLS termination, reverse proxy configuration, PostgreSQL or another external
+database, multi-instance coordination, backups, and secret replication remain
+operator-owned. Publish the proxy port on loopback and terminate TLS in the
+operator's reverse proxy, or attach the container to a private network, as with
+a systemd deployment. Configure PostgreSQL or multi-instance coordination
+through the same mounted configuration and environment described in the
+PostgreSQL section; the container adds no SQLite-to-PostgreSQL migration, no
+database service, and no capacity envelope.
+
+Use an exact version tag or digest for upgrades and rollbacks; see
+[Upgrading](upgrading.md#container-images). The image digest is a byte-integrity
+reference, not a signature or trusted-provenance claim; `security-hardening`
+M006 remains the separate signing authority.
+
+---
+
 ## Daemon Mode
 
 `eggpool serve` runs in daemon mode by default. It is a one-shot detach

@@ -21,9 +21,12 @@ uv run python scripts/validate_runtime_package_boundary.py
 git diff --check
 ~~~
 
-The checks must agree on the release catalog's native version (0.8.3 is the
-current published release), Cargo version, package metadata, supported targets, changelog
-heading, and source commit. The root `pyproject.toml` is tooling-only and
+The checks must agree on the release catalog's native version (0.9.0 is the
+staged release candidate; 0.8.3 is the current published release), Cargo
+version, package metadata, supported targets, changelog heading, and source
+commit. The staged candidate keeps `packaging/release/release-manifest.json`
+at 0.8.3 until the tag workflow succeeds and the release owner records the
+published bytes. The root `pyproject.toml` is tooling-only and
 cannot be built or uploaded as an EggPool release. `Requires-Python >=3.11` on
 the Rust wheel exists for package-manager compatibility when an operator
 explicitly selects a historical Python target, not because the Rust process
@@ -214,6 +217,79 @@ that run's immutable bundle, verifies the matching tag, source commit, release
 manifest, and sidecar hashes, and publishes only those wheels through the
 protected PyPI environment. This is a recovery path for the same release, not
 a normal release trigger or a substitute for the post-publication verifier.
+
+## Container image release
+
+The release workflow builds and publishes OCI images for Linux x86_64
+(`linux/amd64`) and Linux aarch64 (`linux/arm64`) from the exact validated raw
+Linux release artifacts in the tag bundle. Each container build job verifies
+the raw executable SHA-256 against the aggregate manifest, stages the exact
+bytes with `scripts/prepare_container_context.py`, and builds
+`packaging/container/Dockerfile` without compiling the proxy or invoking
+Maturin. The image uses a digest-pinned distroless base, fixed non-root user
+`65532:65532`, no shell, no baked configuration, secrets, or database, a
+read-only configuration mount, a writable `/var/lib/eggpool` data volume, and
+the existing foreground `serve --verbose` entrypoint as PID 1. The reference
+single-host Compose file is `deploy/compose.yaml`.
+
+Publication runs only on a pushed exact `vX.Y.Z` tag; manual
+`workflow_dispatch` validation builds and qualifies both architecture images
+without publishing. The tag-only publication job runs under the fixed
+`ghcr.io/eggstack/eggpool` repository with a job-scoped `packages: write`
+permission, combines both verified architecture images into one
+multi-architecture OCI index, and publishes only the exact version tag
+`:<version>` with the architecture-qualified tags `:<version>-linux-amd64` and
+`:<version>-linux-arm64`. It refuses an existing tag and never publishes a
+floating `latest`, minor, or major tag, so a version tag never points at only
+one architecture or moves after publication. The workflow records the final
+multi-architecture index digest in its summary.
+
+Images are qualified by `scripts/qualify_container_image.py` on each supported
+architecture: identity and `eggpool version` against the release manifest,
+numeric non-root execution, read-only configuration behavior, persistent data
+across restart, `/v1/healthz` and `/v1/readyz`, clean SIGTERM shutdown with no
+surviving child, and fail-closed missing or unreadable configuration. Local
+builder or OCI runtime unavailability is recorded as unavailable rather than
+reported as a pass; hosted qualification provides the architecture-specific
+runtime evidence. The image digest proves byte integrity only and is not a
+signature or trusted-provenance claim; `security-hardening` M006 remains the
+separate signing authority. TLS, reverse proxy, PostgreSQL HA, backups, and
+secret replication remain operator-owned, and no served capacity envelope is
+published by the container channel.
+
+## Packaged public-surface qualification
+
+Every release wheel build job passes `--version` with the derived release
+version and `--public-surface-smoke` to `scripts/qualify_release_wheel.py`;
+the qualifier requires an explicit version (there is no default). The
+validator rejects a wheel target job that omits the flag, omits the explicit
+version, or invokes only the local packaged smoke, and ordinary CI runs the
+release-workflow validator.
+
+After installing the built wheel through the package-manager path, the
+qualifier starts the packaged binary in isolated temporary roots with the
+existing admin bootstrap and `serve --verbose`. Its local-profile fixture
+still proves anonymous `/site` is refused. It then starts a generated
+`public-invited` fixture whose configuration is loopback-only and offline:
+a loopback server and origin, a loopback provider and email endpoint with
+verification and invitation sending disabled, an isolated database under the
+temporary root, and no explicit `capacity` declaration (the profile inherits
+the ordinary posture). The smoke asserts `/v1/healthz`, `/v1/readyz`, the
+public site, code-owned documentation pages, public model and pricing pages,
+`robots.txt` and `sitemap.xml`, the registration form, and the public sign-in
+page, with expected status, public-shell markers, and the public content
+security policy header. Output is bounded JSON with no configuration content
+or secrets; no external network, SMTP, provider inference, billing, payment,
+DNS, or credential is required or contacted; child processes are reaped and
+temporary roots are discarded; readiness and shutdown use bounded polling.
+
+The packaged public-surface smoke qualifies only that the built wheel starts
+the public profile and serves the public shell and headers. It does not prove
+live SMTP verification or invitation delivery, provider inference, seeded
+public model data, billing or payment flows, browser session flows, capacity
+or open-stream behavior (`public-production` M038 and `public-deployment` M008
+own that evidence), or signing (`security-hardening` M006). It is not a
+publication or capacity claim.
 
 ## Historical exact-version compatibility
 

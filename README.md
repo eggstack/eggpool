@@ -43,7 +43,9 @@ password input, use `--password-stdin`.
 Package-manager alternatives are `uv tool install eggpool`, `pipx install eggpool`,
 and `cargo install eggpool` (Rust 1.89 or newer). These alternatives use their
 package manager for updates. The native installer supports Linux x86_64, Linux
-aarch64, and macOS arm64.
+aarch64, and macOS arm64. OCI container images for Linux x86_64 and Linux
+aarch64 are published under exact version tags; see
+[Container deployment](docs/deployment.md#container-deployment-oci-images).
 
 For a systemd service or production deployment, see
 [Deployment](docs/deployment.md). For installation ownership, exact upgrades,
@@ -124,7 +126,7 @@ package manager or standalone updater owns the installation.
 
 | Guide | Use it for |
 |---|---|
-| [Deployment](docs/deployment.md) | Personal, systemd, and production setup |
+| [Deployment](docs/deployment.md) | Personal, systemd, container, and production setup |
 | [Providers](docs/providers.md) | Provider setup, account routing, and model discovery |
 | [Agent Configuration](docs/agent-configuration.md) | Coding-agent setup and remote profiles |
 | [CLI Reference](docs/cli-reference.md) | Command options and local administration |

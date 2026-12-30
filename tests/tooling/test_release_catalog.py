@@ -37,21 +37,25 @@ def releases(value: dict[str, Any]) -> list[dict[str, Any]]:
 def test_frozen_catalog_is_complete_and_current() -> None:
     value = load_and_validate(CATALOG_PATH)
     summary = validate_catalog(value)
+    authority = value["version_authority"]
+    assert authority["publication_status"] == "candidate"
+    assert authority["native_release_version"] == "0.9.0"
 
     assert summary == {
         "catalog_version": "release-catalog.v1",
-        "native_release_version": "0.8.3",
-        "release_count": 60,
+        "native_release_version": authority["native_release_version"],
+        "release_count": 61,
         "rollback_count": 8,
     }
     assert value["official_inventory"]["missing_pypi_versions"] == []
+    assert value["official_inventory"]["latest_stable_version"] == "0.8.3"
     assert all(
         expanded_release(value, release)["implementation_era"] == "python"
-        for release in releases(value)[:-4]
+        for release in releases(value)[:-5]
     )
     assert all(
         expanded_release(value, release)["implementation_era"] == "rust"
-        for release in releases(value)[-4:]
+        for release in releases(value)[-5:]
     )
     assert {
         release["version"]
@@ -112,13 +116,89 @@ def test_rust_release_requires_wheels_after_artifact_stage_activation() -> None:
         validate_catalog(value)
 
 
-def test_published_native_release_has_immutable_source_and_public_artifact() -> None:
+def test_candidate_native_release_placeholder_metadata() -> None:
     value = catalog()
     authority = value["version_authority"]
-    assert authority["publication_status"] == "published"
-    assert authority["native_release_source_commit"]
-    assert authority["rust_cargo_version"] == authority["native_release_version"]
+    version = authority["native_release_version"]
+    assert authority["publication_status"] == "candidate"
+    assert authority["native_release_source_commit"] is None
+    assert authority["rust_cargo_version"] == version
+    assert authority["native_release_tag"] == f"v{version}"
     versions = {release["version"] for release in releases(value)}
-    assert authority["native_release_version"] in versions
-    assert releases(value)[-1]["implementation_era"] == "rust"
-    assert len(releases(value)[-1]["pypi_files"]) == 3
+    assert version in versions
+    entry = releases(value)[-1]
+    assert entry["version"] == version
+    assert entry["implementation_era"] == "rust"
+    assert entry["source_commit"] == "0" * 40
+    assert entry["public_release_status"] == "unavailable"
+    assert entry["pypi_presence"] is False
+    assert entry["pypi_files"] == []
+    assert entry["unavailable"] is True
+    assert entry["yanked"] is False
+    assert set(entry["supported_wheels"]) == set(entry["supported_target_classes"])
+    assert (
+        releases(value)[-2]["version"]
+        == value["official_inventory"]["latest_stable_version"]
+    )
+    previous = expanded_release(value, releases(value)[-2])
+    assert previous["implementation_era"] == "rust"
+    assert len(previous["pypi_files"]) == 3
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        ("candidate-published", "native release candidate claims published entry"),
+        (
+            "candidate-commit",
+            "candidate native release source commit must be the all-zero placeholder",
+        ),
+        (
+            "candidate-hash",
+            "candidate native release cannot claim PyPI artifacts",
+        ),
+        (
+            "candidate-pypi-flag",
+            "candidate native release cannot claim PyPI artifacts",
+        ),
+        (
+            "authority-commit",
+            "candidate native release cannot claim a source commit",
+        ),
+    ],
+)
+def test_candidate_catalog_rejects_false_publication_claims(
+    mutation: str, message: str
+) -> None:
+    value = deepcopy(catalog())
+    entry = releases(value)[-1]
+    if mutation == "candidate-published":
+        entry["public_release_status"] = "published"
+    elif mutation == "candidate-commit":
+        entry["source_commit"] = "a" * 40
+    elif mutation == "candidate-hash":
+        entry["pypi_files"] = [
+            {
+                "filename": (
+                    f"eggpool-{entry['version']}-py3-none-"
+                    "manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+                ),
+                "sha256": "b" * 64,
+            }
+        ]
+    elif mutation == "candidate-pypi-flag":
+        entry["pypi_presence"] = True
+        entry["pypi_files"] = [
+            {
+                "filename": (
+                    f"eggpool-{entry['version']}-py3-none-"
+                    "manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+                ),
+                "sha256": "b" * 64,
+            }
+        ]
+    elif mutation == "authority-commit":
+        value["version_authority"]["native_release_source_commit"] = "c" * 40
+
+    with pytest.raises(CatalogError, match=message):
+        validate_catalog(value)

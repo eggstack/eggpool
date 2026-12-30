@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,12 @@ from scripts.validate_runtime_package_boundary import (
 )
 
 ROOT = Path(__file__).parents[2]
+CATALOG = ROOT / "rust/assets/catalog/installable-releases.json"
+
+
+def _catalog_native_release() -> str:
+    catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
+    return str(catalog["version_authority"]["native_release_version"])
 
 
 def test_current_publication_has_one_rust_authority() -> None:
@@ -21,7 +28,7 @@ def test_current_publication_has_one_rust_authority() -> None:
         "current_runtime": "rust",
         "publication_manifest": "packaging/pypi/pyproject.toml",
         "historical_python_version": "0.7.4",
-        "native_release_version": "0.8.3",
+        "native_release_version": _catalog_native_release(),
     }
 
 

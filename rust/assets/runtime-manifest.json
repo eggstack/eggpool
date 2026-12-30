@@ -40,7 +40,7 @@
       "path": "catalog/installable-releases.json",
       "category": "release-catalog",
       "source": "rust/assets/catalog/installable-releases.json",
-      "sha256": "cdf496d5b5f75c6b20daae8526d800b16e1635609a87d30b4a65ac6c5235172d",
+      "sha256": "33a647e96cc2228b03420cba9ec31c702507916114971e5df373856e64e37ef6",
       "identity": "exact"
     },
     {

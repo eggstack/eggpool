@@ -1,0 +1,58 @@
+# Single-host reference deployment for the EggPool OCI image.
+#
+# Operator-owned boundaries:
+# - Set EGGPOOL_IMAGE to an exact published version tag or @sha256 digest.
+#   A moving tag such as `latest` is never used here.
+# - Provide /etc/eggpool/config.toml (read-only) and keep secrets in an
+#   operator-managed environment file; images contain no configuration or
+#   credentials.
+# - Terminate TLS, run the reverse proxy, and route the public origin outside
+#   this container. PostgreSQL, database backups, and multi-instance secret
+#   replication remain operator responsibilities; this file starts only the
+#   proxy and a named data volume.
+#
+# The service runs as the image's fixed non-root UID/GID, keeps a read-only
+# root filesystem, persists writable state only in the eggpool-data volume at
+# /var/lib/eggpool, and publishes the listener on host loopback.
+#
+# There is deliberately no Compose healthcheck: the image carries no shell or
+# HTTP client. Probe the instance externally, for example:
+#   curl -fsS http://127.0.0.1:11300/v1/healthz
+#   curl -fsS http://127.0.0.1:11300/v1/readyz
+#
+# Initialize and bootstrap with the same image by overriding the command:
+#   EGGPOOL_IMAGE=ghcr.io/eggstack/eggpool:<version> docker compose run --rm \
+#     eggpool --config /etc/eggpool/config.toml check-config
+#   EGGPOOL_IMAGE=ghcr.io/eggstack/eggpool:<version> docker compose run --rm \
+#     eggpool --config /etc/eggpool/config.toml users bootstrap admin --password-stdin
+# Upgrade by editing EGGPOOL_IMAGE to the next exact version tag or digest and
+# recreating the service; the configuration bind and data volume stay in place.
+
+services:
+  eggpool:
+    image: ${EGGPOOL_IMAGE:?set EGGPOOL_IMAGE to the exact eggpool version tag or digest}
+    user: "65532:65532"
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    environment:
+      EGGPOOL_CONFIG: /etc/eggpool/config.toml
+    command: ["serve", "--verbose"]
+    ports:
+      - "127.0.0.1:11300:11300"
+    volumes:
+      - type: bind
+        source: /etc/eggpool
+        target: /etc/eggpool
+        read_only: true
+      - type: volume
+        source: eggpool-data
+        target: /var/lib/eggpool
+
+volumes:
+  eggpool-data:

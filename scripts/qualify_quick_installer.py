@@ -1878,11 +1878,12 @@ def _release_manifest_case() -> dict[str, str]:
     manifest = json.loads(
         (ROOT / "packaging/release/release-manifest.json").read_text()
     )
+    version = manifest["release_version"]
     raws = {r["raw"]["filename"] for r in manifest["artifacts"]}
     assert raws == {
-        "eggpool-0.8.3-linux-x86_64",
-        "eggpool-0.8.3-linux-aarch64",
-        "eggpool-0.8.3-macos-aarch64",
+        f"eggpool-{version}-linux-x86_64",
+        f"eggpool-{version}-linux-aarch64",
+        f"eggpool-{version}-macos-aarch64",
     }
     # Wheel/helper entries must never satisfy the raw selector: simulate the
     # installer's basename + pattern gate.

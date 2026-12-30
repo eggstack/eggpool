@@ -242,7 +242,7 @@ mod tests {
             )
             .expect("latest release");
 
-        assert_eq!(release.version.as_str(), "0.8.3");
+        assert_eq!(release.version.as_str(), env!("CARGO_PKG_VERSION"));
         assert_eq!(release.era, ReleaseEra::Rust);
     }
 }

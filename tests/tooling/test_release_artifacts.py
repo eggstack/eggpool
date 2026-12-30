@@ -14,12 +14,14 @@ if TYPE_CHECKING:
 
 import pytest
 
-from scripts.create_release_manifest import create_manifest
+from scripts.create_release_manifest import create_manifest, release_version
 from scripts.inspect_release_raw import RawInspectionError, inspect_raw, raw_filename
 from scripts.inspect_release_wheel import TARGET_PLATFORMS
 from scripts.validate_release_artifacts import ValidationError, validate_manifest
 
-VERSION = "0.8.3"
+# Derived from the catalog version authority: create_manifest stamps the
+# current release version and the fixture artifacts must match it.
+VERSION = release_version()
 TARGETS = {
     "linux-x86_64": ("manylinux_2_17_x86_64", 62),
     "linux-aarch64": ("manylinux_2_17_aarch64", 183),
@@ -44,10 +46,10 @@ def _make_wheel(directory: Path, target_class: str) -> Path:
     executable = f"eggpool-{VERSION}.data/scripts/eggpool"
     members = {
         f"{dist_info}/METADATA": (
-            b"Metadata-Version: 2.3\nName: eggpool\nVersion: 0.8.3\n"
-            b"Summary: Native EggPool proxy\nRequires-Python: >=3.11\n"
-            b"License-File: LICENSE\n\n"
-        ),
+            f"Metadata-Version: 2.3\nName: eggpool\nVersion: {VERSION}\n"
+            "Summary: Native EggPool proxy\nRequires-Python: >=3.11\n"
+            "License-File: LICENSE\n\n"
+        ).encode(),
         f"{dist_info}/WHEEL": (
             b"Wheel-Version: 1.0\nRoot-Is-Purelib: false\n"
             + "".join(f"Tag: py3-none-{tag}\n" for tag in platform_tags).encode()

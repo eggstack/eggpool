@@ -105,6 +105,7 @@ jobs:
           dist/release/linux-x86_64/eggpool-${{ needs.validate-release.outputs.version }}-*.whl
           --target-class linux-x86_64
           --version ${{ needs.validate-release.outputs.version }}
+          --public-surface-smoke
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: release-linux-x86_64
@@ -145,6 +146,7 @@ jobs:
           dist/release/linux-aarch64/eggpool-${{ needs.validate-release.outputs.version }}-*.whl
           --target-class linux-aarch64
           --version ${{ needs.validate-release.outputs.version }}
+          --public-surface-smoke
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: release-linux-aarch64
@@ -182,6 +184,7 @@ jobs:
           dist/release/macos-arm64/eggpool-${{ needs.validate-release.outputs.version }}-*.whl
           --target-class macos-arm64
           --version ${{ needs.validate-release.outputs.version }}
+          --public-surface-smoke
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: release-macos-arm64
@@ -385,6 +388,166 @@ jobs:
         with:
           name: release-release-bundle
           path: dist/publish
+          if-no-files-found: error
+
+  build-container-linux-x86-64:
+    name: build linux amd64 container image
+    needs:
+      - validate-release
+      - aggregate-release-manifest
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-release-bundle
+          path: dist/publish
+      - name: stage exact raw artifact into container context
+        run: >-
+          python scripts/prepare_container_context.py
+          --manifest dist/publish/eggpool-${{ needs.validate-release.outputs.version }}-release-manifest.json
+          --raw-dir dist/publish/raw
+          --version ${{ needs.validate-release.outputs.version }}
+          --target-class linux-x86_64
+          --output dist/container-context
+      - name: build and qualify linux amd64 container image
+        run: |
+          set -eu
+          version="${{ needs.validate-release.outputs.version }}"
+          image="eggpool-ci:${version}-linux-amd64"
+          docker buildx build --platform linux/amd64 --load \
+            --build-arg EGGPOOL_VERSION="$version" \
+            --build-arg EGGPOOL_REVISION="$GITHUB_SHA" \
+            --tag "$image" \
+            --file packaging/container/Dockerfile \
+            dist/container-context
+          python scripts/qualify_container_image.py \
+            --image "$image" \
+            --version "$version" \
+            --platform linux/amd64 \
+            --raw-artifact "dist/publish/raw/eggpool-${version}-linux-x86_64" \
+            --revision "$GITHUB_SHA" \
+            --output dist/container-linux-amd64/qualification.json \
+            --require-runtime
+          docker save --output dist/container-linux-amd64/image.tar "$image"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: container-linux-amd64
+          path: dist/container-linux-amd64
+          if-no-files-found: error
+
+  build-container-linux-aarch64:
+    name: build linux arm64 container image
+    needs:
+      - validate-release
+      - aggregate-release-manifest
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-release-bundle
+          path: dist/publish
+      - name: stage exact raw artifact into container context
+        run: >-
+          python scripts/prepare_container_context.py
+          --manifest dist/publish/eggpool-${{ needs.validate-release.outputs.version }}-release-manifest.json
+          --raw-dir dist/publish/raw
+          --version ${{ needs.validate-release.outputs.version }}
+          --target-class linux-aarch64
+          --output dist/container-context
+      - name: build and qualify linux arm64 container image
+        run: |
+          set -eu
+          version="${{ needs.validate-release.outputs.version }}"
+          image="eggpool-ci:${version}-linux-arm64"
+          docker buildx build --platform linux/arm64 --load \
+            --build-arg EGGPOOL_VERSION="$version" \
+            --build-arg EGGPOOL_REVISION="$GITHUB_SHA" \
+            --tag "$image" \
+            --file packaging/container/Dockerfile \
+            dist/container-context
+          python scripts/qualify_container_image.py \
+            --image "$image" \
+            --version "$version" \
+            --platform linux/arm64 \
+            --raw-artifact "dist/publish/raw/eggpool-${version}-linux-aarch64" \
+            --revision "$GITHUB_SHA" \
+            --output dist/container-linux-arm64/qualification.json \
+            --require-runtime
+          docker save --output dist/container-linux-arm64/image.tar "$image"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: container-linux-arm64
+          path: dist/container-linux-arm64
+          if-no-files-found: error
+
+  publish-container-image:
+    name: publish exact multi-architecture container image
+    if: ${{ github.event_name == 'push' && github.repository == 'eggstack/eggpool' && github.ref == format('refs/tags/v{0}', needs.validate-release.outputs.version) }}
+    needs:
+      - validate-release
+      - aggregate-release-manifest
+      - build-container-linux-x86-64
+      - build-container-linux-aarch64
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 1
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-release-bundle
+          path: dist/publish
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: container-linux-amd64
+          path: dist/container-linux-amd64
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: container-linux-arm64
+          path: dist/container-linux-arm64
+      - name: publish exact multi-architecture container image
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "${{ github.actor }}" --password-stdin
+          python scripts/publish_container_image.py \
+            --version "${{ needs.validate-release.outputs.version }}" \
+            --manifest "dist/publish/eggpool-${{ needs.validate-release.outputs.version }}-release-manifest.json" \
+            --container-linux-amd64 dist/container-linux-amd64 \
+            --container-linux-arm64 dist/container-linux-arm64 \
+            --registry ghcr.io \
+            --repository eggstack/eggpool \
+            --output dist/container-publish-result.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: container-publish-result
+          path: dist/container-publish-result.json
           if-no-files-found: error
 
   publish-testpypi:

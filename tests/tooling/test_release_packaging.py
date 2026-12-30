@@ -6,6 +6,7 @@ import base64
 import csv
 import hashlib
 import io
+import json
 import tomllib
 import zipfile
 from pathlib import Path
@@ -15,6 +16,7 @@ import pytest
 from scripts.inspect_release_wheel import WheelInspectionError, inspect_wheel
 
 ROOT = Path(__file__).parents[2]
+CATALOG = ROOT / "rust/assets/catalog/installable-releases.json"
 PUBLICATION_MANIFEST = ROOT / "packaging/pypi/pyproject.toml"
 WHEEL_DIR = ROOT / "dist/native_release"
 
@@ -127,7 +129,10 @@ def test_root_project_is_tooling_only_and_not_publishable() -> None:
         "historical_artifacts": "immutable-external-pypi",
         "requires_python_semantics": "package-manager-compatibility-only",
     }
-    assert cargo_project["version"] == "0.8.3"
+    catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
+    authority = catalog["version_authority"]
+    assert cargo_project["version"] == authority["rust_cargo_version"]
+    assert cargo_project["version"] == authority["native_release_version"]
 
 
 def test_inspector_accepts_a_native_platform_wheel(tmp_path: Path) -> None:

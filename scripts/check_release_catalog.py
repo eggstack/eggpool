@@ -337,6 +337,33 @@ def validate_catalog(catalog: Mapping[str, Any]) -> dict[str, int | str]:
                 raise CatalogError("published native release must be a Rust release")
             if release.get("source_commit") != source_commit:
                 raise CatalogError("published native release source commit disagrees")
+        if phase == "candidate" and version == native_release:
+            if release["implementation_era"] != "rust":
+                raise CatalogError("candidate native release must be a Rust release")
+            if release.get("public_release_status") != "unavailable":
+                raise CatalogError(
+                    f"candidate native release must be unavailable: {version}"
+                )
+            if (
+                release.get("pypi_presence") is not False
+                or release.get("pypi_files") != []
+            ):
+                raise CatalogError(
+                    f"candidate native release cannot claim PyPI artifacts: {version}"
+                )
+            if release.get("source_commit") != "0" * 40:
+                raise CatalogError(
+                    "candidate native release source commit must be the all-zero "
+                    f"placeholder: {version}"
+                )
+            if (
+                release.get("unavailable") is not True
+                or release.get("yanked") is not False
+            ):
+                raise CatalogError(
+                    "candidate native release must be unavailable and not yanked: "
+                    f"{version}"
+                )
         _require_string(
             release.get("db_config_compatibility"), f"compatibility for {version}"
         )

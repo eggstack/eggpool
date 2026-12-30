@@ -244,6 +244,9 @@ EggPool retains restart/service-manager ownership. The eggup-service crate is no
   workflows derive the release version from the same authority `release.yml`
   uses; a reintroduced literal fails validation in ordinary CI.
 - M006–M008 are closed; M009 dependency advisory remediation is closed (plans/closure/deployment-packaging/009-status.md).
+- Qualified raw release artifacts and build-once aggregation -> M013: hard interface. The container channel packages the exact Linux x86_64 and Linux aarch64 raw executables and must not compile or rebuild inside an image job.
+- Existing release workflow validation, wheel qualification, and closed operator-public profile/public-surface implementation -> M014: hard interface. The packaged wheel smoke must start the public profile in an offline loopback fixture and observe the shipped public routes without changing runtime behavior.
+- M013 and M014 closed -> M015: hard. The 0.9.0 release candidate includes the container channel and the packaged public-surface qualification before the maintainer creates the immutable release tag.
 - Eggpack CLI/manifest contract -> M010: interface. Pin an immutable reviewed tool revision and prove it can represent the current release without a second, conflicting build/publish authority.
 - M010 Eggpack manifest mapping -> M011 Eggup consumer: hard. The consumer must not be implemented against a guessed or unstable product/target map.
 - Accepted ADR for Eggup's exact published crate graph, acquisition adapter, and update-transaction ownership -> M011: hard. The ADR must resolve the synchronous commit versus EggPool's asynchronous restart/rollback seam.
@@ -708,6 +711,112 @@ Deferred work:
 - M006 signing authority, key custody, and signature verification.
 - Any change to managed service deployment authority.
 
+### Milestone 13 — OCI container image delivery
+
+Class: capability
+
+Objective:
+
+Package the exact qualified Linux raw release executables into digest-pinned, non-root OCI images for `linux/amd64` and `linux/arm64`, publish only an exact immutable version tag from the tag-triggered release workflow, and provide a single-host Compose reference without changing runtime behavior.
+
+Dependencies:
+
+- M001–M003, M006–M009, and M012 are closed.
+- The release workflow build-once aggregation, supported Linux target matrix, foreground `serve --verbose` path, and existing configuration/data layout remain the interface. If an image needs a new CLI flag, runtime mode, or config leaf, stop for architecture review.
+
+Deliverable boundary:
+
+A minimal OCI image definition and container qualifier under `packaging/container/` and `scripts/`, two architecture build jobs and one exact-tag publication job in `.github/workflows/release.yml`, extended workflow validation, a reference `deploy/compose.yaml`, and container deployment/release documentation. Images contain the exact release raw executable and no config, secret, database, shell supervisor, or second build path. No new runtime code, signing mechanism, reverse proxy, database HA, or orchestration platform.
+
+User or operator value:
+
+An operator can run a pinned, non-root EggPool image with a read-only config mount and persistent data volume on either supported Linux architecture without compiling or managing a Python environment, while the maintainer keeps one build-once release authority and exact version tags.
+
+Exit conditions:
+
+- The image builds from the exact validated raw X86_64/AArch64 release artifact bytes; the image executable digest and `eggpool version` match the aggregate manifest, with no compile or Maturin step in a container job.
+- The image has a numeric non-root user, no baked config/secrets/database, a digest-pinned minimal base, read-only config mount, writable data volume under `/var/lib/eggpool`, and the existing foreground `serve --verbose` entrypoint as PID 1.
+- `scripts/qualify_container_image.py` proves identity, non-root, read-only config behavior, data persistence across restart, `/v1/healthz` and `/readyz`, clean SIGTERM shutdown with no surviving child, and fail-closed missing/unreadable config on both architectures when a builder is available; unavailable local tooling is recorded, never reported as a pass.
+- `scripts/validate_release_workflow.py` and focused tests accept the new jobs and reject mutations that rebuild the proxy in a container job, publish on manual dispatch or outside `eggstack/eggpool`, add write permissions to a build job, drop action or base digest pins, add an unsupported platform, or publish a floating `latest`/minor/major tag.
+- The tag-only publication job combines both verified architecture images into one multi-architecture OCI index under an exact version tag derived from the release authority, refuses an existing tag, and leaves no exact tag pointing at only one architecture.
+- The reference Compose file binds loopback by default, runs non-root with read-only config and persistent data, omits a shell-dependent healthcheck, and documents external probes and operator-owned TLS/reverse proxy/PostgreSQL/secret replication.
+- Existing wheel/raw/connect artifacts, systemd deployment, target matrix, runtime behavior, and signing boundary are unchanged; docs and tooling guards pass; closure evidence states whether live image/registry work ran.
+
+Deferred work:
+
+- Kubernetes/Helm, multi-node Compose, TLS ingress, reverse proxy, PostgreSQL HA, backups, and secret replication.
+- Artifact signing, provenance attestations, and key custody (`security-hardening` M006 remains blocked and separate).
+- Moving tags, registry mirrors, backfilled historical images, and macOS/Windows proxy images.
+
+### Milestone 14 — Packaged public-surface release qualification
+
+Class: infrastructure
+
+Objective:
+
+Make every built release wheel prove that the packaged binary starts the operator-public profile and serves the public consumer surface in an isolated loopback fixture, and require that check in every target build job.
+
+Dependencies:
+
+- The operator-public profiles and public routes are shipped and closed in the public-deployment roadmap.
+- The release workflow validator and wheel qualifier are the existing interface. No runtime, route, config, or schema change is allowed; the synthetic fixture is test-only and loopback/offline.
+
+Deliverable boundary:
+
+An extension of `scripts/qualify_release_wheel.py` with a generated `public-invited` fixture (enabled loopback provider account, registration, loopback origin/email, isolated temp config/data, no external calls), public-route/CSP/shell assertions, a negative local-profile gate check, and bounded cleanup. Extend `scripts/validate_release_workflow.py` and tooling tests to require the explicit public-surface flag in every wheel build job; update `docs/releasing.md`. Remove the stale qualifier `--version` default. No runtime or production config change.
+
+User or operator value:
+
+A release cannot pass qualification while the packaged binary fails to start a public profile or serve the public site/sign-in/member-intake shell that consumers use, even though the source tests pass.
+
+Exit conditions:
+
+- Every target build job passes the wheel qualifier with an explicit derived version and public-surface flag; deleting the flag fails workflow validation in ordinary CI.
+- The public smoke starts `public-invited` with the existing admin bootstrap and `serve --verbose`, answers `/v1/healthz` and `/v1/readyz`, and serves the public site, code-owned documentation, public model/pricing pages, discovery files, registration form, and public sign-in page with expected status, public-shell markers, and public CSP header.
+- The local-profile fixture still passes and proves anonymous `/site` is not served as the public site.
+- No external network, SMTP, provider, billing, payment, DNS, or credential dependency exists; output is bounded JSON with no config/content/secret disclosure; every child process is reaped and temp roots are disposable; bounded polling replaces fixed sleeps.
+- No Rust runtime/schema/config/public renderer changes; docs validator, focused tests, full tooling suite, lint/type checks, and `git diff --check` pass; closure states whether a real built-wheel smoke ran and claims no capacity or signing coverage.
+
+Deferred work:
+
+- Live SMTP verification, payment checkout/credit/top-up, provider inference, public model offering seeding, and browser/session flows beyond the rendered public shell.
+- Capacity/open-stream evidence (`public-production` M038 and `public-deployment` M008) and release signing (`security-hardening` M006).
+
+### Milestone 15 — Native 0.9.0 release candidate preparation
+
+Class: infrastructure
+
+Objective:
+
+Prepare the additive `0.9.0` candidate release metadata and version-coupled test/tool updates after M013 and M014 close, so the maintainer can create the immutable `v0.9.0` tag and run the production release workflow without discovering stale version assumptions or unproven public/container delivery paths.
+
+Dependencies:
+
+- M013 and M014 are closed and their gates are in the tag commit.
+- The repository's retirement notices and release documentation name 0.9.0 as the next tolerance release; if a maintainer selects another version, stop and revise the plan.
+- No runtime behavior change is allowed; version-coupled tests/scripts must derive current-release expectations from the authority rather than fixed literals.
+
+Deliverable boundary:
+
+Version bump in `rust/Cargo.toml` and the root `rust/Cargo.lock` entry, additive candidate catalog authority/entry with placeholder source commit and no claimed published hash, `[0.9.0]` candidate changelog, current-release assertion cleanup in tests/tools (including the embedded catalog test and quick-installer manifest check), candidate documentation wording, and pre-tag validators/full verification. The published 0.8.3 `packaging/release/release-manifest.json` stays staged at 0.8.3. No tag, push, publication, registry upload, existing release entry/hash change, or dependency resolution.
+
+User or operator value:
+
+A maintainer can release the accumulated public consumer offering, container channel, and packaged public qualification through the existing single authoritative workflow rather than shipping 0.8.3-era metadata or hitting hardcoded 0.8.3 test failures at the tag.
+
+Exit conditions:
+
+- `rust/Cargo.toml`, `rust/Cargo.lock`, catalog candidate authority/entry, and changelog agree on `0.9.0`; candidate status is unavailable/no-PyPI with all-zero source-commit placeholder, deterministic wheel filenames, and no fabricated hashes.
+- Existing release entries/hashes, the staged 0.8.3 manifest, historical changelog/closure records, and independent crate versions are unchanged; `publication_status` is candidate with no source commit claim.
+- `scripts/check_release_catalog.py`, `scripts/validate_release_identity.py` (pre-tag), workflow validators, `scripts/validate_release_docs.py`, `scripts/validate_runtime_package_boundary.py`, focused release tests, full tooling tests, and serial Rust/default/no-default checks pass without weakening guards.
+- Current-release assertions in `rust/src/operations/catalog.rs`, `scripts/qualify_quick_installer.py::_release_manifest_case`, and the release tooling tests derive from the manifest/catalog/Cargo authority where they mean the current release; historical fixture versions stay unchanged and `rust/src/operations/update.rs`'s `0.8.3` native-era floor is not blindly bumped.
+- No tag/publication occurs; closure hands the release owner the separate post-publication follow-up (`v0.9.0` tag + workflow run, verify assets/image digest, flip catalog to published with real commit/hashes, update manifest and current-release docs, re-run verifier).
+
+Deferred work:
+
+- Tag creation, production workflow execution, PyPI/GitHub/crates.io/GHCR publication, and post-publication catalog/manifest follow-up (release-owner operations).
+- Any runtime behavior change or dependency update exposed by candidate verification; report it as a separate defect rather than masking it.
+
 ## 8. Cross-cutting requirements
 
 Storage/migration: no schema or data migration. Installer state/lock/temp files
@@ -753,6 +862,32 @@ the current EggPool updater as authority pending an upstream/API decision.
 Trust: Eggpack/Eggup SHA-256 values prove byte integrity only. This integration
 must not claim publisher authenticity, signed provenance, or solve security
 hardening M006.
+
+Container delivery: images package the exact qualified Linux raw executables
+built once by the aggregate release job; no container job compiles or runs
+Maturin. Images use a digest-pinned minimal base, a fixed numeric non-root
+identity, no baked config/secrets/database/shell/package manager, a read-only
+config mount, a writable `/var/lib/eggpool` data volume, and the existing
+foreground `serve --verbose` entrypoint as PID 1. Publication runs only on an
+exact version tag and produces one multi-architecture index; no moving
+`latest`/minor/major tag is published. TLS, reverse proxy, PostgreSQL HA,
+backups, and secret replication remain operator-owned, and image delivery makes
+no signature claim (security-hardening M006 stays separate).
+
+Packaged public-surface qualification: the release-wheel smoke is offline and
+loopback-only, uses a test-generated `public-invited` fixture, and changes no
+runtime, route, schema, or production configuration. Every wheel build job
+must pass the public-surface flag; the validator rejects a job that omits it.
+The smoke claims only that the packaged binary starts the public profile and
+serves the public shell and headers; it makes no capacity or signing claim.
+
+Release candidate preparation: version bump, candidate release catalog, and
+changelog are additive metadata. The published aggregate manifest stays at the
+previous release until the tag workflow succeeds, and the candidate entry
+carries an all-zero source-commit placeholder with no fabricated hashes or
+source-commit claim. Current-release assertions derive from the manifest,
+catalog, or Cargo authority; historical release entries, fixture versions, and
+the `0.8.3` native-era floor in the updater are not rewritten.
 
 ## 9. Verification strategy
 
@@ -827,6 +962,21 @@ evidence for closure but is not required to make deterministic host tests pass.
   versions; never patch around advisories with deny exceptions.
 - Neither tool adds authenticity. M006's signature-authority work remains
   separate and is not implied by manifest adoption.
+- Container image qualification depends on a builder and possibly registry
+  access; unavailable local tooling must be recorded as unavailable rather
+  than claimed as passing, and hosted evidence must name the architecture ran.
+- A container job that rebuilds the executable or publishes a moving tag would
+  split the build-once authority or make a version tag non-immutable. The
+  workflow validator must reject both, and publication must refuse an existing
+  tag.
+- A synthetic public-profile fixture can drift from real profile prerequisite
+  validation. The fixture must pass the ordinary config validation and stay
+  test-only; a fixture that needs a production exception means the smoke is
+  testing the wrong path.
+- A 0.9.0 candidate can fail at the tag on hardcoded current-version assertions
+  or accidentally bump the updater's native-era floor. Derive current-release
+  expectations from the authority, audit version literals first, and leave
+  the published manifest at 0.8.3 until post-publication verification.
 
 ## 11. Completion definition
 
@@ -846,6 +996,12 @@ rollback-through-restart, recovery receipts, and legacy install/update
 compatibility. The roadmap remains open if the Eggup async/restart seam or any
 medium-or-higher integrity/ownership finding is unresolved.
 
+If M013–M015 are approved, closure additionally requires the exact-tag
+multi-architecture container channel to package the qualified raw bytes under
+one publication gate, every release wheel build to pass the public-surface
+qualification, and the 0.9.0 candidate metadata to pass pre-tag validation
+without claiming publication; tag creation and production publication remain
+separate release-owner actions.
 
 ## 12. Milestone status
 
@@ -863,3 +1019,6 @@ medium-or-higher integrity/ownership finding is unresolved.
 | 10 | proposed | — | — | Eggpack contract/tool revision and artifact-ingest compatibility proof; no release authority change before review |
 | 11 | blocked | — | — | M010 closed; accepted ADR for Eggup crate/API/ownership choice; sync commit must preserve async restart rollback |
 | 12 | closed | `plans/implementation/deployment-packaging/012-dependency-advisory-and-upstream-alignment-corrective.md` | `plans/closure/deployment-packaging/012-status.md` | RUSTSEC-2026-0620 resolved by `curve25519-dalek 5.1.0`; `eggfetch-core =0.4.1` with the unchanged profile; default/no-default suites, strict Clippy and the locked release build passed; no advisory ignore |
+| 13 | conditionally closed | `plans/implementation/deployment-packaging/013-oci-container-image-delivery.md` | `plans/closure/deployment-packaging/013-status.md` | none; local Docker/OCI runtime unavailable — hosted tag/validate container build and qualification evidence pending |
+| 14 | closed | `plans/implementation/deployment-packaging/014-packaged-public-surface-release-qualification.md` | `plans/closure/deployment-packaging/014-status.md` | none |
+| 15 | closed | `plans/implementation/deployment-packaging/015-native-0-9-0-release-candidate-preparation.md` | `plans/closure/deployment-packaging/015-status.md` | none; `v0.9.0` tag creation and publication remain post-publication release-owner actions |

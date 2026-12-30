@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+_No unreleased changes yet._
+
+## [0.9.0] - Unreleased (release candidate)
+
+Release candidate prepared for publication; no immutable tag or artifact has been published yet.
+
 ### Added
 
 - **Multi-mode concurrency caps now use shared lease-backed permits.** In

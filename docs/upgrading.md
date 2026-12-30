@@ -113,6 +113,45 @@ A `public-invited` instance already declares the leaf. A `local` instance is
 unaffected, and an instance whose listener is not loopback without a declared
 proxy keeps running with a startup warning rather than being refused.
 
+## Container images
+
+The OCI container channel for Linux x86_64 (`linux/amd64`) and Linux aarch64
+(`linux/arm64`) runs the same native executable from a digest-pinned minimal
+base as fixed non-root user `65532:65532`, with no shell and no baked
+configuration, database, or secrets. Images are published only under exact
+version tags on `ghcr.io/eggstack/eggpool`; there is no moving `latest`, minor,
+or major tag. The `eggpool update` and package-manager ownership paths above
+describe wheel and standalone installs and do not manage a container image;
+the container is updated by the container runtime.
+
+Upgrade by changing the image reference to the exact next version tag (or an
+immutable `@sha256` digest) and recreating the service with the same read-only
+configuration mount and persistent `/var/lib/eggpool` data volume:
+
+```bash
+EGGPOOL_IMAGE=ghcr.io/eggstack/eggpool:<next-version> docker compose up -d
+```
+
+Exact-tag rollback uses the same operation with the previous exact tag or
+digest and keeps the data volume in place. The update never resets, relocates,
+or downgrades the database or `.env`. The container runs foreground
+`serve --verbose`; SIGTERM follows the existing graceful shutdown path, and
+`docker stop`/recreation is the normal restart. Because configuration is
+mounted read-only, there is no in-container configuration mutation or
+signal-based reload shim: edit the mounted file on the host and recreate the
+container. The same `eggpool install-provenance` and version checks report the
+executable inside the image, but image ownership belongs to the operator's
+container runtime.
+
+TLS termination, reverse proxy, PostgreSQL or another external database,
+multi-instance coordination, backups, and secret replication remain
+operator-owned and are not supplied by the image or Compose reference. The
+image digest proves byte integrity only and is not a signature or
+trusted-provenance claim (`security-hardening` M006 remains separate). Never
+replace the exact tag with `latest` or a floating tag; see
+[Container deployment](deployment.md#container-deployment-oci-images) for the
+configuration, volume, probe, and bootstrap contract.
+
 ## Install-aware update authority
 
 | Installation | `eggpool update` authority |
