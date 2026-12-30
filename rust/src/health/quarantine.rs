@@ -86,6 +86,14 @@ impl TryFrom<&str> for QuarantineState {
     }
 }
 
+impl core::str::FromStr for QuarantineState {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceProvenance {
@@ -134,6 +142,14 @@ impl TryFrom<&str> for EvidenceProvenance {
             "migration_legacy" => Self::MigrationLegacy,
             _ => return Err(()),
         })
+    }
+}
+
+impl core::str::FromStr for EvidenceProvenance {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
     }
 }
 
