@@ -88,7 +88,7 @@ transport failures to their public contracts.
 `rust/Cargo.toml` (package `eggpool`, currently `0.8.3`) plus its locked
 resolved graph is the native dependency authority. Exact pins
 (`rust/Cargo.toml:58-74`):
-`eggserve-server =0.5.4` (`tower` feature), the Eggress `1.0.12` family
+`eggserve-server =0.5.4` (`tower` feature), the Eggress `1.0.14` family
 (normal path via `eggress-outbound` directly), and
 `eggfetch-core =0.4.1` (`native-http1`, `tls-rustls`). Direct
 `hyper`/`hyper-util`/`hyper-rustls` (`rust/Cargo.toml:81-92`) serve only the
