@@ -249,7 +249,7 @@ When set, EggPool boots with a `WARNING` and reverts to the pre-default behaviou
 
 ### Tool-Use Transcoding
 
-Tool calling is translated between OpenAI Chat Completions and Anthropic Messages in both directions, for streaming and non-streaming requests. The OpenAI Chat Completions client's `tools` and `tool_choice` reach Anthropic-only upstreams (e.g. MiniMax International) intact, and tool calls emitted by an Anthropic upstream are reconstructed as OpenAI `tool_calls` on the response. Anthropic clients driving OpenAI Chat Completions-only upstreams see the same round trip in reverse.
+Tool calling is translated between OpenAI Chat Completions and Anthropic Messages in both directions, for streaming and non-streaming requests. The OpenAI Chat Completions client's `tools` and `tool_choice` reach Anthropic-only upstreams (e.g. Anthropic Direct) intact, and tool calls emitted by an Anthropic upstream are reconstructed as OpenAI `tool_calls` on the response. Anthropic clients driving OpenAI Chat Completions-only upstreams see the same round trip in reverse.
 
 #### Field translation
 

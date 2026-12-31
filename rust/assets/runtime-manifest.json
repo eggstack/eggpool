@@ -12,7 +12,7 @@
       "path": "providers/_templates.toml",
       "category": "provider-templates",
       "source": "rust/crates/eggpool-provider-profile/assets/_provider_profiles.toml",
-      "sha256": "d23ce2fbaa42784edd5485488e816a20d09090efb109b2d7ea4238a5af002348",
+      "sha256": "94b4183b620f6973ea0c2eafe351e20b7ebcd03c2a8349aa20e7bd66513fb928",
       "identity": "exact"
     },
     {
@@ -26,7 +26,7 @@
       "path": "config/config.example.toml",
       "category": "configuration-template",
       "source": "rust/config.example.toml",
-      "sha256": "ab25c00a45184d1eb22a102b27da79594c259082e0e94da7b406b572a41bfe28",
+      "sha256": "39bf47fdae5b066d6ae4e15789edcea67a23edc820df658fe7beece1800c7a4a",
       "identity": "exact"
     },
     {

@@ -46,7 +46,8 @@ confirmed. Base URL and endpoint path are always qualified as one
 composition so version segments are neither duplicated nor dropped; the
 `operations_o004` template tests lock the Together/OpenCode Go compositions
 plus representative edge shapes (DeepSeek's `/v1`-less base, MiniMax's
-Anthropic subpath, Alibaba's compatible-mode prefix). The 2026-10-07
+origin base with full `/v1/...` and `/anthropic/v1/...` surface paths,
+Alibaba's compatible-mode prefix). The 2026-10-07
 shared-contract extraction re-reviewed the same data against the crate's
 strict parser and added exact OpenCode Go model-to-wire hints transcribed from
 the first-party Go endpoint table; `operations_o004` proves the extraction

@@ -86,14 +86,14 @@ A sibling repository is comparison evidence only, never authority.
 - No automatic web scraping or periodic endpoint verification.
 - A generic base URL alone does not justify a bundled entry; an entry is for a provider with a nontrivial contract or a well-known local runtime.
 - No second provider catalog owner, no provider SDK, and no new upstream protocol.
-- No change to any existing provider's facts, id, or ordering.
+- No change to an existing provider's id, ordering, or already-published surface URL. Later milestones may add a reviewed protocol surface to an existing provider with first-party evidence; a corrective that changes a published fact is a separate, explicitly evidence-scoped plan.
 - No change to routing, quota, health, retries, transport, wire codecs, catalog refresh, persistence, or the public HTTP surface.
 - No new configuration leaf, and no change to the default upstream.
 - No reopening of a closed milestone under another subsystem.
 
 ## 4. Current state
 
-The bundled roster holds 23 providers: `opencode-go`, `minimax`, `minimax-cn`, `openrouter`, `ollama-local`, `lmstudio-local`, `llamacpp-local`, `vllm-local`, `localai-local`, `custom-compatible`, `openai`, `anthropic`, `groq`, `deepinfra`, `gemini`, `gemini-native`, `xai`, `mistral`, `siliconflow`, `deepseek`, `together`, `fireworks`, `alibaba`.
+The bundled roster holds 26 providers: `opencode-go`, `minimax`, `minimax-cn`, `openrouter`, `ollama-local`, `lmstudio-local`, `llamacpp-local`, `vllm-local`, `localai-local`, `custom-compatible`, `openai`, `anthropic`, `groq`, `deepinfra`, `gemini`, `gemini-native`, `xai`, `mistral`, `siliconflow`, `deepseek`, `together`, `fireworks`, `alibaba`, `meta`, `moonshot`, `zai`.
 
 The single asset is embedded at compile time and read through one adapter,
 `rust/src/provider_profile.rs`; the runtime configuration schema does not
@@ -182,6 +182,129 @@ or operator-specific endpoint variant.
 
 Implementation plan: `plans/implementation/provider-roster/001-bundled-provider-defaults-for-orcarouter-openscale-and-neuralwatt.md`
 
+### Milestone 002 — Example-default endpoint and published-roster correction
+
+Class: polish.
+
+Objective: correct the confirmed stale base URLs in the popular-provider example
+defaults (Novita and Hyperbolic), reconcile `docs/providers.md` with the
+bundled asset's status vocabulary and section placement, publish the ten
+example-only provider definitions as a distinct non-bundled category, and add a
+pure-file tooling guard that fails when the asset, the published roster, and
+the example configuration drift apart.
+
+Dependencies: none hard. Soft file-sharing edges with `provider roster M001`
+(shared example configuration and manifest lock), `provider roster M003`
+(example and published roster), and `provider roster M004` (example-only table
+membership); re-run the guards after rebase.
+
+Deliverable boundary: `rust/config.example.toml`, `docs/providers.md`, a new
+`tests/tooling/test_provider_roster_publication.py`, and the
+`rust/config.example.toml` hash lock in `rust/assets/runtime-manifest.json`.
+No bundled provider facts, ids, or ordering change.
+
+User or operator value: an operator copying a popular-provider example gets
+the provider's current documented endpoint, and the published roster is a
+trustworthy map of what is bundled, what each provider's status is, and what
+the examples offer beyond the bundled set.
+
+Exit conditions:
+
+- Novita and Hyperbolic example base URLs match current first-party documentation, and every remaining example-only base URL carries a recorded first-party disposition;
+- `docs/providers.md` defines the asset's status vocabulary and places every bundled provider under the section matching its asset status;
+- the ten example-only providers appear as non-bundled entries and are neither returned by `eggpool connect list` nor offered by a provider picker;
+- the new tooling guard fails on a deliberate mutation of a status group or an example URL and passes on the corrected tree;
+- the runtime manifest hash for `rust/config.example.toml` matches committed bytes and the manifest test passes;
+- no bundled asset, runtime, schema, configuration leaf, route, or public surface changes.
+
+Deferred work: promoting any example-only provider to a bundled entry, and any
+runtime endpoint validation, provider SDK, or credentialed endpoint check.
+
+Implementation plan: `plans/implementation/provider-roster/002-example-default-and-published-roster-correction.md`
+
+### Milestone 003 — Additive protocol surfaces for MiniMax and DeepSeek
+
+Class: capability.
+
+Objective: complete the bundled `minimax` and `deepseek` profiles so the
+protocol surfaces each provider currently documents are selectable through the
+existing provider ids, without changing those ids or breaking any previously
+composed surface URL.
+
+Dependencies: none hard. Soft file-sharing edges with `provider roster M001`
+(same asset, id pin, operations test list, and manifest lock) and `provider
+roster M002` (published roster and example format); integrate and re-run the
+guards after rebase.
+
+Deliverable boundary: the two existing profiles' surface, auth, header, and
+discovery declarations, plus their contract and operations tests, the published
+roster and affected example text, and the manifest locks for the edited pinned
+files. No new provider id, no other provider's facts, and no change to status,
+probe, capability, or model-wire hints.
+
+User or operator value: an operator using the MiniMax or DeepSeek provider id
+can select every protocol family the provider actually serves, including the
+Anthropic-compatible surface each provider documents, without hand-writing a
+second provider block.
+
+Exit conditions:
+
+- `minimax` and `deepseek` declare every first-party-confirmed protocol surface with exact composed URLs and documented per-surface auth and static headers;
+- `minimax` keeps `https://api.minimax.io/anthropic/v1/messages`, composes discovery at `https://api.minimax.io/v1/models` when first-party confirmed, and scopes its Anthropic static header to the Anthropic surface;
+- `deepseek` keeps its OpenAI Chat Completions and discovery URLs and adds its documented Anthropic Messages surface;
+- every composed surface URL carries no duplicated version segment;
+- ids, statuses, probe facts, capability metadata, model-wire hints, and all other bundled profiles are unchanged;
+- the published roster and example blocks agree with the asset, and the manifest locks match committed bytes;
+- no runtime, schema, configuration leaf, migration, wire codec, routing, quota, health, transport, or public surface changes.
+
+Deferred work: MiniMax China and optional US host variants, DeepSeek surfaces
+not confirmed by first-party documentation, and per-model wire-surface hints.
+
+Implementation plan: `plans/implementation/provider-roster/003-additive-protocol-surfaces-for-minimax-and-deepseek.md`
+
+### Milestone 004 — Bundled defaults for Meta Model API, Moonshot AI, and Z.ai
+
+Class: capability.
+
+Objective: add `meta` (Meta Model API), `moonshot` (Moonshot AI / Kimi), and
+`zai` (Z.ai / GLM) to the bundled roster with their documented multi-protocol
+surfaces, so each is selectable in `eggpool connect`, offered in the console
+and member pickers, published in the roster, and configurable by provider id.
+
+Dependencies: none hard. Soft file-sharing edges with `provider roster M001`
+(same asset, id pin, operations-test presence list, and manifest lock),
+`provider roster M002` (published-roster format, example-only table, and
+publication guard), and `provider roster M003` (same asset and registration
+points); integrate and re-run the guards after rebase.
+
+Deliverable boundary: three new entries in the one roster asset and their
+registration points — pinned id set, presence list, exact composed URL
+assertions, runtime-manifest re-lock, published roster rows, example
+configuration blocks, and the roadmap's roster count. No existing provider
+entry changes.
+
+User or operator value: an operator on Meta Model API, Moonshot AI, or Z.ai
+configures the provider by id instead of transcribing multiple protocol
+endpoints by hand, and the three appear wherever bundled providers are
+offered.
+
+Exit conditions:
+
+- `meta`, `moonshot`, and `zai` validate through the shared contract, are in the pinned id set, and appear in the published roster and `eggpool connect list`/the provider pickers;
+- each entry carries a first-party disposition for its base URL, per-surface authentication shape, and discovery endpoint, with source and review date recorded in the closure record;
+- each new entry's exact composed surface URLs are asserted and carry no duplicated version segment;
+- unknown facts stay unknown: conservative status, no inferred model-wire hints, and no credential-dependent claim;
+- the runtime-manifest hashes for the roster asset and edited example match committed bytes;
+- the published roster and example blocks agree with the asset, and the example-only table no longer lists `moonshot` or `zai`;
+- every existing provider's facts, id, status, and ordering are unchanged;
+- no runtime, schema, configuration leaf, migration, public API, routing, quota, health, retry, transport, or catalog behavior changes.
+
+Deferred work: regional or provider variants, a GLM Coding Plan entry, model
+seed and wire-surface hints, and the policy decision about promoting plain
+OpenAI-compatible providers without a multi-protocol contract.
+
+Implementation plan: `plans/implementation/provider-roster/004-bundled-defaults-for-meta-moonshot-and-zai.md`
+
 ## 8. Cross-cutting requirements
 
 Storage/migration: none. The roster is a compiled-in asset.
@@ -247,3 +370,6 @@ unresolved.
 | Milestone | Status | Implementation plan | Closure record | Blockers |
 |---|---|---|---|---|
 | M001 — bundled provider defaults for OrcaRouter, OpenScale, and NeuralWatt | ready | `plans/implementation/provider-roster/001-bundled-provider-defaults-for-orcarouter-openscale-and-neuralwatt.md` | — | none |
+| M002 — example-default endpoint and published-roster correction | closed | `plans/implementation/provider-roster/002-example-default-and-published-roster-correction.md` | `plans/closure/provider-roster/002-status.md` | none |
+| M003 — additive protocol surfaces for MiniMax and DeepSeek | closed | `plans/implementation/provider-roster/003-additive-protocol-surfaces-for-minimax-and-deepseek.md` | `plans/closure/provider-roster/003-status.md` | none |
+| M004 — bundled defaults for Meta Model API, Moonshot AI, and Z.ai | closed | `plans/implementation/provider-roster/004-bundled-defaults-for-meta-moonshot-and-zai.md` | `plans/closure/provider-roster/004-status.md` | none |

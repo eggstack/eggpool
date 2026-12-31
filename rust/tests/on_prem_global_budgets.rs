@@ -779,7 +779,7 @@ async fn global_window_projection_ignores_crossed_utc_boundaries() {
                 connection.execute(
                     "UPDATE instance_budget_reservations
                      SET day_start = date('now', '-1 day'),
-                         month_start = strftime('%Y-%m-01', 'now', '-1 month')
+                         month_start = date('now', 'start of month', '-1 month')
                      WHERE request_id = ?1",
                     [request_id],
                 )?;

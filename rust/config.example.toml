@@ -773,12 +773,12 @@ enabled = false
 # Uncomment providers you want to use. Each requires an API key from the
 # provider's dashboard. Or use `eggpool connect` for interactive setup.
 
-# DeepSeek — OpenAI compatible, very cost-effective
+# DeepSeek — OpenAI Chat Completions and Anthropic Messages surfaces
 # Status: verified (official docs confirm OpenAI + Anthropic compatibility)
 # [providers.deepseek]
 # id = "deepseek"
 # base_url = "https://api.deepseek.com"
-# protocols = ["openai"]
+# protocols = ["openai", "anthropic"]
 #
 # [[providers.deepseek.accounts]]
 # name = "default"
@@ -786,6 +786,14 @@ enabled = false
 #
 # [providers.deepseek.auth]
 # mode = "bearer"
+#
+# [providers.deepseek.wire_surfaces.openai_chat_completions]
+# path_template = "/chat/completions"
+# priority = 100
+#
+# [providers.deepseek.wire_surfaces.anthropic_messages]
+# path_template = "/anthropic/v1/messages"
+# priority = 100
 
 # OpenRouter — 400+ models through one API key
 # Status: verified (official docs confirm OpenAI Chat Completions-compatible endpoint)
@@ -1018,20 +1026,31 @@ enabled = false
 # # probe_protocol = "openai"
 # # require_models = true
 
-# Z.AI (ZhipuAI GLM) — OpenAI compatible
-# Status: live-verification-required — confirm base_url and endpoints before production use
+# Z.ai / GLM — general API surfaces; GLM Coding Plan uses a separate base
+# Status: unverified (bundled default; live verification required before production use)
 # [providers.zai]
 # id = "zai"
-# base_url = "https://api.z.ai/api/paas/v4"
-# protocols = ["openai"]
+# base_url = "https://api.z.ai"
+# protocols = ["openai", "anthropic"]
 #
 # [[providers.zai.accounts]]
 # name = "default"
 # api_key = "sk-your-zai-key"
 #
-# # Live-verification-required: confirm base_url and endpoints before production use
 # [providers.zai.auth]
 # mode = "bearer"
+#
+# [providers.zai.wire_surfaces.openai_chat_completions]
+# path_template = "/api/paas/v4/chat/completions"
+# priority = 100
+#
+# [providers.zai.wire_surfaces.openai_responses]
+# path_template = "/api/v1/responses"
+# priority = 90
+#
+# [providers.zai.wire_surfaces.anthropic_messages]
+# path_template = "/api/anthropic/v1/messages"
+# priority = 100
 
 # Alibaba Qwen — popular Chinese provider
 # Status: verified (official docs confirm OpenAI Chat Completions-compatible endpoint; use regional base_url)
@@ -1056,7 +1075,7 @@ enabled = false
 # Status: live-verification-required — confirm base_url and model-list endpoint
 # [providers.novita]
 # id = "novita"
-# base_url = "https://api.novita.ai/openai"
+# base_url = "https://api.novita.ai/openai/v1"
 # protocols = ["openai"]
 #
 # [[providers.novita.accounts]]
@@ -1065,49 +1084,46 @@ enabled = false
 #
 # # Live-verification-required: confirm base_url and endpoints before production use
 
-# MiniMax International — Anthropic-compatible endpoint for token-plan keys.
-# minimax.io token-plan keys use the Anthropic-compatible transport
-# (x-api-key + anthropic-version) at /anthropic/v1/messages, NOT the
-# OpenAI Chat Completions-compatible /v1/chat/completions surface. Live model discovery
-# is supported via the documented /v1/models endpoint.
-# Status: live-verification-required; use for keys from minimax.io
+# MiniMax International — OpenAI and Anthropic surfaces on the API origin.
+# OpenAI Chat/Responses use Bearer auth; Anthropic Messages uses x-api-key
+# plus anthropic-version.
+# Status: experimental (bundled default; live verification required before production use)
 # [providers.minimax]
 # id = "minimax"
-# base_url = "https://api.minimax.io/anthropic"
-# protocols = ["anthropic"]
-# anthropic_path = "/v1/messages"
-# models_method = "GET"
-# models_path = "/v1/models"
+# base_url = "https://api.minimax.io"
+# protocols = ["openai", "anthropic"]
 #
 # [[providers.minimax.accounts]]
 # name = "default"
 # api_key = "sk-your-minimax-key"
 #
 # [providers.minimax.auth]
+# mode = "bearer"
+#
+# [providers.minimax.wire_surfaces.openai_chat_completions]
+# path_template = "/v1/chat/completions"
+# priority = 100
+#
+# [providers.minimax.wire_surfaces.openai_responses]
+# path_template = "/v1/responses"
+# priority = 90
+#
+# [providers.minimax.wire_surfaces.anthropic_messages]
+# path_template = "/anthropic/v1/messages"
+# priority = 100
+#
+# [providers.minimax.wire_surfaces.anthropic_messages.auth]
 # mode = "api_key"
 # header = "x-api-key"
 #
-# [[providers.minimax.headers]]
+# [[providers.minimax.wire_surfaces.anthropic_messages.headers]]
 # name = "anthropic-version"
 # value = "2023-06-01"
-#
-# [providers.minimax.models_endpoint]
-# method = "GET"
-# path = "/v1/models"
-# required = true
-#
-# # Live discovery is the source of truth for the international
-# # endpoint; no static model seeds are needed because the provider
-# # already accepts the anthropic value produced by the family mapping.
-# # Add [[providers.minimax.static_models]] rows here only if you want
-# # a fallback when /v1/models is unreachable, and mirror the live
-# # id / display_name exactly (e.g. "MiniMax-M2.7-highspeed" id with
-# # display_name "MiniMax-M2.7-Highspeed").
 
 # MiniMax China — live verification required before production use.
 # The China endpoint family and auth shape have not been confirmed against
 # api.minimaxi.com; do not assume parity with the international
-# Anthropic-compatible template without live testing.
+# multi-surface template without live testing.
 # Status: live-verification-required; use for keys from the China MiniMax console
 # [providers.minimax-cn]
 # id = "minimax-cn"
@@ -1209,7 +1225,7 @@ enabled = false
 # Status: live-verification-required — confirm base_url and model listing
 # [providers.hyperbolic]
 # id = "hyperbolic"
-# base_url = "https://api.hyperbolic.xyz/v1"
+# base_url = "https://api.hyperbolic.ai/inference/v1"
 # protocols = ["openai"]
 #
 # [[providers.hyperbolic.accounts]]
@@ -1227,16 +1243,57 @@ enabled = false
 # name = "default"
 # api_key = "sk-your-featherless-key"
 
-# Moonshot AI / Kimi — direct OpenAI Chat Completions-compatible API
-# Status: live-verification-required — confirm base_url and model listing
+# Meta Model API — Chat/Responses and Anthropic Messages surfaces under /v1
+# Status: unverified (bundled default; live verification required before production use)
+# [providers.meta]
+# id = "meta"
+# base_url = "https://api.meta.ai/v1"
+# protocols = ["openai", "anthropic"]
+#
+# [[providers.meta.accounts]]
+# name = "default"
+# api_key = "sk-your-meta-key"
+#
+# [providers.meta.auth]
+# mode = "bearer"
+#
+# [providers.meta.wire_surfaces.openai_chat_completions]
+# path_template = "/chat/completions"
+# priority = 100
+#
+# [providers.meta.wire_surfaces.openai_responses]
+# path_template = "/responses"
+# priority = 90
+#
+# [providers.meta.wire_surfaces.anthropic_messages]
+# path_template = "/messages"
+# priority = 100
+
+# Moonshot AI / Kimi — OpenAI Chat/Responses and Anthropic Messages surfaces
+# Status: unverified (bundled default; live verification required before production use)
 # [providers.moonshot]
 # id = "moonshot"
-# base_url = "https://api.moonshot.ai/v1"
-# protocols = ["openai"]
+# base_url = "https://api.moonshot.ai"
+# protocols = ["openai", "anthropic"]
 #
 # [[providers.moonshot.accounts]]
 # name = "default"
 # api_key = "sk-your-moonshot-key"
+#
+# [providers.moonshot.auth]
+# mode = "bearer"
+#
+# [providers.moonshot.wire_surfaces.openai_chat_completions]
+# path_template = "/v1/chat/completions"
+# priority = 100
+#
+# [providers.moonshot.wire_surfaces.openai_responses]
+# path_template = "/v1/responses"
+# priority = 90
+#
+# [providers.moonshot.wire_surfaces.anthropic_messages]
+# path_template = "/anthropic/v1/messages"
+# priority = 100
 
 # Global model overrides apply to all providers. Provider-specific
 # overrides take precedence per field. Token limit fields:

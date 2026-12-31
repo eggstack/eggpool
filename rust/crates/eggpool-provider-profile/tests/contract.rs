@@ -45,9 +45,11 @@ fn provider_ids_are_stable_across_the_extraction() {
         "lmstudio-local",
         "llamacpp-local",
         "localai-local",
+        "meta",
         "minimax",
         "minimax-cn",
         "mistral",
+        "moonshot",
         "ollama-local",
         "openai",
         "opencode-go",
@@ -56,6 +58,7 @@ fn provider_ids_are_stable_across_the_extraction() {
         "together",
         "vllm-local",
         "xai",
+        "zai",
     ];
     expected.sort_unstable();
     let registry = registry();
@@ -412,31 +415,32 @@ fn secret_reference_fields_are_rejected_by_the_parser() {
     }
 }
 
+fn bundled(id: &str) -> ProviderProfile {
+    registry()
+        .require(id)
+        .unwrap_or_else(|error| panic!("{id} is bundled: {error}"))
+        .clone()
+}
+
 #[test]
 fn derived_surfaces_match_the_runtime_normalization_shape() {
-    // MiniMax declares the legacy Anthropic path and no explicit surface
-    // table; the derived projection must still resolve the Messages URL.
-    let minimax = registry()
-        .require("minimax")
-        .expect("minimax is bundled")
-        .clone();
-    assert!(minimax.wire_surfaces.is_empty());
+    // MiniMax China declares the legacy OpenAI path and no explicit surface
+    // table; the derived projection must still resolve the chat URL.
+    let minimax_cn = bundled("minimax-cn");
+    assert!(minimax_cn.wire_surfaces.is_empty());
     assert_eq!(
-        minimax.surface_path_template(WireSurface::AnthropicMessages),
-        Some("/v1/messages")
+        minimax_cn.surface_path_template(WireSurface::OpenaiChatCompletions),
+        Some("/chat/completions")
     );
     assert_eq!(
-        minimax
-            .surface_url(WireSurface::AnthropicMessages)
+        minimax_cn
+            .surface_url(WireSurface::OpenaiChatCompletions)
             .as_deref(),
-        Some("https://api.minimax.io/anthropic/v1/messages")
+        Some("https://api.minimaxi.com/v1/chat/completions")
     );
 
     // OpenAI declares a Responses path alongside the derived chat surface.
-    let openai = registry()
-        .require("openai")
-        .expect("openai is bundled")
-        .clone();
+    let openai = bundled("openai");
     assert_eq!(
         openai.surface_path_template(WireSurface::OpenaiResponses),
         Some("/responses")
@@ -445,6 +449,285 @@ fn derived_surfaces_match_the_runtime_normalization_shape() {
         openai.resolved_wire_surfaces().len(),
         2,
         "openai serves chat completions and responses"
+    );
+}
+
+#[test]
+fn minimax_and_deepseek_declare_exact_reviewed_surfaces() {
+    let minimax = bundled("minimax");
+    assert_eq!(minimax.base_url, "https://api.minimax.io");
+    assert_eq!(minimax.protocols, vec!["openai", "anthropic"]);
+    assert_eq!(minimax.wire_surfaces.len(), 3);
+    assert!(minimax.headers.is_empty());
+    assert_eq!(
+        minimax.surface_path_template(WireSurface::OpenaiChatCompletions),
+        Some("/v1/chat/completions")
+    );
+    assert_eq!(
+        minimax
+            .surface_url(WireSurface::OpenaiChatCompletions)
+            .as_deref(),
+        Some("https://api.minimax.io/v1/chat/completions")
+    );
+    assert_eq!(
+        minimax.surface_path_template(WireSurface::OpenaiResponses),
+        Some("/v1/responses")
+    );
+    assert_eq!(
+        minimax.surface_url(WireSurface::OpenaiResponses).as_deref(),
+        Some("https://api.minimax.io/v1/responses")
+    );
+    assert_eq!(
+        minimax.surface_path_template(WireSurface::AnthropicMessages),
+        Some("/anthropic/v1/messages")
+    );
+    assert_eq!(
+        minimax
+            .surface_url(WireSurface::AnthropicMessages)
+            .as_deref(),
+        Some("https://api.minimax.io/anthropic/v1/messages")
+    );
+    assert_eq!(
+        minimax
+            .surface_auth(WireSurface::OpenaiChatCompletions)
+            .map(|auth| auth.mode),
+        Some(ProviderAuthMode::Bearer)
+    );
+    assert_eq!(
+        minimax
+            .surface_auth(WireSurface::OpenaiResponses)
+            .map(|auth| auth.mode),
+        Some(ProviderAuthMode::Bearer)
+    );
+    let anthropic_auth = minimax
+        .surface_auth(WireSurface::AnthropicMessages)
+        .expect("minimax anthropic auth");
+    assert_eq!(anthropic_auth.mode, ProviderAuthMode::ApiKey);
+    assert_eq!(anthropic_auth.header, "x-api-key");
+    let anthropic_surface = minimax
+        .wire_surfaces
+        .get(&WireSurface::AnthropicMessages)
+        .expect("minimax anthropic surface");
+    assert_eq!(anthropic_surface.headers.len(), 1);
+    assert_eq!(anthropic_surface.headers[0].name, "anthropic-version");
+    assert_eq!(
+        anthropic_surface.headers[0].value.as_deref(),
+        Some("2023-06-01")
+    );
+    assert!(
+        minimax
+            .wire_surfaces
+            .get(&WireSurface::OpenaiChatCompletions)
+            .expect("minimax chat surface")
+            .headers
+            .is_empty()
+    );
+    assert!(
+        minimax
+            .wire_surfaces
+            .get(&WireSurface::OpenaiResponses)
+            .expect("minimax responses surface")
+            .headers
+            .is_empty()
+    );
+    let minimax_models = minimax.resolved_models_endpoint();
+    assert_eq!(minimax_models.method, "GET");
+    assert_eq!(minimax_models.path, "/v1/models");
+    assert!(minimax_models.required);
+    assert_eq!(
+        compose_url(&minimax.base_url, &minimax_models.path),
+        "https://api.minimax.io/v1/models"
+    );
+    assert_eq!(minimax.verify.probe_model.as_deref(), Some("MiniMax-M3"));
+    assert_eq!(minimax.verify.probe_protocol.as_deref(), Some("anthropic"));
+    assert!(minimax.verify.require_models);
+    assert!(minimax.model_wire.is_empty());
+
+    let deepseek = bundled("deepseek");
+    assert_eq!(deepseek.base_url, "https://api.deepseek.com");
+    assert_eq!(deepseek.protocols, vec!["openai", "anthropic"]);
+    assert_eq!(deepseek.wire_surfaces.len(), 2);
+    assert!(deepseek.headers.is_empty());
+    assert_eq!(
+        deepseek.surface_path_template(WireSurface::OpenaiChatCompletions),
+        Some("/chat/completions")
+    );
+    assert_eq!(
+        deepseek
+            .surface_url(WireSurface::OpenaiChatCompletions)
+            .as_deref(),
+        Some("https://api.deepseek.com/chat/completions")
+    );
+    assert_eq!(
+        deepseek.surface_path_template(WireSurface::AnthropicMessages),
+        Some("/anthropic/v1/messages")
+    );
+    assert_eq!(
+        deepseek
+            .surface_url(WireSurface::AnthropicMessages)
+            .as_deref(),
+        Some("https://api.deepseek.com/anthropic/v1/messages")
+    );
+    assert_eq!(
+        deepseek.surface_path_template(WireSurface::OpenaiResponses),
+        None,
+        "DeepSeek does not declare an unconfirmed Responses surface"
+    );
+    for surface in [
+        WireSurface::OpenaiChatCompletions,
+        WireSurface::AnthropicMessages,
+    ] {
+        assert_eq!(
+            deepseek.surface_auth(surface).map(|auth| auth.mode),
+            Some(ProviderAuthMode::Bearer),
+            "deepseek {surface:?} uses bearer auth"
+        );
+        assert!(
+            deepseek
+                .wire_surfaces
+                .get(&surface)
+                .expect("deepseek surface")
+                .headers
+                .is_empty(),
+            "deepseek {surface:?} carries no required static header"
+        );
+    }
+    let deepseek_models = deepseek.resolved_models_endpoint();
+    assert_eq!(deepseek_models.method, "GET");
+    assert_eq!(deepseek_models.path, "/models");
+    assert!(deepseek_models.required);
+    assert_eq!(
+        compose_url(&deepseek.base_url, &deepseek_models.path),
+        "https://api.deepseek.com/models"
+    );
+    assert_eq!(
+        deepseek.verify.probe_model.as_deref(),
+        Some("deepseek-v4-flash")
+    );
+    assert_eq!(deepseek.verify.probe_protocol.as_deref(), Some("openai"));
+    assert!(deepseek.verify.require_models);
+    assert!(deepseek.model_wire.is_empty());
+}
+
+#[test]
+fn new_bundled_providers_carry_reviewed_conservative_facts() {
+    let expectations = [
+        ("meta", "https://api.meta.ai/v1"),
+        ("moonshot", "https://api.moonshot.ai"),
+        ("zai", "https://api.z.ai"),
+    ];
+    for (id, expected_base) in expectations {
+        let profile = bundled(id);
+        assert_eq!(profile.base_url, expected_base);
+        assert_eq!(profile.protocols, vec!["openai", "anthropic"]);
+        assert_eq!(profile.status.as_deref(), Some("unverified"));
+        assert_eq!(profile.category.as_deref(), Some("direct"));
+        assert_eq!(profile.region.as_deref(), Some("global"));
+        assert_eq!(profile.recommended, Some(false));
+        assert_eq!(profile.wire_surfaces.len(), 3);
+        assert!(profile.headers.is_empty());
+        assert!(profile.model_wire.is_empty());
+        assert!(profile.static_models.is_empty());
+        assert!(profile.verify.probe_model.is_none());
+        assert!(!profile.verify.require_models);
+        for surface in [
+            WireSurface::OpenaiChatCompletions,
+            WireSurface::OpenaiResponses,
+            WireSurface::AnthropicMessages,
+        ] {
+            assert_eq!(
+                profile.surface_auth(surface).map(|auth| auth.mode),
+                Some(ProviderAuthMode::Bearer),
+                "{id} {surface:?} uses bearer auth"
+            );
+            assert!(
+                profile
+                    .wire_surfaces
+                    .get(&surface)
+                    .expect("new provider surface")
+                    .headers
+                    .is_empty(),
+                "{id} {surface:?} carries no unconfirmed static header"
+            );
+        }
+    }
+
+    let meta = bundled("meta");
+    assert_eq!(
+        meta.surface_url(WireSurface::OpenaiChatCompletions)
+            .as_deref(),
+        Some("https://api.meta.ai/v1/chat/completions")
+    );
+    assert_eq!(
+        meta.surface_url(WireSurface::OpenaiResponses).as_deref(),
+        Some("https://api.meta.ai/v1/responses")
+    );
+    assert_eq!(
+        meta.surface_url(WireSurface::AnthropicMessages).as_deref(),
+        Some("https://api.meta.ai/v1/messages")
+    );
+    let meta_models = meta.resolved_models_endpoint();
+    assert_eq!(meta_models.method, "GET");
+    assert_eq!(meta_models.path, "/models");
+    assert!(!meta_models.required);
+    assert_eq!(
+        compose_url(&meta.base_url, &meta_models.path),
+        "https://api.meta.ai/v1/models"
+    );
+
+    let moonshot = bundled("moonshot");
+    assert_eq!(
+        moonshot
+            .surface_url(WireSurface::OpenaiChatCompletions)
+            .as_deref(),
+        Some("https://api.moonshot.ai/v1/chat/completions")
+    );
+    assert_eq!(
+        moonshot
+            .surface_url(WireSurface::OpenaiResponses)
+            .as_deref(),
+        Some("https://api.moonshot.ai/v1/responses")
+    );
+    assert_eq!(
+        moonshot
+            .surface_url(WireSurface::AnthropicMessages)
+            .as_deref(),
+        Some("https://api.moonshot.ai/anthropic/v1/messages")
+    );
+    let moonshot_models = moonshot.resolved_models_endpoint();
+    assert_eq!(moonshot_models.method, "GET");
+    assert_eq!(moonshot_models.path, "/v1/models");
+    assert!(!moonshot_models.required);
+    assert_eq!(
+        compose_url(&moonshot.base_url, &moonshot_models.path),
+        "https://api.moonshot.ai/v1/models"
+    );
+
+    let zai = bundled("zai");
+    assert_eq!(
+        zai.surface_url(WireSurface::OpenaiChatCompletions)
+            .as_deref(),
+        Some("https://api.z.ai/api/paas/v4/chat/completions")
+    );
+    assert_eq!(
+        zai.surface_url(WireSurface::OpenaiResponses).as_deref(),
+        Some("https://api.z.ai/api/v1/responses")
+    );
+    assert_eq!(
+        zai.surface_url(WireSurface::AnthropicMessages).as_deref(),
+        Some("https://api.z.ai/api/anthropic/v1/messages")
+    );
+    assert!(
+        zai.models_endpoint.is_none(),
+        "Z.ai has no first-party-confirmed model-listing endpoint"
+    );
+    let zai_models = zai.resolved_models_endpoint();
+    assert_eq!(zai_models.method, "GET");
+    assert_eq!(zai_models.path, "/models");
+    assert!(!zai_models.required);
+    assert_eq!(
+        compose_url(&zai.base_url, &zai_models.path),
+        "https://api.z.ai/models"
     );
 }
 

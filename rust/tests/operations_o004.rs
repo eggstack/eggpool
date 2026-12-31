@@ -8,6 +8,8 @@ use eggpool::{
     operations::config_mutation::{self, ApplyMode, ApplyOutcome},
     provider_profile,
 };
+use eggpool_provider_profile::ProviderAuthMode;
+use eggpool_wire::profile::WireSurface;
 use tempfile::tempdir;
 
 fn base_config() -> &'static str {
@@ -334,6 +336,9 @@ fn bundled_templates_parse_with_stable_ids_and_well_formed_endpoints() {
         "together",
         "fireworks",
         "alibaba",
+        "meta",
+        "moonshot",
+        "zai",
     ] {
         let template = templates
             .get(id)
@@ -542,8 +547,8 @@ fn touched_provider_configs_construct_and_validate() {
 #[test]
 fn representative_template_path_compositions_stay_exact() {
     // Guards the composition shapes most likely to hide drift: DeepSeek's
-    // `/v1`-less base, MiniMax's Anthropic subpath base, and Alibaba's
-    // compatible-mode prefix.
+    // `/v1`-less base, MiniMax's origin base with full surface paths,
+    // Alibaba's compatible-mode prefix, and the multi-root provider origins.
     let cases = [
         (
             "deepseek",
@@ -554,20 +559,38 @@ fn representative_template_path_compositions_stay_exact() {
         (
             "deepseek",
             "https://api.deepseek.com",
+            "/anthropic/v1/messages",
+            "https://api.deepseek.com/anthropic/v1/messages",
+        ),
+        (
+            "deepseek",
+            "https://api.deepseek.com",
             "/models",
             "https://api.deepseek.com/models",
         ),
         (
             "minimax",
-            "https://api.minimax.io/anthropic",
-            "/v1/messages",
+            "https://api.minimax.io",
+            "/v1/chat/completions",
+            "https://api.minimax.io/v1/chat/completions",
+        ),
+        (
+            "minimax",
+            "https://api.minimax.io",
+            "/v1/responses",
+            "https://api.minimax.io/v1/responses",
+        ),
+        (
+            "minimax",
+            "https://api.minimax.io",
+            "/anthropic/v1/messages",
             "https://api.minimax.io/anthropic/v1/messages",
         ),
         (
             "minimax",
-            "https://api.minimax.io/anthropic",
+            "https://api.minimax.io",
             "/v1/models",
-            "https://api.minimax.io/anthropic/v1/models",
+            "https://api.minimax.io/v1/models",
         ),
         (
             "alibaba",
@@ -575,11 +598,279 @@ fn representative_template_path_compositions_stay_exact() {
             "/chat/completions",
             "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
         ),
+        (
+            "meta",
+            "https://api.meta.ai/v1",
+            "/chat/completions",
+            "https://api.meta.ai/v1/chat/completions",
+        ),
+        (
+            "meta",
+            "https://api.meta.ai/v1",
+            "/responses",
+            "https://api.meta.ai/v1/responses",
+        ),
+        (
+            "meta",
+            "https://api.meta.ai/v1",
+            "/messages",
+            "https://api.meta.ai/v1/messages",
+        ),
+        (
+            "meta",
+            "https://api.meta.ai/v1",
+            "/models",
+            "https://api.meta.ai/v1/models",
+        ),
+        (
+            "moonshot",
+            "https://api.moonshot.ai",
+            "/v1/chat/completions",
+            "https://api.moonshot.ai/v1/chat/completions",
+        ),
+        (
+            "moonshot",
+            "https://api.moonshot.ai",
+            "/v1/responses",
+            "https://api.moonshot.ai/v1/responses",
+        ),
+        (
+            "moonshot",
+            "https://api.moonshot.ai",
+            "/anthropic/v1/messages",
+            "https://api.moonshot.ai/anthropic/v1/messages",
+        ),
+        (
+            "moonshot",
+            "https://api.moonshot.ai",
+            "/v1/models",
+            "https://api.moonshot.ai/v1/models",
+        ),
+        (
+            "zai",
+            "https://api.z.ai",
+            "/api/paas/v4/chat/completions",
+            "https://api.z.ai/api/paas/v4/chat/completions",
+        ),
+        (
+            "zai",
+            "https://api.z.ai",
+            "/api/v1/responses",
+            "https://api.z.ai/api/v1/responses",
+        ),
+        (
+            "zai",
+            "https://api.z.ai",
+            "/api/anthropic/v1/messages",
+            "https://api.z.ai/api/anthropic/v1/messages",
+        ),
     ];
     for (id, base, path, expected) in cases {
         let table = bundled_provider_table(id);
         assert_eq!(template_str(&table, "base_url"), base);
         assert_eq!(compose_url(base, path), expected);
+    }
+}
+
+#[test]
+fn bundled_profile_surfaces_and_discovery_compose_exactly() {
+    let cases = [
+        (
+            "minimax",
+            "https://api.minimax.io",
+            WireSurface::OpenaiChatCompletions,
+            "/v1/chat/completions",
+            "https://api.minimax.io/v1/chat/completions",
+        ),
+        (
+            "minimax",
+            "https://api.minimax.io",
+            WireSurface::OpenaiResponses,
+            "/v1/responses",
+            "https://api.minimax.io/v1/responses",
+        ),
+        (
+            "minimax",
+            "https://api.minimax.io",
+            WireSurface::AnthropicMessages,
+            "/anthropic/v1/messages",
+            "https://api.minimax.io/anthropic/v1/messages",
+        ),
+        (
+            "deepseek",
+            "https://api.deepseek.com",
+            WireSurface::OpenaiChatCompletions,
+            "/chat/completions",
+            "https://api.deepseek.com/chat/completions",
+        ),
+        (
+            "deepseek",
+            "https://api.deepseek.com",
+            WireSurface::AnthropicMessages,
+            "/anthropic/v1/messages",
+            "https://api.deepseek.com/anthropic/v1/messages",
+        ),
+        (
+            "meta",
+            "https://api.meta.ai/v1",
+            WireSurface::OpenaiChatCompletions,
+            "/chat/completions",
+            "https://api.meta.ai/v1/chat/completions",
+        ),
+        (
+            "meta",
+            "https://api.meta.ai/v1",
+            WireSurface::OpenaiResponses,
+            "/responses",
+            "https://api.meta.ai/v1/responses",
+        ),
+        (
+            "meta",
+            "https://api.meta.ai/v1",
+            WireSurface::AnthropicMessages,
+            "/messages",
+            "https://api.meta.ai/v1/messages",
+        ),
+        (
+            "moonshot",
+            "https://api.moonshot.ai",
+            WireSurface::OpenaiChatCompletions,
+            "/v1/chat/completions",
+            "https://api.moonshot.ai/v1/chat/completions",
+        ),
+        (
+            "moonshot",
+            "https://api.moonshot.ai",
+            WireSurface::OpenaiResponses,
+            "/v1/responses",
+            "https://api.moonshot.ai/v1/responses",
+        ),
+        (
+            "moonshot",
+            "https://api.moonshot.ai",
+            WireSurface::AnthropicMessages,
+            "/anthropic/v1/messages",
+            "https://api.moonshot.ai/anthropic/v1/messages",
+        ),
+        (
+            "zai",
+            "https://api.z.ai",
+            WireSurface::OpenaiChatCompletions,
+            "/api/paas/v4/chat/completions",
+            "https://api.z.ai/api/paas/v4/chat/completions",
+        ),
+        (
+            "zai",
+            "https://api.z.ai",
+            WireSurface::OpenaiResponses,
+            "/api/v1/responses",
+            "https://api.z.ai/api/v1/responses",
+        ),
+        (
+            "zai",
+            "https://api.z.ai",
+            WireSurface::AnthropicMessages,
+            "/api/anthropic/v1/messages",
+            "https://api.z.ai/api/anthropic/v1/messages",
+        ),
+    ];
+    for (id, base, surface, path, expected) in cases {
+        let profile =
+            provider_profile::bundled_profile(id).unwrap_or_else(|error| panic!("{id}: {error}"));
+        assert_eq!(profile.base_url, base);
+        assert_eq!(profile.surface_path_template(surface), Some(path));
+        let url = profile.surface_url(surface).expect("surface URL");
+        assert_eq!(url, expected);
+        assert!(
+            !url.contains("//v1/v1") && !url.contains("//v1//"),
+            "{id} {surface:?} duplicates a version segment or separator: {url}"
+        );
+    }
+
+    let minimax = provider_profile::bundled_profile("minimax").expect("minimax profile is bundled");
+    assert_eq!(
+        minimax
+            .surface_auth(WireSurface::AnthropicMessages)
+            .map(|auth| auth.mode),
+        Some(ProviderAuthMode::ApiKey)
+    );
+    assert_eq!(
+        minimax
+            .surface_auth(WireSurface::OpenaiChatCompletions)
+            .map(|auth| auth.mode),
+        Some(ProviderAuthMode::Bearer)
+    );
+    let anthropic_headers = &minimax
+        .wire_surfaces
+        .get(&WireSurface::AnthropicMessages)
+        .expect("minimax anthropic surface")
+        .headers;
+    assert!(anthropic_headers.iter().any(|header| {
+        header.name == "anthropic-version" && header.value.as_deref() == Some("2023-06-01")
+    }));
+    for id in ["deepseek", "meta", "moonshot", "zai"] {
+        let profile =
+            provider_profile::bundled_profile(id).unwrap_or_else(|error| panic!("{id}: {error}"));
+        for surface in [
+            WireSurface::OpenaiChatCompletions,
+            WireSurface::OpenaiResponses,
+            WireSurface::AnthropicMessages,
+        ] {
+            if profile.wire_surfaces.contains_key(&surface) {
+                assert_eq!(
+                    profile.surface_auth(surface).map(|auth| auth.mode),
+                    Some(ProviderAuthMode::Bearer),
+                    "{id} {surface:?} uses bearer auth"
+                );
+            }
+        }
+    }
+
+    for (id, base, path, required, expected) in [
+        (
+            "minimax",
+            "https://api.minimax.io",
+            "/v1/models",
+            true,
+            "https://api.minimax.io/v1/models",
+        ),
+        (
+            "deepseek",
+            "https://api.deepseek.com",
+            "/models",
+            true,
+            "https://api.deepseek.com/models",
+        ),
+        (
+            "meta",
+            "https://api.meta.ai/v1",
+            "/models",
+            false,
+            "https://api.meta.ai/v1/models",
+        ),
+        (
+            "moonshot",
+            "https://api.moonshot.ai",
+            "/v1/models",
+            false,
+            "https://api.moonshot.ai/v1/models",
+        ),
+        (
+            "zai",
+            "https://api.z.ai",
+            "/models",
+            false,
+            "https://api.z.ai/models",
+        ),
+    ] {
+        let profile =
+            provider_profile::bundled_profile(id).unwrap_or_else(|error| panic!("{id}: {error}"));
+        let endpoint = profile.resolved_models_endpoint();
+        assert_eq!(profile.base_url, base);
+        assert_eq!(endpoint.method, "GET");
+        assert_eq!(endpoint.path, path);
+        assert_eq!(endpoint.required, required);
+        assert_eq!(compose_url(&profile.base_url, &endpoint.path), expected);
     }
 }
 

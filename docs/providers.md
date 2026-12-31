@@ -6,9 +6,14 @@ EggPool supports multiple upstream AI providers behind a unified API. This docum
 
 | Status | Meaning |
 |--------|---------|
-| `verified` | API-key auth and endpoints confirmed working |
-| `live-verification-required` | Template present but base URL, model listing, or auth needs live testing before production use |
-| `unverified` | Template present but not yet tested against live endpoints |
+| `verified` | Bundled profile with API-key auth and endpoints confirmed working |
+| `experimental` | Bundled profile present and reviewed, but live verification is still required before production use |
+| `unverified` | Bundled profile present but not yet tested against live endpoints |
+
+`live-verification-required` is an example-only marker used by commented
+blocks in `rust/config.example.toml`. It is not a bundled profile status: those
+blocks are not returned by `eggpool connect list` and are not offered by the
+console or member provider pickers.
 
 ## Verified Providers
 
@@ -22,13 +27,12 @@ keys unless noted otherwise.
 | OpenAI | `openai` | `https://api.openai.com/v1` | OpenAI | Bearer | `OPENAI_API_KEY` |
 | Anthropic | `anthropic` | `https://api.anthropic.com/v1` | Anthropic | API Key (`x-api-key`) | `ANTHROPIC_API_KEY` |
 | OpenRouter | `openrouter` | `https://openrouter.ai/api/v1` | OpenAI | Bearer | `OPENROUTER_API_KEY` |
-| DeepSeek | `deepseek` | `https://api.deepseek.com` | OpenAI | Bearer | `DEEPSEEK_API_KEY` |
+| DeepSeek | `deepseek` | `https://api.deepseek.com` | OpenAI + Anthropic | Bearer | `DEEPSEEK_API_KEY` |
 | Together AI | `together` | `https://api.together.ai/v1` | OpenAI | Bearer | `TOGETHER_API_KEY` |
 | Fireworks AI | `fireworks` | `https://api.fireworks.ai/inference/v1` | OpenAI | Bearer | `FIREWORKS_API_KEY` |
 | Groq | `groq` | `https://api.groq.com/openai/v1` | OpenAI | Bearer | `GROQ_API_KEY` |
 | DeepInfra | `deepinfra` | `https://api.deepinfra.com/v1/openai` | OpenAI | Bearer | `DEEPINFRA_TOKEN` |
 | Google Gemini | `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai` | OpenAI | Bearer | `GEMINI_API_KEY` |
-| Google Gemini (native) | `gemini-native` | `https://generativelanguage.googleapis.com/v1beta` | Gemini Interactions + generateContent | `x-goog-api-key` | `GEMINI_NATIVE_API_KEY` |
 | xAI | `xai` | `https://api.x.ai/v1` | OpenAI | Bearer | `XAI_API_KEY` |
 | Mistral | `mistral` | `https://api.mistral.ai/v1` | OpenAI | Bearer | `MISTRAL_API_KEY` |
 | SiliconFlow | `siliconflow` | `https://api.siliconflow.cn/v1` | OpenAI | Bearer | `SILICONFLOW_API_KEY` |
@@ -38,11 +42,12 @@ keys unless noted otherwise.
 | llama.cpp (local) | `llamacpp-local` | `http://localhost:8080/v1` | OpenAI | None | N/A |
 | vLLM (local) | `vllm-local` | `http://localhost:8000/v1` | OpenAI | None | N/A |
 | LocalAI (local) | `localai-local` | `http://localhost:8080/v1` | OpenAI | None | N/A |
-| Custom compatible | `custom-compatible` | operator-configured | operator-configured | None | N/A |
 
 ## Experimental Providers
 
-These providers are present as templates but require live verification before production use. Validate the configuration and refresh the provider catalog with the native CLI:
+These bundled providers are present and reviewed but require live verification
+before production use. Validate the configuration and refresh the provider
+catalog with the native CLI:
 
 ```bash
 set -a; source .env; set +a
@@ -52,8 +57,39 @@ eggpool --config config.toml models refresh
 
 | Provider | ID | Base URL | Protocols | Notes |
 |----------|----|----------|-----------|-------|
-| MiniMax International | `minimax` | `https://api.minimax.io/anthropic` | Anthropic | Anthropic-compatible endpoint for token-plan keys; live model discovery via `/v1/models` |
+| MiniMax International | `minimax` | `https://api.minimax.io` | OpenAI + Anthropic | Origin base with explicit `/v1/...` and `/anthropic/v1/...` surfaces; live model discovery via `/v1/models` |
 | MiniMax China | `minimax-cn` | `https://api.minimaxi.com/v1` | OpenAI | Live verification required before production use |
+| Google Gemini (native) | `gemini-native` | `https://generativelanguage.googleapis.com/v1beta` | Gemini Interactions + generateContent | Native `x-goog-api-key`; verify model access with a live key |
+
+## Unverified Providers
+
+These bundled providers have reviewed connection shapes but have not been
+tested against live endpoints.
+
+| Provider | ID | Base URL | Protocols | Auth | API Key Env |
+|----------|----|----------|-----------|------|-------------|
+| Meta Model API | `meta` | `https://api.meta.ai/v1` | OpenAI + Anthropic | Bearer | `META_API_KEY` |
+| Moonshot AI | `moonshot` | `https://api.moonshot.ai` | OpenAI + Anthropic | Bearer | `MOONSHOT_API_KEY` |
+| Z.ai | `zai` | `https://api.z.ai` | OpenAI + Anthropic | Bearer | `ZAI_API_KEY` |
+| Custom compatible | `custom-compatible` | operator-configured | operator-configured | None | N/A |
+
+## Example-Only Providers (Not Bundled)
+
+These providers appear only as commented blocks in `rust/config.example.toml`.
+They are not bundled profiles: `eggpool connect list` and the console and member
+provider pickers do not offer them until a later roster milestone. Each block
+keeps its example-only verification marker.
+
+| Provider | ID | Base URL | Notes |
+|----------|----|----------|-------|
+| Novita AI | `novita` | `https://api.novita.ai/openai/v1` | Commented example; live verification required |
+| GeneralCompute | `generalcompute` | `https://api.generalcompute.com/v1` | Commented example; live verification required |
+| NeuralWatt | `neuralwatt` | `https://api.neuralwatt.com/v1` | Commented example; live verification required |
+| Ollama (cloud) | `ollama-cloud` | `https://ollama.com/v1` | Commented example; live verification required |
+| Cerebras | `cerebras` | `https://api.cerebras.ai/v1` | Commented example; live verification required |
+| SambaNova Cloud | `sambanova` | `https://api.sambanova.ai/v1` | Commented example; live verification required |
+| Hyperbolic | `hyperbolic` | `https://api.hyperbolic.ai/inference/v1` | Commented example; live verification required |
+| Featherless AI | `featherless` | `https://api.featherless.ai/v1` | Commented example; live verification required |
 
 Providers without a bundled template can still be added via the
 "Custom compatible endpoint" option in `eggpool connect`. A generic base URL
@@ -201,21 +237,28 @@ name = "anthropic-version"
 value = "2023-06-01"
 ```
 
-### MiniMax International (Anthropic-Compatible Token-Plan Endpoint)
+### MiniMax International (OpenAI and Anthropic Surfaces)
 
-Token-plan API keys from `minimax.io` are valid for the MiniMax
-Anthropic Messages-compatible surface, **not** the OpenAI Chat
-Completions-compatible
-`/v1/chat/completions` endpoint. The bundled `minimax` template configures
-the Anthropic-compatible contract by default and uses Anthropic-style
-model discovery (`GET /v1/models`):
+The bundled `minimax` profile uses the MiniMax API origin
+`https://api.minimax.io` and declares three explicit wire surfaces:
+
+- OpenAI Chat Completions at `POST https://api.minimax.io/v1/chat/completions`
+  with `Authorization: Bearer`
+- OpenAI Responses at `POST https://api.minimax.io/v1/responses` with
+  `Authorization: Bearer`
+- Anthropic Messages at
+  `POST https://api.minimax.io/anthropic/v1/messages` with `x-api-key` and
+  `anthropic-version: 2023-06-01`
+
+Live model discovery is `GET https://api.minimax.io/v1/models`. The optional US
+host `api-us.minimax.io` is a regional variant and is not part of this bundled
+default; override `base_url` explicitly if you need it.
 
 ```toml
 [providers.minimax]
 id = "minimax"
-base_url = "https://api.minimax.io/anthropic"
-protocols = ["anthropic"]
-anthropic_path = "/v1/messages"
+base_url = "https://api.minimax.io"
+protocols = ["openai", "anthropic"]
 models_method = "GET"
 models_path = "/v1/models"
 
@@ -224,10 +267,25 @@ name = "default"
 api_key = "sk-your-minimax-key"
 
 [providers.minimax.auth]
+mode = "bearer"
+
+[providers.minimax.wire_surfaces.openai_chat_completions]
+path_template = "/v1/chat/completions"
+priority = 100
+
+[providers.minimax.wire_surfaces.openai_responses]
+path_template = "/v1/responses"
+priority = 90
+
+[providers.minimax.wire_surfaces.anthropic_messages]
+path_template = "/anthropic/v1/messages"
+priority = 100
+
+[providers.minimax.wire_surfaces.anthropic_messages.auth]
 mode = "api_key"
 header = "x-api-key"
 
-[[providers.minimax.headers]]
+[[providers.minimax.wire_surfaces.anthropic_messages.headers]]
 name = "anthropic-version"
 value = "2023-06-01"
 
@@ -237,19 +295,20 @@ path = "/v1/models"
 required = true
 ```
 
-The composed upstream URL is
+The Anthropic Messages composed URL remains
 `https://api.minimax.io/anthropic/v1/messages`, sent with
-`x-api-key: <token-plan-key>` and `anthropic-version: 2023-06-01`.
-Live model discovery fetches the catalog from the MiniMax `/v1/models`
-endpoint using the documented Anthropic-compatible listing. No static
-seeds ship with the international template; the provider already accepts
-the anthropic value produced by the family mapping, and live discovery is
-the source of truth.
+`x-api-key: <token-plan-key>` and `anthropic-version: 2023-06-01`. The OpenAI
+surfaces compose under the same origin and use `Authorization: Bearer`; they do
+not carry the Anthropic version header. Live model discovery fetches the
+catalog from `https://api.minimax.io/v1/models` using the provider's documented
+listing. No static seeds ship with the international template; the provider
+already accepts the anthropic value produced by the family mapping, and live
+discovery is the source of truth.
 
 `minimax-cn` (China console) is intentionally configured as plain
 OpenAI Chat Completions-compatible in the bundled template because the China endpoint
 family and auth shape have not been confirmed against `api.minimaxi.com`.
-Do not assume parity with the international Anthropic-compatible
+Do not assume parity with the international multi-surface
 template without live testing. `minimax-cn` ships with
 `[[providers.minimax-cn.static_models]]` rows pinning `MiniMax-M3`,
 `MiniMax-M2.7`, and `MiniMax-M2.5` to `protocol = "openai"` so the
@@ -260,14 +319,16 @@ through `minimax-cn` on `/v1/chat/completions` (OpenAI), not
 
 ### Endpoint routing by MiniMax provider
 
-| Provider            | Base URL                                | Endpoint                | Auth style   |
-| ------------------- | --------------------------------------- | ----------------------- | ------------ |
-| `minimax`           | `https://api.minimax.io/anthropic`      | `POST /v1/messages`     | `x-api-key`  |
-| `minimax-cn`        | `https://api.minimaxi.com/v1`           | `POST /chat/completions`| `Bearer`     |
+| Provider            | Surface                  | Base URL                            | Endpoint                     | Auth style                   |
+| ------------------- | ------------------------ | ----------------------------------- | ---------------------------- | ---------------------------- |
+| `minimax`           | OpenAI Chat Completions  | `https://api.minimax.io`            | `POST /v1/chat/completions`   | `Bearer`                     |
+| `minimax`           | OpenAI Responses         | `https://api.minimax.io`            | `POST /v1/responses`          | `Bearer`                     |
+| `minimax`           | Anthropic Messages       | `https://api.minimax.io`            | `POST /anthropic/v1/messages` | `x-api-key` + `anthropic-version` |
+| `minimax-cn`        | OpenAI Chat Completions  | `https://api.minimaxi.com/v1`        | `POST /chat/completions`      | `Bearer`                     |
 
 Requests that hit the wrong endpoint receive a `400 ProtocolMismatchError`
 ("Model 'MiniMax-M3' uses the X protocol. Use /v1/..."). Hit the row
-that matches the provider you configured.
+that matches the provider and protocol surface you configured.
 
 ### Local Runtime Providers
 
@@ -515,6 +576,43 @@ eggpool --config config.toml accounts status
 - Model IDs often include provider prefixes and slashes (e.g., `Pro/zai-org/GLM-4.7`).
 - Ensure provider-suffixed exposure does not produce ambiguous IDs.
 
+### DeepSeek
+
+- The bundled profile exposes OpenAI Chat Completions at
+  `https://api.deepseek.com/chat/completions` and Anthropic Messages at
+  `https://api.deepseek.com/anthropic/v1/messages` under the same provider id.
+- Both surfaces use `Authorization: Bearer`; DeepSeek's Messages API accepts
+  Bearer auth and does not require a static `anthropic-version` header.
+- Model discovery remains `GET https://api.deepseek.com/models`.
+
+### Meta Model API
+
+- The bundled `meta` profile uses `https://api.meta.ai/v1` with Chat Completions
+  at `/chat/completions`, Responses at `/responses`, and Messages at `/messages`.
+- All three surfaces use `Authorization: Bearer`.
+- Model discovery uses `GET https://api.meta.ai/v1/models` and is not required
+  (`require_models = false`).
+
+### Moonshot AI
+
+- The bundled `moonshot` profile uses the origin `https://api.moonshot.ai`;
+  Chat Completions is `/v1/chat/completions`, Responses is `/v1/responses`, and
+  Anthropic Messages is `/anthropic/v1/messages`.
+- All three surfaces use `Authorization: Bearer`.
+- Model discovery uses `GET https://api.moonshot.ai/v1/models` and is not
+  required (`require_models = false`).
+
+### Z.ai
+
+- The bundled `zai` profile uses the origin `https://api.z.ai`; the general API
+  surfaces are Chat Completions `/api/paas/v4/chat/completions`, Responses
+  `/api/v1/responses`, and Anthropic Messages `/api/anthropic/v1/messages`.
+- All three surfaces use `Authorization: Bearer`.
+- The GLM Coding Plan `/api/coding/paas/v4` base is a separate plan and key
+  variant and is not this default entry.
+- The reviewed first-party documentation did not publish a model-listing
+  endpoint, so discovery is not required (`require_models = false`).
+
 ### Anthropic Direct
 
 - Model listing may not map cleanly to OpenAI `/models`. Start with `require_models = false`.
@@ -522,21 +620,20 @@ eggpool --config config.toml accounts status
 
 ## Troubleshooting
 
-### MiniMax 401 on `/v1/chat/completions`
+### MiniMax 401 on a protocol surface
 
-A 401 against `https://api.minimax.io/v1/chat/completions` with the
-bundled template's old contract usually means the wrong endpoint family
-or auth header was used. Token-plan keys from `minimax.io` are valid
-for the Anthropic-compatible transport at
-`https://api.minimax.io/anthropic/v1/messages` with `x-api-key` (not
-`Authorization: Bearer`) and the `anthropic-version: 2023-06-01` header.
-Update `base_url` to `https://api.minimax.io/anthropic`, `protocols`
-to `["anthropic"]`, `auth.mode` to `api_key`, `auth.header` to
-`x-api-key`, `anthropic_path` to `/v1/messages`, and add the
-`anthropic-version` static header. MiniMax now supports live model
-discovery via `GET /v1/models`, so the bundled template uses
-`models_endpoint.method = "GET"` by default. Static model seeds are
-only a fallback if live discovery is unavailable.
+A 401 from MiniMax usually means the request used the wrong auth shape for its
+protocol surface. The OpenAI surfaces
+(`https://api.minimax.io/v1/chat/completions` and
+`https://api.minimax.io/v1/responses`) use `Authorization: Bearer`; the
+Anthropic Messages surface
+(`https://api.minimax.io/anthropic/v1/messages`) uses `x-api-key` plus
+`anthropic-version: 2023-06-01`. Use the bundled `minimax` profile with
+`base_url = "https://api.minimax.io"`, `protocols = ["openai", "anthropic"]`,
+and the explicit `wire_surfaces` shown above rather than overriding `base_url`
+to the `/anthropic` subpath. Live model discovery is `GET /v1/models` under the
+origin base; static model seeds are only a fallback if live discovery is
+unavailable.
 
 ## OAuth / Consumer Subscription Exclusion
 
