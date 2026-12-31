@@ -146,7 +146,7 @@ request, and successful client reuse rather than an incidental handshake count.
 
 ## Native dependency boundaries
 
-Direct provider transport uses exact-pinned `eggfetch-core =0.4.1` with
+Direct provider transport uses exact-pinned `eggfetch-core =0.5.0` with
 `native-http1` + `tls-rustls` through the native
 `Client::execute_http_body` API. `native-http1` expands to
 `transport-http1`, `standard-route`, and `advanced-routing`: it supplies the
@@ -173,16 +173,15 @@ alias still enables `high-level-url`, logical retry, redirects, and Basic-auth
 policy. `standard-http1` is also wrong because it omits
 `advanced-routing`, which proxied accounts need for EggPool's custom Eggress
 `Dialer`. The provider profile leaves built-in proxy, HTTP/2/3, compression,
-native roots, JSON, cookies, and multipart features disabled. EggPool does
+native roots, JSON, cookies, and multipart features disabled. The 0.5.0
+upstream defaults, including its PQC profile, are not selected by EggPool. EggPool does
 not configure Eggfetch `Timeout.total`; connect and established read/write
 inactivity remain the separate EggPool-owned timeout layers described below.
 
-`eggpass-auth 0.1.1` accepts the same Eggfetch line: its
-`eggfetch-core ^0.4.0` requirement with `native-http1` and `tls-rustls`
-resolves to the 0.4.1 release EggPool pins, so adopting that OAuth library
-would unify with EggPool's transport version without widening Eggfetch's
-feature profile.
-This solves the dependency/transport obstacle, not the separate account
+`eggpass-auth 0.1.1` requires `eggfetch-core ^0.4.0` with `native-http1`
+and `tls-rustls`; it cannot unify with EggPool's exact 0.5.0 pin. Any future
+OAuth library adoption must qualify a compatible published version and retain
+the explicit transport profile, in addition to resolving the separate account
 credential lifecycle and subscription-seat policy questions.
 
 Upstream confirms `native-http1` + `tls-rustls` as a supported embedding
@@ -341,7 +340,7 @@ queries for `url`, `idna`, `icu_provider`, `icu_normalizer`,
 `icu_properties`, and `dashmap` report no package, so the former Eggfetch
 URL/IDNA/ICU and DashMap closures are absent from the resolved Eggpool graph.
 The candidate still retains direct Hyper/Rustls dependencies for the updater
-and test-support owners documented above. Eggfetch 0.4.1's typed
+and test-support owners documented above. In the current provider transport, Eggfetch's typed
 `TransportFailureKind` owns generic provider connect/TLS/protocol/cancel
 classification; EggPool retains precedence for its proxy, timeout, request,
 and custom-dialer categories.

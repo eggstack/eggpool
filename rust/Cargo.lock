@@ -952,9 +952,9 @@ dependencies = [
 
 [[package]]
 name = "eggfetch-core"
-version = "0.4.1"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ce3da6bdaaeb29fc3f3f951f910429c5d83b5a9396b39da4f56292ec370dbe7"
+checksum = "9b7cbb546e1b770b76e5ee35f84ae502596741d018fecc4cd85efa4a6f5bfe00"
 dependencies = [
  "bytes",
  "futures-core",
