@@ -10,10 +10,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: 2326ca4d715a60f8aaa04d657c6f45ebefa1dc12
-          persist-credentials: false
+      - name: Retrieve immutable public source archive
+        run: |
+          curl --fail --silent --show-error --location https://codeload.github.com/eggstack/eggpool/tar.gz/2326ca4d715a60f8aaa04d657c6f45ebefa1dc12 -o "$RUNNER_TEMP/eggpool.tar.gz"
+          tar -xzf "$RUNNER_TEMP/eggpool.tar.gz" --strip-components=1
+          cp rust/Cargo.lock "$RUNNER_TEMP/eggpool-before.lock"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: "1.89.0"
@@ -28,7 +29,7 @@ jobs:
           p.write_text(s.replace(old,'eggfetch-core = { version = "=0.5.0"'))
           PY
           cargo update --manifest-path rust/Cargo.toml -p eggfetch-core --precise 0.5.0
-          git diff -- rust/Cargo.lock
+          diff -u "$RUNNER_TEMP/eggpool-before.lock" rust/Cargo.lock || test $? -eq 1
           sha256sum rust/Cargo.lock
           cargo metadata --manifest-path rust/Cargo.toml --locked --no-deps --format-version 1 >/dev/null
           cargo tree --manifest-path rust/Cargo.toml --locked -e features -i eggfetch-core
