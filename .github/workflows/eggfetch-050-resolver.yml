@@ -1,0 +1,39 @@
+name: EggPool EggFetch 0.5.0 resolver rehearsal
+on:
+  push:
+    branches: [work/eggfetch-050-resolver-rehearsal]
+    paths: [.github/workflows/eggfetch-050-resolver.yml]
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 2326ca4d715a60f8aaa04d657c6f45ebefa1dc12
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: "1.89.0"
+      - name: Resolve precise registry version
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("rust/Cargo.toml")
+          s=p.read_text()
+          old='eggfetch-core = { version = "=0.4.1"'
+          assert s.count(old)==1
+          p.write_text(s.replace(old,'eggfetch-core = { version = "=0.5.0"'))
+          PY
+          cargo update --manifest-path rust/Cargo.toml -p eggfetch-core --precise 0.5.0
+          git diff -- rust/Cargo.lock
+          sha256sum rust/Cargo.lock
+          cargo metadata --manifest-path rust/Cargo.toml --locked --no-deps --format-version 1 >/dev/null
+          cargo tree --manifest-path rust/Cargo.toml --locked -e features -i eggfetch-core
+          cargo tree --manifest-path rust/Cargo.toml --locked --no-default-features -e features -i eggfetch-core
+      - name: Qualify existing local transport tests
+        run: |
+          cargo check --manifest-path rust/Cargo.toml --locked --workspace --all-targets --no-default-features
+          cargo test --manifest-path rust/Cargo.toml --locked --features test-support --test provider_transport -- --test-threads=1
