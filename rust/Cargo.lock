@@ -15,7 +15,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d122413f284cf2d62fb1b7db97e02edb8cda96d769b16e443a4f6195e35662b0"
 dependencies = [
  "crypto-common 0.1.7",
- "generic-array 0.14.7",
+ "generic-array",
 ]
 
 [[package]]
@@ -398,7 +398,7 @@ version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
 dependencies = [
- "generic-array 0.14.7",
+ "generic-array",
 ]
 
 [[package]]
@@ -456,6 +456,15 @@ checksum = "3264e2574e9ef2b53ce6f536dea83a69ac0bc600b762d1523ff83fe07230ce30"
 dependencies = [
  "byteorder",
  "cipher 0.4.4",
+]
+
+[[package]]
+name = "cast5"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ed80521f830bbce4d3a4857d6f2b91a8339bf0b65711fe189ab6f8d7a2f629e"
+dependencies = [
+ "cipher 0.5.2",
 ]
 
 [[package]]
@@ -687,9 +696,9 @@ checksum = "61803da095bee82a81bb1a452ecc25d3b2f1416d1897eb86430c6159ef717c17"
 
 [[package]]
 name = "crypto-bigint"
-version = "0.7.10"
+version = "0.7.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c035cb64cba03dad2fb921f3e218785e8cf9a41790da5eb3a1400f62fa2be11"
+checksum = "c20ddcb723ddbfd26159cd407e040dcfd3b07b1021a0d9548a8a63d3bdd47ddd"
 dependencies = [
  "cpubits",
  "ctutils",
@@ -708,7 +717,7 @@ version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
 dependencies = [
- "generic-array 0.14.7",
+ "generic-array",
  "rand_core 0.6.4",
  "typenum",
 ]
@@ -809,9 +818,9 @@ dependencies = [
 
 [[package]]
 name = "der"
-version = "0.8.1"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a69dedd701da44b0536442edf09c81a64b0ab97a7a4a5e3d1971f00027cbc63d"
+checksum = "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004"
 dependencies = [
  "const-oid",
  "pem-rfc7468 1.0.0",
@@ -827,7 +836,7 @@ dependencies = [
  "asn1-rs",
  "displaydoc",
  "nom 7.1.3",
- "num-bigint",
+ "num-bigint 0.4.8",
  "num-traits",
  "rusticata-macros",
 ]
@@ -880,6 +889,7 @@ dependencies = [
  "const-oid",
  "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -1094,9 +1104,9 @@ dependencies = [
 
 [[package]]
 name = "eggress-config"
-version = "1.0.12"
+version = "1.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "354e728278d96ae00b6b04ac895e7bda8e342829a8a2ba27e63385156cdb04d7"
+checksum = "84d1362241fa1411d24e264a181f71400a3fa5a9b09a191e50e41e2f0dd9f3ef"
 dependencies = [
  "eggress-core",
  "eggress-routing",
@@ -1109,14 +1119,15 @@ dependencies = [
  "serde",
  "thiserror",
  "toml",
+ "tracing",
  "zeroize",
 ]
 
 [[package]]
 name = "eggress-core"
-version = "1.0.12"
+version = "1.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd9a88a4dd93b0098db01df1bdc1119b84040b12de39d336f5207b9d951ef481"
+checksum = "9108428cf40b38049634b69171b61b8a60b9683dbf0e160e3f9fc3e77f5d91d9"
 dependencies = [
  "bytes",
  "eggress-relay",
@@ -1134,9 +1145,9 @@ dependencies = [
 
 [[package]]
 name = "eggress-outbound"
-version = "1.0.12"
+version = "1.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aaf71c42ec88fd6f83e017a1da7fc8148391581daafa86b70f385c6b7deb1f70"
+checksum = "5d7e2b32742cf6745aac6db001d1abfe79d491c2eefe7d48e3b07cc808239317"
 dependencies = [
  "bytes",
  "eggress-core",
@@ -1163,9 +1174,9 @@ dependencies = [
 
 [[package]]
 name = "eggress-pproxy-compat"
-version = "1.0.12"
+version = "1.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "289153ca540a82abe12643df718b0a07f4bba80415297e561b08116e856a2155"
+checksum = "6d313dfba6dd8b2fcb4ee419b5b39e5bbce5b880d25300054914efbad950b6ed"
 dependencies = [
  "eggress-config",
  "eggress-uri",
@@ -1179,9 +1190,9 @@ dependencies = [
 
 [[package]]
 name = "eggress-protocol-http"
-version = "1.0.12"
+version = "1.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65c705f0ee7c66cf73df7895dafdd3d3874f88e14e7802b5639acdb94ad0ccc3"
+checksum = "e542398c3a7629e6be9698badf2891f6212fcb698ecb6bb40f6f68682ce8bd83"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1197,19 +1208,21 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
 name = "eggress-protocol-shadowsocks"
-version = "1.0.12"
+version = "1.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95d00562f503d040e62c3afec2058c446095d276cce49ad1fddb70aa4b93712a"
+checksum = "8813c84dd9f11f3c913f2ea7fce690048e66cd16baa7f1a021edc08df37c9ff1"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
  "blowfish",
  "bytes",
  "camellia",
+ "cast5",
  "chacha20 0.9.1",
  "chacha20poly1305",
  "des 0.8.1",
@@ -1218,8 +1231,10 @@ dependencies = [
  "flate2",
  "hkdf 0.12.4",
  "hmac 0.12.1",
+ "idea",
  "md-5",
  "rand 0.8.8",
+ "rc2",
  "salsa20",
  "sha1 0.10.7",
  "sha2 0.10.9",
@@ -1231,9 +1246,9 @@ dependencies = [
 
 [[package]]
 name = "eggress-protocol-socks"
-version = "1.0.12"
+version = "1.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae3b2f6f46cbb98cb51ac041e0523da969beb597a4b6bac6b2769b5f7c5b6efe"
+checksum = "6854405b553748f433b34c0fa4a2bdca4e2fa9f6e9997aa2a349bef50c858b2e"
 dependencies = [
  "bytes",
  "eggress-core",
@@ -1245,9 +1260,9 @@ dependencies = [
 
 [[package]]
 name = "eggress-protocol-trojan"
-version = "1.0.12"
+version = "1.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1ffc12e44798b1df17146193d16c6f5efb39790974e22d992413f2b2bf28e5b"
+checksum = "d5a51129cc8d6866e3302bcf3e91502b028cbe14ee1d775b8c3809c2ed0bfd25"
 dependencies = [
  "bytes",
  "eggress-core",
@@ -1263,9 +1278,9 @@ dependencies = [
 
 [[package]]
 name = "eggress-protocol-websocket"
-version = "1.0.12"
+version = "1.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06abf744b2a12743ee076cb6b26c98918aab7efd61269efcea2a6e040369f255"
+checksum = "b66df2b1ad22d52bce47d5364dc27bec432d96dac6c545f2f3bafd577fd4b202"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1281,18 +1296,18 @@ dependencies = [
 
 [[package]]
 name = "eggress-relay"
-version = "1.0.12"
+version = "1.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb9bbfe311ba1bacd7033fa69a7caa524e0c0d807296cb577c39abee09ef6ea0"
+checksum = "6fe43c20a4c0c06fcc7e2e83b7416bde86d46606894371416efe76e33cc0941d"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "eggress-routing"
-version = "1.0.12"
+version = "1.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cad732c4ed31edecbe62aade01fb7340305dfd99eec37a6bbb793f99df6b7561"
+checksum = "abe8cf0504cae9067ed1f3ddbb7b18b28a96445c03bff2600fc1d96d8b8e0c22"
 dependencies = [
  "arc-swap",
  "eggress-core",
@@ -1311,9 +1326,9 @@ dependencies = [
 
 [[package]]
 name = "eggress-server"
-version = "1.0.12"
+version = "1.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bde805457f38338c65f150767d91eef4ca75b64d390d8f41adef376303ca2ea9"
+checksum = "8c10f7ea7f9f681e869288802f00dcfbce62a00ad342a0e7db9d17c008d8752c"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1343,9 +1358,9 @@ dependencies = [
 
 [[package]]
 name = "eggress-transport-ssh"
-version = "1.0.12"
+version = "1.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d88d135ddc3313308d464ba58eddf074535992e552b5c85f9d06a835bd31926"
+checksum = "3462fc1d38423e1d6e151e586881821d6cd36a3a33c5bdecbd62f5d33b8b0cfa"
 dependencies = [
  "eggress-core",
  "russh",
@@ -1356,9 +1371,9 @@ dependencies = [
 
 [[package]]
 name = "eggress-transport-tls"
-version = "1.0.12"
+version = "1.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "096569194c7157d855b645b34c2ecab37d022a5b4b4aa086bafbc76460e1776c"
+checksum = "5829d35c800cf10f1cbae7a5efa757417f8d6634b3a263b547bc82103f83c9d3"
 dependencies = [
  "bytes",
  "eggress-core",
@@ -1373,9 +1388,9 @@ dependencies = [
 
 [[package]]
 name = "eggress-udp"
-version = "1.0.12"
+version = "1.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4d5ce22dee52f09d45314798f1d4560a6b6c3d01dd927162123eb1162b2f16e"
+checksum = "4d45c7a10a714576f9718aac23d96efdea4af5999eb29f760e42d3bac74c895a"
 dependencies = [
  "bytes",
  "eggress-core",
@@ -1394,9 +1409,9 @@ dependencies = [
 
 [[package]]
 name = "eggress-uri"
-version = "1.0.12"
+version = "1.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb741d298c655f7006b9aa27295e4dc7226fbcc137ade7a397ad37574158da98"
+checksum = "2ac772fd01b7fde889736d4111ef870a0ddca145692a0777f807b4d21ec0ee9b"
 dependencies = [
  "serde",
  "thiserror",
@@ -1682,17 +1697,6 @@ checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
 dependencies = [
  "typenum",
  "version_check",
-]
-
-[[package]]
-name = "generic-array"
-version = "1.4.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "337d46834ee672ab3e48caca2cb0c78cc174fb12b3a68d0d88f99a0519a5e36e"
-dependencies = [
- "generic-array 0.14.7",
- "rustversion",
- "typenum",
 ]
 
 [[package]]
@@ -2121,6 +2125,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "idea"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00a418f3a2a1cb2065869bf620a2fab8d8a9d931ce7c06003e1faf0f2e4f0227"
+dependencies = [
+ "cipher 0.5.2",
+]
+
+[[package]]
 name = "idna"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2157,7 +2170,7 @@ version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
- "generic-array 0.14.7",
+ "generic-array",
 ]
 
 [[package]]
@@ -2168,18 +2181,6 @@ checksum = "4250ce6452e92010fdf7268ccc5d14faa80bb12fc741938534c58f16804e03c7"
 dependencies = [
  "block-padding",
  "hybrid-array",
-]
-
-[[package]]
-name = "internal-russh-num-bigint"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae8e22120c32fb4d19ec55fba35015f57095cd95a2e3b732e44457f5915b2ee8"
-dependencies = [
- "num-integer",
- "num-traits",
- "rand 0.10.2",
- "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -2437,6 +2438,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-bigint"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93e7820bc0a80a0238e650327316f929ba18d5be054b647490a3a6a339f3e7c0"
+dependencies = [
+ "num-integer",
+ "num-traits",
+ "rand 0.10.2",
+ "rand_core 0.10.1",
+]
+
+[[package]]
 name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2630,9 +2643,9 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "pkcs1"
-version = "0.8.0-rc.4"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "986d2e952779af96ea048f160fd9194e1751b4faea78bcf3ceb456efe008088e"
+checksum = "6250dd7321adbe93d12b750aee0ced159fd13e77f625edcdf1cb6f83cd99f650"
 dependencies = [
  "der",
  "spki",
@@ -2874,6 +2887,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
+name = "rc2"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ceda21af1ae61033b63175653a1af86cae399d79cd03ca80ba347eb3a6c4a7fe"
+dependencies = [
+ "cipher 0.5.2",
+]
+
+[[package]]
 name = "rcgen"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2953,14 +2975,16 @@ dependencies = [
 
 [[package]]
 name = "rsa"
-version = "0.10.0-rc.18"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30b2aa4ba0d89f73d1e332df05be0eeab8840351c36ca5654341dfdb57bb3caf"
+checksum = "23e77fd77e0dea28b3011fd62d15445b7de7959333b0276d930e03be0f755699"
 dependencies = [
  "const-oid",
  "crypto-bigint",
+ "crypto-common 0.2.2",
  "crypto-primes",
  "digest 0.11.3",
+ "hmac 0.13.0",
  "pkcs1",
  "pkcs8",
  "rand_core 0.10.1",
@@ -3007,9 +3031,9 @@ dependencies = [
 
 [[package]]
 name = "russh"
-version = "0.62.7"
+version = "0.65.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9decb68e4e44e1079700e54f17c8f23806ec53d7e0db73ab1c71d9dabc666812"
+checksum = "569d8c45e20c123af2fc5ecb4803fde0a98572449ba4c24ed97741d7b02fedf7"
 dependencies = [
  "aes 0.9.2",
  "bitflags",
@@ -3031,19 +3055,17 @@ dependencies = [
  "enum_dispatch",
  "flate2",
  "futures",
- "generic-array 1.4.5",
  "getrandom 0.4.3",
  "ghash 0.6.0",
  "hex-literal",
  "hmac 0.13.0",
  "inout 0.2.2",
- "internal-russh-num-bigint",
  "keccak",
  "log",
  "md5",
  "ml-kem",
  "module-lattice",
- "num-bigint",
+ "num-bigint 0.5.1",
  "p256",
  "p384",
  "p521",
@@ -3450,9 +3472,9 @@ dependencies = [
 
 [[package]]
 name = "spki"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d9efca8738c78ee9484207732f728b1ef517bbb1833d6fc0879ca898a522f6f"
+checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
 dependencies = [
  "base64ct",
  "der",
@@ -3511,9 +3533,9 @@ dependencies = [
 
 [[package]]
 name = "ssh-key"
-version = "0.7.0-rc.11"
+version = "0.7.0-rc.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9a32fae177b74a22aa9c5b01bf7e68b33545be32d9e381e248058d2adc15ce3"
+checksum = "0701b552e6bd8f13a6e07bde25307c32d7daad80a79b65832d110c0416e7b638"
 dependencies = [
  "argon2 0.6.0",
  "bcrypt-pbkdf",

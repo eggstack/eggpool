@@ -614,7 +614,7 @@ routes; see [On-prem user access](deep-dive-on-prem-user-access.md).
 Eggfetch (`eggfetch-core` 0.4.1 `native-http1` + `tls-rustls`, provider
 transport),
 Axum/Tower, Clap, Serde/TOML/JSON, SHA-2, `tokio-rusqlite` (bundled/backup),
-Nix, Zip, Tracing, Eggress 1.0.12 (optional SSH capability), plus the path
+Nix, Zip, Tracing, Eggress 1.0.14 (optional SSH capability), plus the path
 crates `eggpool-model-routing`, `eggpool-client-config` (which owns Base64
 for portable `epc1` tokens), `eggpool-provider-profile` (secret-free sans-I/O
 provider metadata plus the canonical bundled profile asset), and the
