@@ -214,6 +214,7 @@ fn model_catalog_status_does_not_use_usage_as_availability() {
         "24h",
         "Nord",
         &[],
+        super::ModelInfoLifecycleView::default(),
         &super::ModelFilters::default(),
         &provider_priorities,
     );
@@ -226,6 +227,7 @@ fn model_catalog_status_does_not_use_usage_as_availability() {
         "24h",
         "Nord",
         &[],
+        super::ModelInfoLifecycleView::default(),
         &super::ModelFilters {
             availability: Some("available".into()),
             ..super::ModelFilters::default()
@@ -260,7 +262,14 @@ fn model_detail_uses_canonical_info_and_escapes_values() {
             "huggingface_metadata": {"downloads": 10, "tags": ["safe", "<tag>"]}
         }
     });
-    let html = super::render_model_detail("model", Some(&info), &[], None);
+    let html = super::render_model_detail(
+        "model",
+        Some(&info),
+        &[],
+        None,
+        false,
+        super::ModelInfoLifecycleView::default(),
+    );
     assert!(html.contains("&lt;script&gt;bad()&lt;/script&gt;"));
     assert!(!html.contains("<script>bad()</script>"));
     assert!(html.contains("32,000"));
@@ -301,10 +310,430 @@ fn model_detail_observations_render_only_compact_metadata() {
         "raw_hash": "DO_NOT_RENDER_HASH"
     })];
     let info = serde_json::json!({"status": "partial", "summary": "summary", "detail": {}});
-    let html = super::render_model_detail("model", Some(&info), &observations, None);
+    let html = super::render_model_detail(
+        "model",
+        Some(&info),
+        &observations,
+        None,
+        false,
+        super::ModelInfoLifecycleView::default(),
+    );
     assert!(html.contains("&lt;catalog&gt;"));
     assert!(!html.contains("DO_NOT_RENDER"));
     assert!(html.contains("Observations"));
+}
+
+#[test]
+fn model_list_empty_store_distinguishes_disabled_not_materialized_and_read_error() {
+    let data = crate::db::DashboardData::default();
+    let filters = super::ModelFilters::default();
+    let priorities = std::collections::BTreeMap::new();
+
+    let disabled = super::ModelInfoLifecycleView {
+        read_error: false,
+        enabled: false,
+        provider_catalog_enabled: true,
+        max_models_per_cycle_positive: true,
+        automatic_work_possible: false,
+        automatic_cadence: false,
+    };
+    let html =
+        super::render_models_page(&data, "24h", "Nord", &[], disabled, &filters, &priorities);
+    assert!(html.contains("Model info is disabled in configuration"));
+    assert!(!html.contains("server logs"));
+    assert!(!html.contains("catalog refresh failures"));
+
+    let enabled = super::ModelInfoLifecycleView::default();
+    let source_disabled = super::ModelInfoLifecycleView {
+        provider_catalog_enabled: false,
+        ..enabled
+    };
+    let html = super::render_models_page(
+        &data,
+        "24h",
+        "Nord",
+        &[],
+        source_disabled,
+        &filters,
+        &priorities,
+    );
+    assert!(html.contains("provider catalog source is disabled"));
+    assert!(!html.contains("server logs"));
+
+    let zero_cap = super::ModelInfoLifecycleView {
+        max_models_per_cycle_positive: false,
+        ..enabled
+    };
+    let html =
+        super::render_models_page(&data, "24h", "Nord", &[], zero_cap, &filters, &priorities);
+    assert!(html.contains("max_models_per_cycle is zero"));
+    assert!(!html.contains("server logs"));
+
+    let html = super::render_models_page(&data, "24h", "Nord", &[], enabled, &filters, &priorities);
+    assert!(html.contains("Model info has not been materialized yet"));
+    assert!(!html.contains("server logs"));
+    assert!(!html.contains("catalog refresh failures"));
+
+    let read_error = super::ModelInfoLifecycleView {
+        read_error: true,
+        ..enabled
+    };
+    let html =
+        super::render_models_page(&data, "24h", "Nord", &[], read_error, &filters, &priorities);
+    assert!(html.contains("Model info could not be read"));
+    assert!(html.contains("server logs"));
+}
+
+#[test]
+fn model_list_pills_use_effective_status_presentation() {
+    let mut data = crate::db::DashboardData::default();
+    data.models.push(crate::db::DashboardModelRow {
+        model_id: "vendor/model".into(),
+        provider_id: "provider".into(),
+        resolution_status: "available".into(),
+        requests: 0,
+        errors: 0,
+        cost_microdollars: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        avg_latency_ms: 0.0,
+        ttft_requests: 0,
+        avg_ttft_ms: 0.0,
+        exact_count: 0,
+        derived_count: 0,
+        partial_count: 0,
+        estimated_count: 0,
+        unknown_count: 0,
+        provider_reported_count: 0,
+        estimated_cost_fraction: 0.0,
+        cache_read_ratio: None,
+        cache_write_ratio: None,
+        reasoning_output_ratio: None,
+        avg_cost_per_request: None,
+        avg_cost_per_1k_tokens: None,
+    });
+    let info = vec![serde_json::json!({
+        "model_id": "vendor/model",
+        "status": "manual_override",
+        "sparse": false,
+        "summary": "operator supplied"
+    })];
+    let html = super::render_models_page(
+        &data,
+        "24h",
+        "Nord",
+        &info,
+        super::ModelInfoLifecycleView::default(),
+        &super::ModelFilters::default(),
+        &std::collections::BTreeMap::new(),
+    );
+    assert!(html.contains("pill-partial"));
+    assert!(html.contains(">manual</span>"));
+    assert!(!html.contains("manual_override"));
+
+    let sparse_info = vec![serde_json::json!({
+        "model_id": "vendor/model",
+        "status": "fresh",
+        "sparse": true,
+        "summary": "sparse model"
+    })];
+    let html = super::render_models_page(
+        &data,
+        "24h",
+        "Nord",
+        &sparse_info,
+        super::ModelInfoLifecycleView::default(),
+        &super::ModelFilters::default(),
+        &std::collections::BTreeMap::new(),
+    );
+    assert!(html.contains("pill-sparse"));
+    assert!(html.contains("fresh (sparse)"));
+    assert!(!html.contains("pill-fresh"));
+}
+
+#[test]
+fn model_detail_known_catalog_model_without_canonical_row_shows_note_and_observations() {
+    let observations = vec![serde_json::json!({
+        "source": "<catalog>",
+        "source_model_id": "known/model",
+        "provider_id": "provider",
+        "observed_at": "2026-01-01T00:00:00Z",
+        "confidence": 0.8
+    })];
+    let lifecycle = super::ModelInfoLifecycleView::default();
+    let html =
+        super::render_model_detail("known/model", None, &observations, None, true, lifecycle);
+    assert!(html.contains("has not been materialized for this model yet"));
+    assert!(html.contains("&lt;catalog&gt;"));
+    assert!(html.contains("Observations"));
+    assert!(!html.contains("Model info not available."));
+
+    let html = super::render_model_detail("unknown/model", None, &[], None, false, lifecycle);
+    assert!(html.contains("Model info not available."));
+    assert!(!html.contains("Operator facts"));
+}
+
+#[test]
+fn model_facts_draft_reads_canonical_detail_and_ignores_non_text_values() {
+    let canonical = serde_json::json!({
+        "detail": {
+            "family": "Family A",
+            "license": "MIT",
+            "display_name": "Name A",
+            "operator_note": "Note A"
+        }
+    });
+    assert_eq!(
+        super::render::ModelFactsDraft::from_canonical(&canonical),
+        super::render::ModelFactsDraft {
+            family: "Family A".to_owned(),
+            license: "MIT".to_owned(),
+            display_name: "Name A".to_owned(),
+            operator_note: "Note A".to_owned(),
+        }
+    );
+    let sparse = serde_json::json!({
+        "detail": {"family": 7, "license": null, "display_name": ["x"]}
+    });
+    assert_eq!(
+        super::render::ModelFactsDraft::from_canonical(&sparse),
+        super::render::ModelFactsDraft::default()
+    );
+    assert_eq!(
+        super::render::ModelFactsDraft::from_canonical(&serde_json::json!({})),
+        super::render::ModelFactsDraft::default()
+    );
+}
+
+#[test]
+fn model_facts_form_copy_states_what_is_public_and_what_blank_and_hiding_mean() {
+    let html = super::render::render_model_facts_form(
+        "model-a",
+        &super::render::ModelFactsDraft::default(),
+        "csrf-token",
+    );
+    for sentence in [
+        "The display name is published on the model's public page only while the model is in the published offering; a routing-policy metadata overlay takes precedence over a stored or configured name.",
+        "Family, license, and operator note are console and CLI metadata, not public fact-sheet keys.",
+        "A blank field leaves its existing value unchanged.",
+        "Benchmark visibility hides every benchmark source for this model while its rows stay stored; choose Published or pass --hidden false on the command line to publish them again.",
+        "A fact this instance does not hold reads as unknown, which is not the same as a zero.",
+        "Publication grants no access.",
+    ] {
+        assert!(html.contains(sentence), "missing copy: {sentence}\n{html}");
+    }
+    assert!(
+        !html.contains("These facts are published on the model's public page"),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"<option value="0">Published</option>"#),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"<option value="1">Hidden</option>"#),
+        "{html}"
+    );
+}
+
+#[test]
+fn model_facts_form_escapes_draft_values_and_identifiers() {
+    let draft = super::render::ModelFactsDraft {
+        family: "Fam <script>".to_owned(),
+        license: "L & L".to_owned(),
+        display_name: "Name \"quoted\"".to_owned(),
+        operator_note: "Note <b>bold</b>".to_owned(),
+    };
+    let html = super::render::render_model_facts_form("model<&>", &draft, "csrf\"<&");
+    for value in [
+        r#"value="Fam &lt;script&gt;""#,
+        r#"value="L &amp; L""#,
+        r#"value="Name &quot;quoted&quot;""#,
+        r#"value="Note &lt;b&gt;bold&lt;/b&gt;""#,
+        r#"name="model_id" value="model&lt;&amp;&gt;""#,
+        r#"name="csrf" value="csrf&quot;&lt;&amp;""#,
+    ] {
+        assert!(
+            html.contains(value),
+            "missing escaped value {value}: {html}"
+        );
+    }
+    assert!(!html.contains("<script>"), "{html}");
+    assert!(!html.contains("<b>bold</b>"), "{html}");
+}
+
+#[test]
+fn model_detail_known_catalog_model_without_canonical_row_offers_prefilled_form() {
+    let observations = vec![serde_json::json!({
+        "source": "<catalog>",
+        "source_model_id": "known/model",
+        "provider_id": "provider",
+        "observed_at": "2026-01-01T00:00:00Z",
+        "confidence": 0.8
+    })];
+    let draft = super::render::ModelFactsDraft {
+        family: "Stored family".to_owned(),
+        license: String::new(),
+        display_name: "Stored display".to_owned(),
+        operator_note: "Stored note".to_owned(),
+    };
+    let html = super::render::render_model_detail(
+        "known/model",
+        None,
+        &observations,
+        Some(("csrf-token", &draft)),
+        true,
+        super::ModelInfoLifecycleView::default(),
+    );
+    assert!(
+        html.contains("has not been materialized for this model yet"),
+        "{html}"
+    );
+    assert!(html.contains("Observations"), "{html}");
+    assert!(html.contains("Operator facts"), "{html}");
+    assert!(
+        html.contains(r#"name="family" maxlength="128" value="Stored family""#),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"name="display_name" maxlength="128" value="Stored display""#),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"name="operator_note" maxlength="256" value="Stored note""#),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"name="license" maxlength="128" value="""#),
+        "{html}"
+    );
+}
+
+#[test]
+fn model_detail_read_error_and_disabled_states_are_truthful() {
+    let read_error = super::ModelInfoLifecycleView {
+        read_error: true,
+        ..Default::default()
+    };
+    let html = super::render_model_detail("known/model", None, &[], None, true, read_error);
+    assert!(html.contains("Model info could not be read"));
+    assert!(html.contains("server logs"));
+    assert!(!html.contains("Model info not available."));
+
+    let disabled = super::ModelInfoLifecycleView {
+        enabled: false,
+        ..Default::default()
+    };
+    let html = super::render_model_detail("known/model", None, &[], None, true, disabled);
+    assert!(html.contains("Automatic model info is disabled in configuration"));
+}
+
+#[test]
+fn model_detail_next_refresh_card_reports_cadence_truthfully() {
+    let info = serde_json::json!({
+        "status": "fresh",
+        "summary": "ok",
+        "detail": {},
+        "last_seen_at": "2026-09-01T00:00:00Z",
+        "last_refreshed_at": "2026-09-01T00:00:00Z",
+        "next_refresh_at": "2030-01-01T00:00:00Z"
+    });
+    let scheduled = super::ModelInfoLifecycleView {
+        read_error: false,
+        enabled: true,
+        provider_catalog_enabled: true,
+        max_models_per_cycle_positive: true,
+        automatic_work_possible: true,
+        automatic_cadence: true,
+    };
+    let html = super::render_model_detail("model", Some(&info), &[], None, false, scheduled);
+    assert!(html.contains("<p class=\"sub\">Scheduled</p>"));
+
+    let disabled = super::ModelInfoLifecycleView {
+        enabled: false,
+        ..scheduled
+    };
+    let html = super::render_model_detail("model", Some(&info), &[], None, false, disabled);
+    assert!(html.contains(">Not scheduled</p>"));
+    assert!(html.contains("<p class=\"sub\">Model info disabled</p>"));
+    assert!(!html.contains("<p class=\"sub\">Scheduled</p>"));
+
+    let policy_only = super::ModelInfoLifecycleView {
+        automatic_cadence: false,
+        ..scheduled
+    };
+    let html = super::render_model_detail("model", Some(&info), &[], None, false, policy_only);
+    assert!(html.contains(">Not scheduled</p>"));
+    assert!(html.contains("Due 2030-01-01T00:00:00Z (TTL policy)"));
+    assert!(!html.contains("<p class=\"sub\">Scheduled</p>"));
+
+    let no_due_info = serde_json::json!({
+        "status": "fresh",
+        "summary": "ok",
+        "detail": {}
+    });
+    let html = super::render_model_detail("model", Some(&no_due_info), &[], None, false, scheduled);
+    assert!(html.contains(">Not scheduled</p>"));
+    assert!(html.contains("<p class=\"sub\">No due time</p>"));
+}
+
+#[test]
+fn model_detail_status_presentations_are_truthful_for_stale_manual_and_sparse() {
+    let base = |status: &str, sparse: bool| {
+        serde_json::json!({
+            "status": status,
+            "summary": "summary",
+            "sparse": sparse,
+            "detail": {}
+        })
+    };
+    let lifecycle = super::ModelInfoLifecycleView::default();
+
+    let html = super::render_model_detail(
+        "model",
+        Some(&base("stale", false)),
+        &[],
+        None,
+        false,
+        lifecycle,
+    );
+    assert!(html.contains("pill-stale"));
+    assert!(html.contains(">stale</span>"));
+
+    let html = super::render_model_detail(
+        "model",
+        Some(&base("manual_override", false)),
+        &[],
+        None,
+        false,
+        lifecycle,
+    );
+    assert!(html.contains("pill-partial"));
+    assert!(html.contains(">manual</span>"));
+    assert!(!html.contains("manual_override"));
+
+    let html = super::render_model_detail(
+        "model",
+        Some(&base("fresh", true)),
+        &[],
+        None,
+        false,
+        lifecycle,
+    );
+    assert!(html.contains("pill-sparse"));
+    assert!(html.contains("fresh (sparse)"));
+    assert!(!html.contains("pill-fresh"));
+
+    let html = super::render_model_detail(
+        "model",
+        Some(&base("sparse_new", true)),
+        &[],
+        None,
+        false,
+        lifecycle,
+    );
+    assert!(html.contains("pill-sparse"));
+    assert!(html.contains(">sparse</span>"));
 }
 
 /// The overview page and the summary JSON reported the cache read ratio over
@@ -2616,7 +3045,7 @@ fn admin_handlers_do_not_await_per_user_or_per_plan_reads() {
 fn the_model_facts_form_clears_all_benchmarks_without_duplicating_benchmark_name() {
     let html = super::render::render_model_facts_form(
         "model-a",
-        &serde_json::json!({"detail": {}}),
+        &super::render::ModelFactsDraft::default(),
         "csrf",
     );
     assert!(

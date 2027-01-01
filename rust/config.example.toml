@@ -491,23 +491,38 @@ ttl_seconds = 86400
 # max_entries = 4096  # bound the in-memory catalog cache; oldest entries evict first
 
 # ─── Model Information ────────────────────────────────────────────────
-# The model_info subsystem stores catalog facts and operator-supplied model
-# facts. This build has no fetcher for the external OpenRouter, Artificial
-# Analysis, or Hugging Face model-info sources; an enabled source publishes
-# nothing from it. No external model-info enrichment runs at startup or later.
+# The model_info store holds canonical model facts materialized from the
+# local provider catalog plus operator-supplied model facts. This build has
+# no fetcher for the external OpenRouter, Artificial Analysis, or Hugging
+# Face model-info sources; an enabled source publishes nothing from it.
+#
+# Automatic work stays local and bounded: after a successful startup catalog
+# refresh (when both [models].startup_refresh and model_info.startup_refresh
+# are true) and after each successful catalog-refresh task tick (cadence set
+# by [models].refresh_interval_s; 0 disables recurring ticks), missing or due
+# rows up to max_models_per_cycle are materialized and configured aliases are
+# seeded. Setting enabled = false disables automatic model-info work and
+# alias seeding; the provider catalog still follows [models]. A failed pass
+# never blocks startup, catalog refresh, routing, or requests.
+#
 # [model_info]
-# enabled = true                   # metadata sidecar (default: true)
-# startup_refresh = true           # retained compatibility setting; no external fetcher exists
-# include_in_models_endpoint = true  # compact fields in /v1/models (default: true)
-# known_ttl_s = 86400               # refresh TTL and observation retention window (seconds) for known/fresh rows
-# partial_ttl_s = 259200           # TTL for partially-known models (3 days)
+# enabled = true                    # automatic local materialization and alias seeding (default: true)
+# startup_refresh = true            # one bounded local pass after the startup catalog refresh (default: true)
+# known_ttl_s = 86400               # refresh TTL for fresh rows and observation retention window (seconds)
+# partial_ttl_s = 43200             # TTL for partially-known rows (12 hours)
 # sparse_new_initial_ttl_s = 3600   # first sparse-row retry (1 hour)
 # sparse_new_later_ttl_s = 21600    # later sparse-row retry (6 hours)
-# sparse_new_accelerated_days = 7   # sparse acceleration window
+# sparse_new_accelerated_days = 7   # sparse acceleration window (days)
 # conflict_ttl_s = 7200             # retry TTL for conflicting rows
-# max_models_per_cycle = 50         # bound per startup/catalog tick
-# Provider-catalog details refresh only as part of the existing catalog path.
-# The external-source TTL and priority settings below do not cause a fetch.
+# max_models_per_cycle = 50         # bound per startup or catalog-refresh pass
+# Effective TTLs are never below provider_catalog.ttl_seconds (default 300).
+# The retired keys model_info.refresh_interval_s,
+# model_info.include_in_models_endpoint, and
+# model_info.store_raw_observations are still accepted and ignored for 0.9.0
+# and stop being accepted in 0.9.1.
+#
+# External sources remain parseable and inert: their TTL and priority
+# settings do not cause a fetch.
 #
 # [model_info.sources.openrouter]
 # enabled = true                   # default is enabled, but this build has no fetcher
@@ -526,7 +541,9 @@ ttl_seconds = 86400
 #
 # ─── Manual Overrides ─────────────────────────────────────────────────
 # Override canonical fields for specific models. Overrides take
-# precedence over all source-provided values.
+# precedence over all source-provided values. A public display_name here
+# applies only while the model is in the published offering and yields to
+# a routing-policy metadata overlay; blank values are ignored.
 # [model_info.overrides."model-id"]
 # display_name = "Custom Display Name"
 # summary = "A custom summary for this model"
@@ -554,10 +571,11 @@ enabled = false
 
 [model_info]
 enabled = true
-# For a gateway in front of local models, copy rust/config.local.example.toml
-# and run `eggpool check-config --local`. That profile turns external
-# model-info, pricing, and update sources off. This example keeps the
-# default OpenRouter model-info source.
+# Local provider-catalog materialization runs by default. For a gateway in
+# front of local models, copy rust/config.local.example.toml and run
+# `eggpool check-config --local`. That profile turns external model-info,
+# pricing, and update sources off. External model-info sources remain
+# pasteable but inert in this build.
 
 [update_checker]
 enabled = false

@@ -25,6 +25,7 @@ AUTH = SERVER / "auth.rs"
 ADMIN = SERVER / "dashboard" / "admin.rs"
 LAYOUT = SERVER / "dashboard" / "render" / "layout.rs"
 BRANDING = RUST_SRC / "public_site.rs"
+PUBLIC_SURFACE = SERVER / "public_site.rs"
 THEME = RUST_SRC / "theme.rs"
 DASHBOARD_CSS = ROOT / "rust" / "assets" / "dashboard" / "static" / "dashboard.css"
 
@@ -256,3 +257,76 @@ def test_the_admin_account_page_renders_inside_the_console_shell() -> None:
     assert "confirm_password" not in form, (
         "the account form must not add a confirmation field"
     )
+
+
+def test_the_member_model_list_uses_the_shared_published_entry_projection() -> None:
+    """Member and console model lists share entries from bounded publication."""
+    surface = MEMBER_SURFACE.read_text(encoding="utf-8")
+    assert "pub(in crate::server) struct ModelEntry" in surface
+    assert "pub(in crate::server) fn model_entries(" in surface
+    assert "pub(in crate::server) fn model_entry_html(" in surface
+    assert "fn models_body(entries: &[ModelEntry]" in surface
+    models = surface.split("pub(in crate::server) fn models_body(", 1)[1].split(
+        "/// The member's overview.", 1
+    )[0]
+    assert 'class="site-list"' in models
+    assert "No models are available to your account right now." in models
+    assert "model_entry_html(entry)" in models
+    renderer = surface.split("pub(in crate::server) fn model_entry_html(", 1)[1].split(
+        "\n}\n", 1
+    )[0]
+    assert '<a href="{path}">' in renderer
+    assert "<code>{identifier}</code>" in renderer
+    assert "entry.path" in renderer
+    assert "html_escape" in renderer
+    assert "class=" not in renderer and "style=" not in renderer
+    assert "<script" not in renderer
+
+    public_surface = PUBLIC_SURFACE.read_text(encoding="utf-8")
+    assert "pub(in crate::server) struct PublishedMemberModel" in public_surface
+    assert "pub(in crate::server) async fn published_member_models(" in public_surface
+    helper = public_surface.split(
+        "pub(in crate::server) async fn published_member_models(", 1
+    )[1].split("\n}\n", 1)[0]
+    assert "crate::db::domains::public_read_models::published_page_inputs(" in helper
+    assert "PublishedRead::Directory" in helper
+    assert "is_operator_public()" in helper
+    assert "model_page_path(" in helper
+    assert "state.runtime.acquire" not in helper
+    assert "read_benchmark" not in helper
+    assert "PublishedRead::Model" not in helper
+    assert "PublishedRead::Comparison" not in helper
+    path_builder = public_surface.split("fn model_page_path(", 1)[1].split("\n}\n", 1)[
+        0
+    ]
+    assert "percent_encode(model_id)" in path_builder, (
+        "the published model path reuses the shared percent encoder"
+    )
+
+
+def test_both_member_and_console_branches_use_the_shared_model_entries() -> None:
+    """The two model-list branches cannot diverge in label or link eligibility."""
+    admin = ADMIN.read_text(encoding="utf-8")
+    page = admin.split("pub(in crate::server) async fn my_models_page(", 1)[1].split(
+        "pub(in crate::server) async fn create_user(", 1
+    )[0]
+    assert "published_member_models(" in page
+    assert "model_entries(" in page
+    assert "models_body(&entries, explanation)" in page
+    assert "model_entry_html(entry)" in page
+    assert "<li><code>{}</code></li>" not in page, (
+        "the console branch must not render its own identifier-only list"
+    )
+    for explanation in (
+        (
+            "No models are currently available on this instance; "
+            "contact the admin about provider setup."
+        ),
+        "You have no member model profile; ask an admin to assign a profile.",
+        (
+            "Your profile currently permits no available models; "
+            "ask an admin to review the profile."
+        ),
+        "This list is filtered by your current model policy.",
+    ):
+        assert explanation in page, f"the model-list explanation stays: {explanation}"

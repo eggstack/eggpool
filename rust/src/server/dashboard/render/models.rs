@@ -1,10 +1,70 @@
 use super::*;
 
+fn model_info_status_display(status: &str) -> &str {
+    match status {
+        "sparse_new" => "sparse",
+        "conflicting" => "conflict",
+        "source_unavailable" => "source-unavailable",
+        "manual_override" => "manual",
+        other => other,
+    }
+}
+
+fn model_info_status_pill_class(status: &str, sparse: bool) -> &'static str {
+    if sparse && !matches!(status, "sparse" | "sparse_new") {
+        return "pill-sparse";
+    }
+    match status {
+        "fresh" => "pill-fresh",
+        "partial" | "manual_override" | "manual" => "pill-partial",
+        "sparse_new" | "sparse" => "pill-sparse",
+        "stale" | "withdrawn" => "pill-stale",
+        "conflicting" | "conflict" => "pill-conflict",
+        "unmatched" => "pill-unmatched",
+        "source_unavailable" | "source-unavailable" => "pill-source-unavailable",
+        _ => "pill-unknown",
+    }
+}
+
+fn model_info_list_warning(lifecycle: ModelInfoLifecycleView) -> &'static str {
+    if lifecycle.read_error {
+        "<p class=\"empty\" role=\"status\">Model info could not be read. Check the server logs for errors.</p>"
+    } else if !lifecycle.enabled {
+        "<p class=\"empty\" role=\"status\">Model info is disabled in configuration. Enable [model_info] to materialize local metadata.</p>"
+    } else if !lifecycle.provider_catalog_enabled {
+        "<p class=\"empty\" role=\"status\">Model info has no enabled local source. The provider catalog source is disabled.</p>"
+    } else if !lifecycle.max_models_per_cycle_positive {
+        "<p class=\"empty\" role=\"status\">Model info automatic materialization is disabled because max_models_per_cycle is zero.</p>"
+    } else {
+        "<p class=\"empty\" role=\"status\">Model info has not been materialized yet. No local provider-catalog rows are stored; automatic materialization will populate them when a refresh pass runs.</p>"
+    }
+}
+
+fn model_info_missing_detail_message(
+    catalog_model_known: bool,
+    lifecycle: ModelInfoLifecycleView,
+) -> &'static str {
+    if lifecycle.read_error {
+        "<p class=\"empty\" role=\"status\">Model info could not be read. Check the server logs for errors.</p>"
+    } else if !catalog_model_known {
+        "<p class=\"empty\">Model info not available.</p>"
+    } else if !lifecycle.enabled {
+        "<p class=\"empty\" role=\"status\">Model info has not been materialized for this model yet. Automatic model info is disabled in configuration.</p>"
+    } else if !lifecycle.provider_catalog_enabled {
+        "<p class=\"empty\" role=\"status\">Model info has not been materialized for this model yet. The local provider catalog source is disabled.</p>"
+    } else if !lifecycle.max_models_per_cycle_positive {
+        "<p class=\"empty\" role=\"status\">Model info has not been materialized for this model yet. Automatic materialization is disabled because max_models_per_cycle is zero.</p>"
+    } else {
+        "<p class=\"empty\" role=\"status\">Model info has not been materialized for this model yet. Local provider-catalog metadata will appear after a refresh pass.</p>"
+    }
+}
+
 pub(in crate::server::dashboard) fn render_models_page(
     data: &db::DashboardData,
     period: &str,
     theme: &str,
     model_info: &[Value],
+    lifecycle: ModelInfoLifecycleView,
     filters: &ModelFilters,
     provider_priorities: &std::collections::BTreeMap<String, u32>,
 ) -> String {
@@ -98,7 +158,7 @@ pub(in crate::server::dashboard) fn render_models_page(
         })
         .collect::<Vec<_>>();
     let model_info_warning = if model_info.is_empty() {
-        "<p class=\"empty\" role=\"status\">Model catalog metadata is unavailable. Check the server logs for catalog refresh failures.</p>"
+        model_info_list_warning(lifecycle)
     } else {
         ""
     };
@@ -151,8 +211,25 @@ pub(in crate::server::dashboard) fn render_models_page(
                 },
                 |info| {
                     let status = info["status"].as_str().unwrap_or("unknown");
+                    let sparse = info["sparse"].as_bool().unwrap_or(false);
+                    let status_label = model_info_status_display(status);
+                    let label = if sparse && !matches!(status, "sparse" | "sparse_new") {
+                        format!("{status_label} (sparse)")
+                    } else {
+                        status_label.to_owned()
+                    };
                     let summary = info["summary"].as_str().unwrap_or("");
-                    format!("<span class=\"pill pill-{}\" data-tooltip=\"{}\">{}</span>", html_escape(status), html_escape(summary), html_escape(status))
+                    let tooltip = if summary.trim().is_empty() {
+                        label.as_str()
+                    } else {
+                        summary
+                    };
+                    format!(
+                        "<span class=\"pill {}\" data-tooltip=\"{}\">{}</span>",
+                        model_info_status_pill_class(status, sparse),
+                        html_escape(tooltip),
+                        html_escape(&label)
+                    )
                 },
             );
             let (availability, availability_class) = match row.resolution_status.as_str() {
@@ -243,22 +320,60 @@ pub(in crate::server::dashboard) fn render_models_page(
     )
 }
 
+/// The operator facts a console form prefills from.
+///
+/// A canonical row supplies the values when one exists; an existing catalog
+/// model without a canonical row prefills only from the stored override row.
+/// Catalog data never becomes an operator value here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::server::dashboard) struct ModelFactsDraft {
+    pub family: String,
+    pub license: String,
+    pub display_name: String,
+    pub operator_note: String,
+}
+
+impl ModelFactsDraft {
+    /// The draft a canonical detail object carries.
+    pub(in crate::server::dashboard) fn from_canonical(info: &Value) -> Self {
+        let detail = info.get("detail").unwrap_or(&Value::Null);
+        let text = |key: &str| {
+            detail
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        Self {
+            family: text("family"),
+            license: text("license"),
+            display_name: text("display_name"),
+            operator_note: text("operator_note"),
+        }
+    }
+}
+
 pub(in crate::server::dashboard) fn render_model_detail(
     model_id: &str,
     model_info: Option<&Value>,
     observations: &[Value],
-    facts_form: Option<&str>,
+    facts_form: Option<(&str, &ModelFactsDraft)>,
+    catalog_model_known: bool,
+    lifecycle: ModelInfoLifecycleView,
 ) -> String {
     let Some(info) = model_info else {
-        return format!(
-            "<h2>Model: {}</h2><p class=\"empty\">Model info not available.</p>",
-            html_escape(model_id)
-        );
+        let message = model_info_missing_detail_message(catalog_model_known, lifecycle);
+        let mut body = format!("<h2>Model: {}</h2>{message}", html_escape(model_id));
+        body.push_str(&render_model_observations(observations));
+        if catalog_model_known && let Some((csrf, draft)) = facts_form {
+            body.push_str(&render_model_facts_form(model_id, draft, csrf));
+        }
+        return body;
     };
-    let mut body = render_model_info_detail(model_id, info);
+    let mut body = render_model_info_detail(model_id, info, lifecycle);
     body.push_str(&render_model_observations(observations));
-    if let Some(csrf) = facts_form {
-        body.push_str(&render_model_facts_form(model_id, info, csrf));
+    if let Some((csrf, draft)) = facts_form {
+        body.push_str(&render_model_facts_form(model_id, draft, csrf));
     }
     body
 }
@@ -271,23 +386,15 @@ pub(in crate::server::dashboard) fn render_model_detail(
 /// that produced it and the moment it was observed, or it is not published.
 pub(in crate::server::dashboard) fn render_model_facts_form(
     model_id: &str,
-    info: &Value,
+    draft: &ModelFactsDraft,
     csrf: &str,
 ) -> String {
-    let detail = info.get("detail").unwrap_or(&Value::Null);
-    let text = |key: &str| {
-        detail
-            .get(key)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let family = text("family");
-    let license = text("license");
-    let display_name = text("display_name");
-    let operator_note = text("operator_note");
+    let family = draft.family.clone();
+    let license = draft.license.clone();
+    let display_name = draft.display_name.clone();
+    let operator_note = draft.operator_note.clone();
     format!(
-        r#"<section class="panel"><h2>Operator facts</h2><p>These facts are published on the model's public page. A fact this instance does not hold reads as unknown, which is not the same as a zero. Publication grants no access.</p><form method="post" action="/admin/models/facts"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="action" value="facts"><input type="hidden" name="model_id" value="{model_id}"><label>Family <input name="family" maxlength="128" value="{family}"></label><label>License <input name="license" maxlength="128" value="{license}"></label><label>Display name <input name="display_name" maxlength="128" value="{display_name}"></label><label>Operator note <input name="operator_note" maxlength="256" value="{operator_note}"></label><label>Benchmark visibility <select name="hidden"><option value="">Unchanged</option><option value="1">Hidden</option><option value="0">Published</option></select></label><p><button type="submit">Save facts</button></p></form><form method="post" action="/admin/models/facts"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="action" value="benchmark"><input type="hidden" name="model_id" value="{model_id}"><label>Benchmark name <input name="benchmark_name" maxlength="128"></label><label>Benchmark score <input name="benchmark_score"></label><label>Benchmark source <input name="benchmark_source" maxlength="128" placeholder="the party that produced the score"></label><label>Observed at <input name="benchmark_observed_at" maxlength="40" placeholder="2026-12-01T00:00:00Z"></label><p><button type="submit">Add or replace benchmark</button></p></form><form method="post" action="/admin/models/facts"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="action" value="clear-benchmark"><input type="hidden" name="model_id" value="{model_id}"><label>Benchmark name <input name="benchmark_name" maxlength="128"></label><label>Benchmark source <input name="benchmark_source" maxlength="128"></label><p><button type="submit">Clear the named benchmark</button> <button type="submit" name="clear_all" value="1">Clear every benchmark</button></p></form></section>"#,
+        r#"<section class="panel"><h2>Operator facts</h2><p>The display name is published on the model's public page only while the model is in the published offering; a routing-policy metadata overlay takes precedence over a stored or configured name. Family, license, and operator note are console and CLI metadata, not public fact-sheet keys. A blank field leaves its existing value unchanged. Benchmark visibility hides every benchmark source for this model while its rows stay stored; choose Published or pass --hidden false on the command line to publish them again. A fact this instance does not hold reads as unknown, which is not the same as a zero. Publication grants no access.</p><form method="post" action="/admin/models/facts"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="action" value="facts"><input type="hidden" name="model_id" value="{model_id}"><label>Family <input name="family" maxlength="128" value="{family}"></label><label>License <input name="license" maxlength="128" value="{license}"></label><label>Display name <input name="display_name" maxlength="128" value="{display_name}"></label><label>Operator note <input name="operator_note" maxlength="256" value="{operator_note}"></label><label>Benchmark visibility <select name="hidden"><option value="">Unchanged</option><option value="1">Hidden</option><option value="0">Published</option></select></label><p><button type="submit">Save facts</button></p></form><form method="post" action="/admin/models/facts"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="action" value="benchmark"><input type="hidden" name="model_id" value="{model_id}"><label>Benchmark name <input name="benchmark_name" maxlength="128"></label><label>Benchmark score <input name="benchmark_score"></label><label>Benchmark source <input name="benchmark_source" maxlength="128" placeholder="the party that produced the score"></label><label>Observed at <input name="benchmark_observed_at" maxlength="40" placeholder="2026-12-01T00:00:00Z"></label><p><button type="submit">Add or replace benchmark</button></p></form><form method="post" action="/admin/models/facts"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="action" value="clear-benchmark"><input type="hidden" name="model_id" value="{model_id}"><label>Benchmark name <input name="benchmark_name" maxlength="128"></label><label>Benchmark source <input name="benchmark_source" maxlength="128"></label><p><button type="submit">Clear the named benchmark</button> <button type="submit" name="clear_all" value="1">Clear every benchmark</button></p></form></section>"#,
         csrf = html_escape(csrf),
         model_id = html_escape(model_id),
         family = html_escape(&family),
@@ -300,6 +407,7 @@ pub(in crate::server::dashboard) fn render_model_facts_form(
 pub(in crate::server::dashboard) fn render_model_info_detail(
     model_id: &str,
     info: &Value,
+    lifecycle: ModelInfoLifecycleView,
 ) -> String {
     let detail = info.get("detail").unwrap_or(&Value::Null);
     let provenance = info.get("provenance").unwrap_or(&Value::Null);
@@ -307,30 +415,8 @@ pub(in crate::server::dashboard) fn render_model_info_detail(
     let status = info["status"].as_str().unwrap_or("unknown");
     let sparse = info["sparse"].as_bool().unwrap_or(false);
     let summary = info["summary"].as_str().unwrap_or("");
-    let status_display = match status {
-        "sparse_new" => "sparse",
-        "conflicting" => "conflict",
-        "source_unavailable" => "source-unavailable",
-        "manual_override" => "manual",
-        other => other,
-    };
-    let mut status_pill_class = match status {
-        "fresh" => "pill-fresh",
-        "partial" | "manual_override" | "manual" => "pill-partial",
-        "sparse_new" | "sparse" => "pill-sparse",
-        "stale" | "withdrawn" => "pill-stale",
-        "conflicting" | "conflict" => "pill-conflict",
-        "unmatched" => "pill-unmatched",
-        "source_unavailable" | "source-unavailable" => "pill-source-unavailable",
-        _ => "pill-unknown",
-    };
-    // A sparse model with a non-sparse status still renders the "fresh" pill
-    // even though the label reads "fresh (sparse)". This used to be an
-    // identity `match` that assigned `status_pill_class` to itself, so the
-    // sparse styling never applied.
-    if sparse && !matches!(status, "sparse" | "sparse_new") {
-        status_pill_class = "pill-sparse";
-    }
+    let status_display = model_info_status_display(status);
+    let status_pill_class = model_info_status_pill_class(status, sparse);
     let benchmarks = detail.get("benchmarks").and_then(Value::as_array);
     let benchmark_brief = benchmarks.map_or_else(String::new, |rows| {
         rows.iter()
@@ -388,10 +474,10 @@ pub(in crate::server::dashboard) fn render_model_info_detail(
         .unwrap_or(model_id);
     let first_seen = model_info_age(info["last_seen_at"].as_str(), false);
     let last_refreshed = model_info_age(info["last_refreshed_at"].as_str(), false);
-    let next_refresh = model_info_age(info["next_refresh_at"].as_str(), true);
+    let next_refresh_card = render_model_info_next_refresh_card(info, lifecycle);
     let sparse_sub = if sparse { Some("Sparse") } else { None };
     let cards = format!(
-        "<section class=\"cards\">{}{}{}{}</section>",
+        "<section class=\"cards\">{}{}{}{next_refresh_card}</section>",
         model_info_metric_card(
             "Status",
             status_label.as_str(),
@@ -409,12 +495,6 @@ pub(in crate::server::dashboard) fn render_model_info_detail(
             last_refreshed.as_str(),
             Some("Refresh time"),
             "When model-info metadata was last refreshed"
-        ),
-        model_info_metric_card(
-            "Next refresh",
-            next_refresh.as_str(),
-            Some("Scheduled"),
-            "When the next scheduled refresh will occur"
         ),
     );
     let summary_html = if summary.trim().is_empty() {
@@ -513,6 +593,51 @@ pub(in crate::server::dashboard) fn render_model_info_detail(
         html_escape(display_name),
         html_escape(model_id)
     )
+}
+
+fn render_model_info_next_refresh_card(info: &Value, lifecycle: ModelInfoLifecycleView) -> String {
+    let due = info["next_refresh_at"]
+        .as_str()
+        .filter(|value| parse_dashboard_timestamp(value).is_some());
+    let (metric, sub, tooltip): (String, String, &str) = if !lifecycle.materialization_enabled() {
+        (
+            "Not scheduled".to_owned(),
+            if !lifecycle.enabled {
+                "Model info disabled".to_owned()
+            } else if !lifecycle.provider_catalog_enabled {
+                "Provider source disabled".to_owned()
+            } else {
+                "Materialization disabled".to_owned()
+            },
+            "Automatic model-info materialization is disabled in configuration",
+        )
+    } else if !lifecycle.automatic_work_possible {
+        (
+            "Not scheduled".to_owned(),
+            "No automatic refresh".to_owned(),
+            "Neither startup refresh nor the recurring catalog refresh task is enabled",
+        )
+    } else if due.is_none() {
+        (
+            "Not scheduled".to_owned(),
+            "No due time".to_owned(),
+            "No next refresh time is recorded for this row",
+        )
+    } else if !lifecycle.automatic_cadence {
+        let due = due.unwrap_or_default();
+        (
+            "Not scheduled".to_owned(),
+            format!("Due {} (TTL policy)", dashboard_iso_timestamp(due)),
+            "The row becomes due at its recorded next refresh time under the configured TTL; no recurring catalog refresh task is scheduled",
+        )
+    } else {
+        (
+            model_info_age(due, true),
+            "Scheduled".to_owned(),
+            "When the next scheduled refresh will occur",
+        )
+    };
+    model_info_metric_card("Next refresh", metric.as_str(), Some(sub.as_str()), tooltip)
 }
 
 pub(in crate::server::dashboard) fn model_info_metric_card(

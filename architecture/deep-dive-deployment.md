@@ -298,7 +298,7 @@ Runtime configuration. Selected sections (see `rust/config.example.toml` and
 - `[limits]` — request/media/token bounds
 - `[pricing]` — accounting-only pricing catalogs
 - `[readiness_probe]` — readiness gating
-- `[model_info]` — source enablement
+- `[model_info]` — bounded local provider-catalog materialization, TTL/cap settings, operator facts, and inert external-source declarations (three retired keys tolerated through 0.9.0)
 - `[update_checker]` — background freshness probes
 - `[dashboard]` — theme, auth policy (public read-only by default; inference,
   integration, and runtime/update/status routes stay authenticated)
@@ -345,7 +345,7 @@ Comprehensive stats endpoints under `/api/stats/`.
 ### CLI Diagnostics
 
 - `eggpool accounts explain` — routing eligibility
-- `eggpool modelinfo show/list/refresh` — model info
+- `eggpool modelinfo` — bounded local model-info reads and refresh plus operator fact, benchmark, and visibility maintenance
 - `eggpool stats` — statistics commands
 - `eggpool status` — concise proxy/provider health (one row per provider)
 - `eggpool runtime-status` — detailed process/runtime diagnostics

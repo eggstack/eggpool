@@ -182,13 +182,27 @@ pub(crate) struct CatalogInfoModel {
     pub source_metadata: String,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ExistingModelInfo {
+    pub detail_json: String,
+    pub provenance_json: String,
+    pub status: String,
+    pub conflicts_json: String,
+    pub within_sparse_new_accelerated_window: bool,
+}
+
 #[derive(Debug)]
 pub(crate) struct ModelInfoCanonicalWrite {
     pub model_id: String,
     pub summary: String,
     pub detail_json: String,
     pub provenance_json: String,
+    pub status: String,
+    pub sparse: bool,
+    pub next_refresh_ttl_s: u64,
 }
+
+const EFFECTIVE_MODEL_INFO_STATUS_SQL: &str = "(CASE WHEN status IN ('fresh','partial','sparse_new') AND next_refresh_at IS NOT NULL AND datetime(next_refresh_at) <= datetime('now') THEN 'stale' ELSE status END)";
 
 pub(crate) async fn list_catalog_models_for_info(
     database: &Database,
@@ -213,31 +227,78 @@ pub(crate) async fn list_catalog_models_for_info(
         .await
 }
 
+/// Select only catalog rows that have no canonical row or whose recorded
+/// refresh time is due. Missing rows come first, then rows with no recorded
+/// refresh time, then the earliest due time; the model id breaks ties.
+pub(crate) async fn list_due_catalog_models_for_info(
+    database: &Database,
+    limit: i64,
+) -> Result<Vec<CatalogInfoModel>, DatabaseError> {
+    database.sql_call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT m.model_id, m.display_name, m.protocol, m.capabilities, m.source_metadata \
+                 FROM models m LEFT JOIN model_info_canonical c ON c.model_id = m.model_id \
+                 WHERE m.model_id != '__deprecated__' \
+                   AND (c.model_id IS NULL OR c.next_refresh_at IS NULL OR datetime(c.next_refresh_at) <= datetime('now')) \
+                 ORDER BY CASE WHEN c.model_id IS NULL THEN 0 WHEN c.next_refresh_at IS NULL THEN 1 ELSE 2 END ASC, c.next_refresh_at ASC, m.model_id ASC \
+                 LIMIT ?1",
+            )?;
+            statement
+                .query_map([limit], |row| {
+                    Ok(CatalogInfoModel {
+                        model_id: row.get(0)?,
+                        display_name: row.get(1)?,
+                        protocol: row.get(2)?,
+                        capabilities: row.get(3)?,
+                        source_metadata: row.get(4)?,
+                    })
+                })?
+                .collect()
+        })
+        .await
+}
+
 /// Keep catalog row reads, canonical/override reads, pure merge callbacks, and
 /// canonical writes in the same transaction after the initial catalog snapshot.
 pub(crate) async fn refresh_model_info_from_catalog<F>(
     database: &Database,
     rows: Vec<CatalogInfoModel>,
+    sparse_new_accelerated_days: u64,
     mut merge: F,
 ) -> Result<(usize, usize), DatabaseError>
 where
-    F: FnMut(CatalogInfoModel, Option<(String, String)>, Option<String>) -> ModelInfoCanonicalWrite
+    F: FnMut(
+            CatalogInfoModel,
+            Option<ExistingModelInfo>,
+            Option<String>,
+        ) -> ModelInfoCanonicalWrite
         + Send
         + 'static,
 {
+    let sparse_window_modifier = format!("+{sparse_new_accelerated_days} days");
     database.sql_transaction_by_name("operator.refresh_model_info_from_catalog",move |connection| {
             let lock = connection.row_lock_clause();
             let mut created = 0;
             let mut updated = 0;
             for row in &rows {
                 let canonical_query = format!(
-                    "SELECT detail_json, provenance_json FROM model_info_canonical WHERE model_id = ?1{lock}"
+                    "SELECT detail_json, provenance_json, status, conflicts_json, \
+                            CASE WHEN datetime(first_seen_at, ?2) >= datetime('now') THEN 1 ELSE 0 END \
+                     FROM model_info_canonical WHERE model_id = ?1{lock}"
                 );
-                let existing: Option<(String, String)> = connection
+                let existing: Option<ExistingModelInfo> = connection
                     .query_row(
                         &canonical_query,
-                        [&row.model_id],
-                        |stored| Ok((stored.get(0)?, stored.get(1)?)),
+                        params![&row.model_id, &sparse_window_modifier],
+                        |stored| {
+                            Ok(ExistingModelInfo {
+                                detail_json: stored.get(0)?,
+                                provenance_json: stored.get(1)?,
+                                status: stored.get(2)?,
+                                conflicts_json: stored.get(3)?,
+                                within_sparse_new_accelerated_window: stored.get::<_, i64>(4)? != 0,
+                            })
+                        },
                     )
                     .optional()?;
                 let is_new = existing.is_none();
@@ -253,9 +314,24 @@ where
                     .optional()?
                     .flatten();
                 let write = merge(row.clone(), existing, database_display_name);
+                let ttl_modifier = format!("+{} seconds", write.next_refresh_ttl_s);
                 connection.execute(
-                    "INSERT INTO model_info_canonical (model_id,status,summary,detail_json,provenance_json,conflicts_json,sparse,first_seen_at,last_seen_at,last_refreshed_at,next_refresh_at) VALUES (?1,'fresh',?2,?3,?4,'{}',0,datetime('now'),datetime('now'),datetime('now'),datetime('now','+1 day')) ON CONFLICT(model_id) DO UPDATE SET status='fresh',summary=excluded.summary,detail_json=excluded.detail_json,provenance_json=excluded.provenance_json,last_seen_at=excluded.last_seen_at,last_refreshed_at=excluded.last_refreshed_at,next_refresh_at=excluded.next_refresh_at",
-                    params![write.model_id, write.summary, write.detail_json, write.provenance_json],
+                    "INSERT INTO model_info_canonical (model_id,status,summary,detail_json,provenance_json,conflicts_json,sparse,first_seen_at,last_seen_at,last_refreshed_at,next_refresh_at) \
+                     VALUES (?1,?2,?3,?4,?5,'{}',?6,datetime('now'),datetime('now'),datetime('now'),datetime('now', ?7)) \
+                     ON CONFLICT(model_id) DO UPDATE SET \
+                        status=excluded.status, summary=excluded.summary, \
+                        detail_json=excluded.detail_json, provenance_json=excluded.provenance_json, \
+                        sparse=excluded.sparse, last_seen_at=excluded.last_seen_at, \
+                        last_refreshed_at=excluded.last_refreshed_at, next_refresh_at=excluded.next_refresh_at",
+                    params![
+                        write.model_id,
+                        write.status,
+                        write.summary,
+                        write.detail_json,
+                        write.provenance_json,
+                        i64::from(write.sparse),
+                        ttl_modifier
+                    ],
                 )?;
                 if is_new {
                     created += 1;
@@ -273,10 +349,15 @@ pub(crate) async fn list_model_info(
     status: Option<String>,
     limit: i64,
 ) -> Result<Vec<Value>, DatabaseError> {
-    database.sql_call(move |connection| {
-            let mut statement = connection.prepare(
-                "SELECT model_id,status,summary,detail_json,provenance_json,conflicts_json,sparse,first_seen_at,last_seen_at,last_refreshed_at,next_refresh_at FROM model_info_canonical WHERE (CAST(?1 AS TEXT) IS NULL OR status = CAST(?1 AS TEXT)) ORDER BY status, model_id LIMIT ?2",
-            )?;
+    let query = format!(
+        "SELECT model_id,{EFFECTIVE_MODEL_INFO_STATUS_SQL} AS status,summary,detail_json,provenance_json,conflicts_json,sparse,first_seen_at,last_seen_at,last_refreshed_at,next_refresh_at \
+         FROM model_info_canonical \
+         WHERE (CAST(?1 AS TEXT) IS NULL OR {EFFECTIVE_MODEL_INFO_STATUS_SQL} = CAST(?1 AS TEXT)) \
+         ORDER BY {EFFECTIVE_MODEL_INFO_STATUS_SQL}, model_id LIMIT ?2"
+    );
+    database
+        .sql_call(move |connection| {
+            let mut statement = connection.prepare(&query)?;
             statement
                 .query_map(params![status, limit], model_info_value)?
                 .collect()
@@ -288,12 +369,66 @@ pub(crate) async fn show_model_info(
     database: &Database,
     model_id: String,
 ) -> Result<Option<Value>, DatabaseError> {
+    let query = format!(
+        "SELECT model_id,{EFFECTIVE_MODEL_INFO_STATUS_SQL} AS status,summary,detail_json,provenance_json,conflicts_json,sparse,first_seen_at,last_seen_at,last_refreshed_at,next_refresh_at \
+         FROM model_info_canonical WHERE lower(model_id)=lower(?1)"
+    );
+    database
+        .sql_call(move |connection| {
+            connection
+                .query_row(&query, [model_id], model_info_value)
+                .optional()
+        })
+        .await
+}
+
+/// Whether a non-withdrawn catalog row exists for this model identifier.
+pub(crate) async fn catalog_model_exists(
+    database: &Database,
+    model_id: String,
+) -> Result<bool, DatabaseError> {
     database.sql_call(move |connection| {
+        Ok(connection
+            .query_row(
+                "SELECT 1 FROM models WHERE lower(model_id)=lower(?1) AND model_id != '__deprecated__' LIMIT 1",
+                [model_id],
+                |_row| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    })
+    .await
+}
+
+/// The operator override fields the console facts form prefills from.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ModelInfoOverrideFacts {
+    pub family: Option<String>,
+    pub display_name: Option<String>,
+    pub notes: Option<String>,
+}
+
+/// Read the stored operator overrides for one existing model, when a row exists.
+///
+/// This is one bounded row read with no catalog data: the console never
+/// synthesizes an operator value from a catalog display name.
+pub(crate) async fn show_model_info_override_facts(
+    database: &Database,
+    model_id: String,
+) -> Result<Option<ModelInfoOverrideFacts>, DatabaseError> {
+    database
+        .sql_call(move |connection| {
             connection
                 .query_row(
-                    "SELECT model_id,status,summary,detail_json,provenance_json,conflicts_json,sparse,first_seen_at,last_seen_at,last_refreshed_at,next_refresh_at FROM model_info_canonical WHERE lower(model_id)=lower(?1)",
+                    "SELECT family, display_name, notes FROM model_info_overrides WHERE lower(model_id)=lower(?1) LIMIT 1",
                     [model_id],
-                    model_info_value,
+                    |row| {
+                        Ok(ModelInfoOverrideFacts {
+                            family: row.get(0)?,
+                            display_name: row.get(1)?,
+                            notes: row.get(2)?,
+                        })
+                    },
                 )
                 .optional()
         })

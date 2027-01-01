@@ -14,7 +14,7 @@ use eggpool::{
     },
     public_model_facts::{
         FACT_DEFINITIONS, FactClass, ModelFactInput, NOT_PRICED, UNKNOWN, definition_for,
-        model_fact_line, model_facts,
+        model_fact_line, model_facts, resolve_display_name,
     },
     public_site_content::PublicRate,
     public_stats::{PublicBenchmark, public_benchmarks},
@@ -510,4 +510,284 @@ async fn compact_list_projection_is_pure_and_carries_no_benchmark_rows() {
         calls_before,
         "compact projections perform no per-model reads"
     );
+}
+
+#[test]
+fn every_definition_is_the_existing_published_contract() {
+    let expected = [
+        (
+            "display_name",
+            "The name this instance shows for the model.",
+        ),
+        ("author", "The author the operator declared for this model."),
+        (
+            "context",
+            "The largest context the model accepts, in tokens.",
+        ),
+        (
+            "input_limit",
+            "The largest input the model accepts, in tokens.",
+        ),
+        (
+            "output",
+            "The most tokens the model may return in one answer.",
+        ),
+        (
+            "inputs",
+            "The input kinds this instance knows the model accepts.",
+        ),
+        (
+            "first_seen",
+            "When this instance first saw the model in its catalog.",
+        ),
+        (
+            "price",
+            "The published price per million tokens for this model.",
+        ),
+        (
+            "benchmarks",
+            "Benchmark scores published by a third party, with its attribution and age.",
+        ),
+    ];
+    let actual = FACT_DEFINITIONS
+        .iter()
+        .map(|definition| (definition.key, definition.definition))
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn display_name_precedence_uses_the_existing_operator_class_for_every_operator_tier() {
+    let overlay = MetadataOverride {
+        display_name: Some("  Overlay name  ".to_owned()),
+        context_tokens: None,
+        input_tokens: None,
+        output_tokens: None,
+    };
+    let all_tiers = ModelFactInput {
+        model_id: "model-a",
+        display_name: Some("Catalog name"),
+        stored_display_name: Some("Stored name"),
+        configured_display_name: Some("Configured name"),
+        overlay: Some(&overlay),
+        ..ModelFactInput::default()
+    };
+    let facts = model_facts(&all_tiers);
+    let name = fact(&facts, "display_name");
+    assert_eq!(name.value, "Overlay name");
+    assert!(name.known);
+    assert_eq!(name.class, FactClass::OperatorDeclaration);
+    assert_eq!(model_fact_line(&all_tiers).display_name, "Overlay name");
+
+    let blank_overlay = MetadataOverride {
+        display_name: Some("   ".to_owned()),
+        context_tokens: None,
+        input_tokens: None,
+        output_tokens: None,
+    };
+    let stored_tier = ModelFactInput {
+        model_id: "model-a",
+        display_name: Some("Catalog name"),
+        stored_display_name: Some("  Stored name  "),
+        configured_display_name: Some("Configured name"),
+        overlay: Some(&blank_overlay),
+        ..ModelFactInput::default()
+    };
+    let name = fact(&model_facts(&stored_tier), "display_name").clone();
+    assert_eq!(name.value, "Stored name");
+    assert_eq!(name.class, FactClass::OperatorDeclaration);
+    assert_eq!(model_fact_line(&stored_tier).display_name, "Stored name");
+
+    let configured_tier = ModelFactInput {
+        model_id: "model-a",
+        display_name: Some("Catalog name"),
+        stored_display_name: Some("   "),
+        configured_display_name: Some(" Configured name "),
+        overlay: None,
+        ..ModelFactInput::default()
+    };
+    let name = fact(&model_facts(&configured_tier), "display_name").clone();
+    assert_eq!(name.value, "Configured name");
+    assert_eq!(name.class, FactClass::OperatorDeclaration);
+    assert_eq!(
+        model_fact_line(&configured_tier).display_name,
+        "Configured name"
+    );
+
+    let catalog_tier = ModelFactInput {
+        model_id: "model-a",
+        display_name: Some("  Catalog name  "),
+        stored_display_name: Some(" "),
+        configured_display_name: Some(""),
+        overlay: None,
+        ..ModelFactInput::default()
+    };
+    let name = fact(&model_facts(&catalog_tier), "display_name").clone();
+    assert_eq!(name.value, "Catalog name");
+    assert_eq!(name.class, FactClass::UpstreamCatalog);
+    assert_eq!(model_fact_line(&catalog_tier).display_name, "Catalog name");
+
+    let unknown = ModelFactInput {
+        model_id: "model-a",
+        display_name: Some("  "),
+        stored_display_name: Some(""),
+        configured_display_name: Some(" "),
+        overlay: None,
+        ..ModelFactInput::default()
+    };
+    let name = fact(&model_facts(&unknown), "display_name").clone();
+    assert_eq!(name.value, UNKNOWN);
+    assert!(!name.known);
+    assert_ne!(name.class, FactClass::OperatorDeclaration);
+    assert_eq!(model_fact_line(&unknown).display_name, UNKNOWN);
+}
+
+#[test]
+fn resolve_display_name_selects_one_trimmed_name_and_its_provenance() {
+    let selection = resolve_display_name(
+        Some("  overlay "),
+        Some("stored"),
+        Some("configured"),
+        Some("catalog"),
+    );
+    assert_eq!(selection.name, Some("overlay"));
+    assert!(selection.operator_declared);
+
+    let selection = resolve_display_name(
+        Some(" "),
+        Some("stored"),
+        Some("configured"),
+        Some("catalog"),
+    );
+    assert_eq!(selection.name, Some("stored"));
+    assert!(selection.operator_declared);
+
+    let selection = resolve_display_name(None, Some("  "), Some(" configured "), Some("catalog"));
+    assert_eq!(selection.name, Some("configured"));
+    assert!(selection.operator_declared);
+
+    let selection = resolve_display_name(None, None, Some(""), Some(" catalog "));
+    assert_eq!(selection.name, Some("catalog"));
+    assert!(!selection.operator_declared);
+
+    let selection = resolve_display_name(None, None, None, Some(" "));
+    assert_eq!(selection.name, None);
+    assert!(!selection.operator_declared);
+}
+
+#[test]
+fn limit_source_maps_every_published_token_and_keeps_missing_unknown() {
+    for (token, expected_source, expected_class) in [
+        ("static_config", "operator", FactClass::OperatorDeclaration),
+        (
+            "global_override",
+            "operator",
+            FactClass::OperatorDeclaration,
+        ),
+        (
+            "provider_override",
+            "operator",
+            FactClass::OperatorDeclaration,
+        ),
+        ("operator", "operator", FactClass::OperatorDeclaration),
+        ("upstream_metadata", "catalog", FactClass::UpstreamCatalog),
+        ("provider_catalog", "catalog", FactClass::UpstreamCatalog),
+        ("conservative", "catalog", FactClass::UpstreamCatalog),
+        ("catalog", "catalog", FactClass::UpstreamCatalog),
+        ("unknown", "unknown", FactClass::UpstreamCatalog),
+        ("", "unknown", FactClass::UpstreamCatalog),
+        ("unrecognized-source", "unknown", FactClass::UpstreamCatalog),
+    ] {
+        let effective = limits(Some(1_000), None, None, token, "unknown", "unknown");
+        let input = ModelFactInput {
+            model_id: "model-a",
+            limits: Some(&effective),
+            ..ModelFactInput::default()
+        };
+        let context = fact(&model_facts(&input), "context").clone();
+        assert_eq!(
+            context.source.as_deref(),
+            Some(expected_source),
+            "{token} maps to {expected_source}"
+        );
+        assert_eq!(context.class, expected_class, "{token} class");
+    }
+
+    let absent = ModelFactInput {
+        model_id: "model-a",
+        ..ModelFactInput::default()
+    };
+    let context = fact(&model_facts(&absent), "context").clone();
+    assert_eq!(context.value, UNKNOWN);
+    assert_eq!(context.source.as_deref(), Some("unknown"));
+    assert_eq!(context.class, FactClass::UpstreamCatalog);
+
+    let missing_value = limits(None, Some(12_000), None, "operator", "unknown", "unknown");
+    let input = ModelFactInput {
+        model_id: "model-a",
+        limits: Some(&missing_value),
+        ..ModelFactInput::default()
+    };
+    let context = fact(&model_facts(&input), "context").clone();
+    assert_eq!(context.value, UNKNOWN);
+    assert_eq!(context.source.as_deref(), Some("unknown"));
+}
+
+#[test]
+fn non_limit_facts_do_not_fabricate_a_source() {
+    let overlay = MetadataOverride {
+        display_name: Some("Operator name".to_owned()),
+        context_tokens: Some(64_000),
+        input_tokens: None,
+        output_tokens: None,
+    };
+    let effective = limits(
+        Some(32_000),
+        None,
+        Some(8_000),
+        "catalog",
+        "unknown",
+        "catalog",
+    );
+    let rate = PublicRate {
+        model_id: "model-a".to_owned(),
+        input_price: 1,
+        output_price: 2,
+        cache_read_price: 0,
+        cache_write_price: 0,
+        free: false,
+        upper_bound: false,
+    };
+    let input = ModelFactInput {
+        model_id: "model-a",
+        display_name: Some("Catalog name"),
+        stored_display_name: Some("Stored name"),
+        configured_display_name: Some("Configured name"),
+        overlay: Some(&overlay),
+        limits: Some(&effective),
+        capabilities: None,
+        source_metadata: None,
+        author: Some("Author"),
+        rate: Some(&rate),
+        benchmarks: &[],
+        first_seen_at: Some("1700000000"),
+        currency_label: None,
+    };
+    let facts = model_facts(&input);
+    for key in [
+        "display_name",
+        "author",
+        "inputs",
+        "first_seen",
+        "price",
+        "benchmarks",
+    ] {
+        assert_eq!(fact(&facts, key).source, None, "{key} carries no source");
+    }
+    for key in ["context", "input_limit", "output"] {
+        assert!(
+            fact(&facts, key).source.is_some(),
+            "{key} keeps its truthful source token"
+        );
+    }
 }

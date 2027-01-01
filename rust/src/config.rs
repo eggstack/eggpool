@@ -154,6 +154,35 @@ pub const RETIRED_REDISTRIBUTION_APPROVED_KEY: &str =
 /// The release in which the retired attestation key stops being accepted.
 pub const RETIRED_REDISTRIBUTION_APPROVED_LAST_ACCEPTED_RELEASE: &str = "0.9.1";
 
+/// The retired model-info refresh-interval key.
+///
+/// Local materialization rides the existing catalog-refresh lifecycle, so the
+/// leaf has left the configuration surface. The loader accepts it for one
+/// release, ignores its value, and never reads it.
+pub const RETIRED_MODEL_INFO_REFRESH_INTERVAL_KEY: &str = "model_info.refresh_interval_s";
+
+/// The release in which the retired model-info refresh-interval key stops being accepted.
+pub const RETIRED_MODEL_INFO_REFRESH_INTERVAL_LAST_ACCEPTED_RELEASE: &str = "0.9.1";
+
+/// The retired model-info discovery-enrichment key.
+///
+/// `/v1/models` never carried model-info fields in this build; the loader
+/// accepts the key for one release, ignores its value, and never reads it.
+pub const RETIRED_MODEL_INFO_INCLUDE_IN_MODELS_ENDPOINT_KEY: &str =
+    "model_info.include_in_models_endpoint";
+
+/// The release in which the retired model-info discovery-enrichment key stops being accepted.
+pub const RETIRED_MODEL_INFO_INCLUDE_IN_MODELS_ENDPOINT_LAST_ACCEPTED_RELEASE: &str = "0.9.1";
+
+/// The retired model-info raw-observation key.
+///
+/// Compaction stores normalized observations only; the loader accepts the key
+/// for one release, ignores its value, and never reads it.
+pub const RETIRED_MODEL_INFO_STORE_RAW_OBSERVATIONS_KEY: &str = "model_info.store_raw_observations";
+
+/// The release in which the retired model-info raw-observation key stops being accepted.
+pub const RETIRED_MODEL_INFO_STORE_RAW_OBSERVATIONS_LAST_ACCEPTED_RELEASE: &str = "0.9.1";
+
 /// The persistence backend an instance uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -2463,7 +2492,6 @@ pub struct ModelInfoOverrideConfig {
 pub struct ModelInfoConfig {
     pub enabled: bool,
     pub startup_refresh: bool,
-    pub refresh_interval_s: u64,
     pub known_ttl_s: u64,
     pub partial_ttl_s: u64,
     pub sparse_new_initial_ttl_s: u64,
@@ -2471,8 +2499,15 @@ pub struct ModelInfoConfig {
     pub sparse_new_accelerated_days: u64,
     pub conflict_ttl_s: u64,
     pub max_models_per_cycle: u64,
-    pub include_in_models_endpoint: bool,
-    pub store_raw_observations: bool,
+    /// Retired: accepted for one release, ignored, and never read.
+    #[serde(skip_serializing, rename = "refresh_interval_s")]
+    pub retired_refresh_interval_s: Option<u64>,
+    /// Retired: accepted for one release, ignored, and never read.
+    #[serde(skip_serializing, rename = "include_in_models_endpoint")]
+    pub retired_include_in_models_endpoint: Option<bool>,
+    /// Retired: accepted for one release, ignored, and never read.
+    #[serde(skip_serializing, rename = "store_raw_observations")]
+    pub retired_store_raw_observations: Option<bool>,
     pub sources: ModelInfoSourcesConfig,
     pub aliases: Vec<ModelInfoAliasConfig>,
     pub overrides: BTreeMap<String, ModelInfoOverrideConfig>,
@@ -2482,7 +2517,6 @@ impl Default for ModelInfoConfig {
         Self {
             enabled: true,
             startup_refresh: true,
-            refresh_interval_s: 21_600,
             known_ttl_s: 86_400,
             partial_ttl_s: 43_200,
             sparse_new_initial_ttl_s: 3600,
@@ -2490,8 +2524,9 @@ impl Default for ModelInfoConfig {
             sparse_new_accelerated_days: 7,
             conflict_ttl_s: 7200,
             max_models_per_cycle: 50,
-            include_in_models_endpoint: true,
-            store_raw_observations: true,
+            retired_refresh_interval_s: None,
+            retired_include_in_models_endpoint: None,
+            retired_store_raw_observations: None,
             sources: Default::default(),
             aliases: Vec::new(),
             overrides: BTreeMap::new(),

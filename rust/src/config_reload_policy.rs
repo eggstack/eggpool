@@ -742,10 +742,6 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
         ReloadDisposition::RestartRequired,
     ),
     ("model_info.enabled", ReloadDisposition::Live),
-    (
-        "model_info.include_in_models_endpoint",
-        ReloadDisposition::RestartRequired,
-    ),
     ("model_info.known_ttl_s", ReloadDisposition::RestartRequired),
     (
         "model_info.max_models_per_cycle",
@@ -754,10 +750,6 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
     ("model_info.overrides", ReloadDisposition::RestartRequired),
     (
         "model_info.partial_ttl_s",
-        ReloadDisposition::RestartRequired,
-    ),
-    (
-        "model_info.refresh_interval_s",
         ReloadDisposition::RestartRequired,
     ),
     ("model_info.sources", ReloadDisposition::RestartRequired),
@@ -775,10 +767,6 @@ const FIELD_DISPOSITIONS: &[(&str, ReloadDisposition)] = &[
     ),
     (
         "model_info.startup_refresh",
-        ReloadDisposition::RestartRequired,
-    ),
-    (
-        "model_info.store_raw_observations",
         ReloadDisposition::RestartRequired,
     ),
     ("model_overrides", ReloadDisposition::Live),

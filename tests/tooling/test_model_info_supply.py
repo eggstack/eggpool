@@ -99,12 +99,22 @@ def test_the_catalog_refresh_merges_and_never_weakens_a_catalog_fact() -> None:
     # The refresh reads the stored row and merges into it, so the object it
     # writes carries the operator's own keys beside the catalog's.
     persistence = OPERATOR_PERSISTENCE.read_text(encoding="utf-8")
+    persistence_refresh = _region(
+        persistence,
+        "pub(crate) async fn refresh_model_info_from_catalog<",
+        "pub(crate) async fn list_model_info(",
+    )
     assert (
-        "SELECT detail_json, provenance_json FROM model_info_canonical" in persistence
+        "SELECT detail_json, provenance_json, status, conflicts_json, "
+        in persistence_refresh
     ), "the refresh reads the stored row inside the typed persistence transaction"
-    assert "object_from_text(&detail)" in refresh
+    assert (
+        "FROM model_info_canonical WHERE model_id = ?1{lock}" in persistence_refresh
+    ), "the refresh reads the stored row inside the typed persistence transaction"
+    assert "object_from_text(&existing.detail_json)" in refresh
     assert "serde_json::to_string(&Value::Object(detail))" in refresh
-    assert "write.detail_json, write.provenance_json]" in persistence, (
+    assert "write.detail_json," in persistence_refresh
+    assert "write.provenance_json," in persistence_refresh, (
         "the write must carry the merged detail and provenance"
     )
 

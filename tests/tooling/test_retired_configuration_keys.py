@@ -10,7 +10,9 @@ the runtime source, and when the release naming drifts between the ADR, the
 milestone plan, and the crate constants.
 """
 
+import json
 import re
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).parents[2]
@@ -85,7 +87,7 @@ def _normalized(text: str) -> str:
 def _constant(name: str) -> str:
     """The value of one crate constant that owns a retired-key fact."""
     text = CONFIG.read_text(encoding="utf-8")
-    match = re.search(rf'pub const {name}: &str = "([^"]+)";', text)
+    match = re.search(rf'pub const {name}: &str =\s*"([^"]+)";', text)
     assert match is not None, f"the crate must own the constant {name}"
     return match.group(1)
 
@@ -184,3 +186,106 @@ def test_the_reload_policy_carries_no_row_for_the_retired_leaf() -> None:
     assert not RETIRED_LEAF.search(text), (
         "the reload policy must carry no row for the retired leaf"
     )
+
+
+# M066: the three retired model-info keys.
+MODEL_INFO_RETIRED_KEYS = (
+    "model_info.refresh_interval_s",
+    "model_info.include_in_models_endpoint",
+    "model_info.store_raw_observations",
+)
+
+MODEL_INFO_TEMPLATES = (
+    ROOT / "rust" / "config.example.toml",
+    ROOT / "rust" / "config.sbc.example.toml",
+    ROOT / "rust" / "config.local.example.toml",
+)
+
+COMPATIBILITY_FIXTURE = (
+    ROOT / "tests" / "fixtures" / "runtime" / "compatibility-observations.json"
+)
+
+
+def test_the_retired_model_info_keys_are_owned_by_crate_constants() -> None:
+    """Each retired model-info key has one crates-owned constant and release."""
+    expected = {
+        "RETIRED_MODEL_INFO_REFRESH_INTERVAL_KEY": "model_info.refresh_interval_s",
+        "RETIRED_MODEL_INFO_INCLUDE_IN_MODELS_ENDPOINT_KEY": (
+            "model_info.include_in_models_endpoint"
+        ),
+        "RETIRED_MODEL_INFO_STORE_RAW_OBSERVATIONS_KEY": (
+            "model_info.store_raw_observations"
+        ),
+    }
+    for name, value in expected.items():
+        assert _constant(name) == value
+        assert _constant(f"{name[:-4]}_LAST_ACCEPTED_RELEASE") == LAST_ACCEPTED_RELEASE
+
+
+def test_the_model_info_templates_do_not_present_retired_keys_as_active() -> None:
+    """No template accepts a retired key as an active [model_info] setting."""
+    for path in MODEL_INFO_TEMPLATES:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        model_info = data.get("model_info", {})
+        for key in (
+            "refresh_interval_s",
+            "include_in_models_endpoint",
+            "store_raw_observations",
+        ):
+            assert key not in model_info, (
+                f"{path.relative_to(ROOT).as_posix()} presents retired "
+                f"model_info.{key} as an active setting"
+            )
+
+
+def test_the_retired_model_info_keys_carry_no_reload_row_or_compatibility_path() -> (
+    None
+):
+    """Reload policy and the compatibility fixture no longer track the keys."""
+    policy = RELOAD_POLICY.read_text(encoding="utf-8")
+    for key in MODEL_INFO_RETIRED_KEYS:
+        assert key not in policy, f"the reload policy still classifies {key}"
+    fixture = json.loads(COMPATIBILITY_FIXTURE.read_text(encoding="utf-8"))
+    serialized = json.dumps(fixture)
+    for key in MODEL_INFO_RETIRED_KEYS:
+        assert key not in serialized, f"the compatibility fixture still tracks {key}"
+
+
+def test_the_retired_model_info_fields_are_only_tolerated() -> None:
+    """The typed configuration names the retired keys only to ignore them."""
+    lines = {
+        line.strip()
+        for line in CONFIG.read_text(encoding="utf-8").splitlines()
+        if any(
+            token in line
+            for token in (
+                "retired_refresh_interval_s",
+                "retired_include_in_models_endpoint",
+                "retired_store_raw_observations",
+                'rename = "refresh_interval_s"',
+                'rename = "include_in_models_endpoint"',
+                'rename = "store_raw_observations"',
+            )
+        )
+    }
+    expected = {
+        '#[serde(skip_serializing, rename = "refresh_interval_s")]',
+        "pub retired_refresh_interval_s: Option<u64>,",
+        "retired_refresh_interval_s: None,",
+        '#[serde(skip_serializing, rename = "include_in_models_endpoint")]',
+        "pub retired_include_in_models_endpoint: Option<bool>,",
+        "retired_include_in_models_endpoint: None,",
+        '#[serde(skip_serializing, rename = "store_raw_observations")]',
+        "pub retired_store_raw_observations: Option<bool>,",
+        "retired_store_raw_observations: None,",
+    }
+    assert lines == expected, (
+        "the typed configuration must name the retired model-info fields only "
+        f"to tolerate them, found {sorted(lines)!r}"
+    )
+    for key in (
+        "RETIRED_MODEL_INFO_REFRESH_INTERVAL_KEY",
+        "RETIRED_MODEL_INFO_INCLUDE_IN_MODELS_ENDPOINT_KEY",
+        "RETIRED_MODEL_INFO_STORE_RAW_OBSERVATIONS_KEY",
+    ):
+        assert key in CONFIG.read_text(encoding="utf-8")

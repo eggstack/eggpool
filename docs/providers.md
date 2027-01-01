@@ -477,11 +477,11 @@ routing_priority = 2  # tried after minimax, before opencode-go
 routing_priority = 3  # tried first
 ```
 
-With `collapse_models = false` and the priorities above, `/v1/models` emits:
-
-- `minimax-m2.7/minimax`: `routing_priority = 3`
-- `minimax-m2.7/openrouter`: `routing_priority = 2`
-- `minimax-m2.7/opencode-go`: `routing_priority = 0`
+With `collapse_models = false` and the priorities above, the catalog exposes
+three provider-suffixed ids: `minimax-m2.7/minimax`, `minimax-m2.7/openrouter`,
+and `minimax-m2.7/opencode-go`. Each is a standard `/v1/models` object with
+only `id`, `object`, `owned_by`, and `name`; the priority order is a routing
+fact, not a discovery field.
 
 A request for `minimax-m2.7/minimax` first hits the `minimax`
 accounts (load balanced by `QuotaFairScorer` inside the tier). If every
@@ -494,8 +494,9 @@ account set inside a single suffixed (or unsuffixed) model ID.
 
 When `collapse_models = true`, the same three providers collapse to a single
 `minimax-m2.7` entry. The router still picks one provider per request, with
-the same priority ordering. Each suffixed entry's `/v1/models` response
-carries an `eggpool.routing_priority` extension field for observability.
+the same priority ordering. The priority ordering remains a routing decision;
+`/v1/models` entries stay standard four-field model objects with no priority
+extension field.
 
 ### Defaults and migration
 

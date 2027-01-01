@@ -95,9 +95,13 @@ contains a database operation, DSN, SQLSTATE, or raw error detail, and the
 retry hint is advisory rather than a guarantee. See
 [deployment](deployment.md) for the operator scaling and overload boundaries.
 
-`/v1/models` remains the standard OpenAI-compatible model-list contract. It is
-not a Codex-private remote catalog and does not claim Codex reasoning,
-context, shell, or tool metadata.
+`/v1/models` remains the standard OpenAI-compatible model-list contract. Each
+entry carries only `id`, `object`, `owned_by`, and `name` (`object` is
+`"model"`). There is no `eggpool` extension object and no virtual, capability,
+limit, or routing-priority field. It is not a Codex-private remote catalog and
+does not claim Codex reasoning, context, shell, or tool metadata. Rich metadata
+stays on authenticated `/api/integrations/v1/profile` and on the console and
+public model pages.
 
 `GET /api/integrations/v1/profile` is the separately versioned EggPool-specific
 surface for remote setup. It returns the same conservative provider-neutral
@@ -109,9 +113,9 @@ public, sends `Cache-Control: private, max-age=0, must-revalidate` plus
 upstream request, and uses bounded generic errors (`401`/`403` auth, `503`
 unavailable with no internal body).
 
-Configured virtual model routers are included in `/v1/models` as compact,
-capability-free entries with `owned_by = "eggpool"` and
-`eggpool.virtual = true`. They do not expose selector prompts, route
+Configured virtual model routers are included in `/v1/models` as standard
+model objects with the same four fields, `owned_by = "eggpool"`, and `name`
+equal to the identifier. They do not expose selector prompts, route
 descriptions, affinity state, prices, or concrete target capabilities. A
 virtual request is resolved to a concrete model before normal context,
 capability, transcoding, provider, account, and retry handling; only the

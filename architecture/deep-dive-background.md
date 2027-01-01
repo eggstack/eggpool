@@ -25,7 +25,7 @@ Back to [Architecture](README.md). See also [overview.md §10](overview.md) and 
 | `automatic_backup` | process | 86400s interval, 300s delay, not immediate | `[backup].enabled`/`interval_s`/`startup_delay_s`; disabled under PostgreSQL | node-local |
 | `billing_delivery` | generation-leased (`ActiveGenerationLeased`) | 15s, no delay, not immediate | `public-paid` with deliverable billing, allowance accounting, or configured top-ups | global; leader lease |
 
-`catalog_refresh` is also the bounded model-info enrichment opportunity; there is no separate model-info scheduler.
+`catalog_refresh` also runs the bounded local model-info follow-up after a successful catalog refresh (missing/due rows up to `max_models_per_cycle` plus configured aliases); there is no separate model-info scheduler and no external model-info fetch.
 
 Global scope is independent of `TaskOwnership`: `catalog_refresh`,
 `retention_cleanup`, `update_checker`, and `billing_delivery` acquire

@@ -22,8 +22,8 @@ use super::{
     auth::public_session_html_response,
     dashboard::{format_microdollar_usd, html_escape, html_response},
     public_site::{
-        FALLBACK_FAVICON_DIGEST, SiteContent, brand_sprite, public_navigation_row, render_footer,
-        site_content,
+        FALLBACK_FAVICON_DIGEST, PublishedMemberModel, SiteContent, brand_sprite,
+        public_navigation_row, render_footer, site_content,
     },
 };
 use crate::server::public_site::group_digits;
@@ -435,14 +435,76 @@ pub(in crate::server) fn password_body(csrf: &str, forced: bool) -> String {
     )
 }
 
+/// One authorized model on the member or console model list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::server) struct ModelEntry {
+    /// The identifier the member's profile authorizes.
+    pub model_id: String,
+    /// The published display name, when it is distinct from the identifier.
+    pub display_name: Option<String>,
+    /// The percent-encoded public model page path, when the model is published
+    /// and the public model surface is mounted.
+    pub path: Option<String>,
+}
+
+/// Build the shared model-list entries from authorized ids and the bounded
+/// published projection.
+///
+/// A model absent from the projection stays identifier-only: no published
+/// display name, no public path, and no public facts.
+pub(in crate::server) fn model_entries(
+    model_ids: &[String],
+    published: Option<&std::collections::BTreeMap<String, PublishedMemberModel>>,
+) -> Vec<ModelEntry> {
+    model_ids
+        .iter()
+        .map(|model_id| {
+            let projected = published.and_then(|models| models.get(model_id));
+            let display_name = projected
+                .map(|model| model.display_name.clone())
+                .filter(|name| !name.is_empty() && name != model_id);
+            ModelEntry {
+                model_id: model_id.clone(),
+                display_name,
+                path: projected.map(|model| model.path.clone()),
+            }
+        })
+        .collect()
+}
+
+/// Render one shared model-list entry, escaping the identifier and any
+/// published display name once.
+///
+/// The identifier stays visible when a distinct display name is shown, and a
+/// link is emitted only when the entry carries a published public path.
+pub(in crate::server) fn model_entry_html(entry: &ModelEntry) -> String {
+    let identifier = html_escape(&entry.model_id);
+    match (&entry.display_name, &entry.path) {
+        (Some(name), Some(path)) => format!(
+            r#"<a href="{path}">{name}</a> <code>{identifier}</code>"#,
+            path = html_escape(path),
+            name = html_escape(name),
+        ),
+        (None, Some(path)) => format!(
+            r#"<a href="{path}">{identifier}</a>"#,
+            path = html_escape(path),
+        ),
+        (Some(name), None) => format!(
+            r#"{name} <code>{identifier}</code>"#,
+            name = html_escape(name),
+        ),
+        (None, None) => format!(r#"<code>{identifier}</code>"#),
+    }
+}
+
 /// The member's models page.
-pub(in crate::server) fn models_body(models: &[String], explanation: &str) -> String {
-    let list = if models.is_empty() {
+pub(in crate::server) fn models_body(entries: &[ModelEntry], explanation: &str) -> String {
+    let list = if entries.is_empty() {
         r#"<p role="status">No models are available to your account right now.</p>"#.to_owned()
     } else {
-        let items = models
+        let items = entries
             .iter()
-            .map(|model| format!("<li>{}</li>", html_escape(model)))
+            .map(|entry| format!("<li>{}</li>", model_entry_html(entry)))
             .collect::<String>();
         format!(r#"<ul class="site-list">{items}</ul>"#)
     };

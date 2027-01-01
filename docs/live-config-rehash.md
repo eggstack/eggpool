@@ -118,11 +118,18 @@ logs the transition (added/removed/changed) at INFO level.  Process-owned
 task resources retain identity across reloads: no duplicated schedules,
 no orphaned tasks.
 
-Model-info enrichment deliberately has no standalone reloadable scheduler.
-`model_info.refresh_interval_s` remains accepted for compatibility but is
-deprecated and does not control a task. The existing `catalog_refresh` task
-provides recurring opportunities, and the model-info service selects due
-rows using per-row TTLs and source cooldowns.
+Model-info materialization deliberately has no standalone reloadable
+scheduler. Automatic local materialization rides the startup path (guarded by
+`models.startup_refresh`, `model_info.enabled`, and
+`model_info.startup_refresh`) and the existing generation-leased
+`catalog_refresh` task cadence (`models.refresh_interval_s`; `0` disables
+recurring ticks); each pass selects missing or due rows up to
+`model_info.max_models_per_cycle` using per-row TTLs with the provider-catalog
+floor. The retired keys `model_info.refresh_interval_s`,
+`model_info.include_in_models_endpoint`, and
+`model_info.store_raw_observations` are tolerated and ignored for 0.9.0,
+omitted from serialization and reload classification, and stop being accepted
+in 0.9.1.
 
 The runtime lifecycle package in ``rust/src/runtime_lifecycle/`` carries
 bounded task and generation transition diagnostics. They are exposed under
@@ -339,13 +346,13 @@ background-task cadences and retention durations:
 `dashboard.retain_request_stats_days`, `dashboard.retain_event_days`,
 `models.ping_retain_days`,
 `metrics.flush_interval_s`, `backup.interval_s`, `backup.retain_count`,
-and `backup.startup_delay_s`. Model-info service construction and its
+and `backup.startup_delay_s`. Model-info construction and its
 per-source/row policy remain restart-required, except for the existing
-generation-owned `model_info.enabled` switch. Every other field remains
+generation-owned `model_info.enabled` switch; the retired model-info keys
+carry no reload row. Every other field remains
 `RESTART_REQUIRED` because it is owned by the supervisor process
 (runtime construction, DB connection, middleware, JSON backend,
-deployment paths, `[upstream]` registry, `[model_info]` service
-construction). When reviewing a future change, move the
+deployment paths, `[upstream]` registry, `[model_info]` construction). When reviewing a future change, move the
 corresponding entry to `LIVE` in the same diff that introduces the
 live replacement path.
 

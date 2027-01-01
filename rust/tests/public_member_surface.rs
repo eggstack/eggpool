@@ -782,6 +782,53 @@ async fn seed_catalog_model(database: &Database) {
         .expect("the catalog model fixture is inserted");
 }
 
+/// One catalog model with a display name, without declaring it published.
+async fn seed_named_catalog_model(database: &Database, model_id: &str, display_name: &str) {
+    let model_id = model_id.to_owned();
+    let display_name = display_name.to_owned();
+    database
+        .call(move |connection| {
+            connection.execute(
+                "INSERT INTO models (model_id, display_name, protocol, provider_id, resolution_status) \
+                 VALUES (?1, ?2, 'openai', 'provider-a', 'resolved')",
+                (model_id, display_name),
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the named catalog model fixture is inserted");
+}
+
+/// A member profile that allows exactly the named models.
+async fn seed_scoped_profile(
+    database: &Database,
+    admin_id: &str,
+    member_id: &str,
+    allowed: &[&str],
+) {
+    let policy = ModelPolicyService::new(database.clone());
+    policy
+        .create_profile(
+            "scoped-members",
+            "Scoped members",
+            "deny",
+            ProfileRateTier::default(),
+            admin_id,
+        )
+        .await
+        .expect("the scoped profile is created");
+    for model_id in allowed {
+        policy
+            .set_profile_rule("scoped-members", model_id, "allow", admin_id)
+            .await
+            .expect("the scoped rule saves");
+    }
+    policy
+        .assign_profile(member_id, "scoped-members", admin_id)
+        .await
+        .expect("the scoped profile is assigned");
+}
+
 /// One catalog model whose identifier holds a reserved character.
 async fn seed_catalog_model_with_reserved_character(database: &Database) {
     database
@@ -1789,6 +1836,270 @@ async fn a_member_self_services_a_personal_upstream_without_the_console() {
             .await
             .expect("bindings are readable")
             .is_empty()
+    );
+
+    stop_server(handle, task).await;
+}
+
+#[tokio::test]
+async fn the_member_models_page_shows_published_labels_and_links_only_for_published_models() {
+    let (_directory, database) = database().await;
+    let admin = bootstrap_admin(&database).await;
+    seed_member_profile(&database, &admin.id).await;
+    seed_runtime_account(&database).await;
+    let member = register_member(&database).await;
+    seed_scoped_profile(&database, &admin.id, &member.id, &["model-a", "model-b"]).await;
+    seed_named_catalog_model(&database, "model-a", "Published Model A").await;
+    seed_named_catalog_model(&database, "model-b", "Unpublished Model B").await;
+    seed_named_catalog_model(&database, "model-c", "Hidden Model C").await;
+    eggpool::public_offering::add_model(&database, "operator", "model-a")
+        .await
+        .expect("the offering accepts model-a");
+    eggpool::public_offering::add_model(&database, "operator", "model-c")
+        .await
+        .expect("the offering accepts model-c");
+
+    let (address, handle, task) = start_server(&database, public_config()).await;
+    let (cookies, _csrf, _location) =
+        sign_in(address, MEMBER, &MEMBER_PASSWORD.replace(' ', "+")).await;
+    let page = http_request(
+        address,
+        "GET",
+        "/my-account/models",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&page), 200, "{page}");
+    assert_eq!(
+        response_header(&page, "content-security-policy"),
+        Some(PUBLIC_CSP)
+    );
+    let body = response_body(&page);
+    assert!(
+        !body.contains("<script"),
+        "the model list is script-free: {body}"
+    );
+    assert!(
+        body.contains("href=\"/site/models/model-a\""),
+        "the published model links to its public page: {body}"
+    );
+    assert!(
+        body.contains("Published Model A"),
+        "the published display name is visible: {body}"
+    );
+    assert!(
+        body.contains("<code>model-a</code>"),
+        "the distinct identifier stays visible: {body}"
+    );
+    assert!(
+        body.contains("<code>model-b</code>"),
+        "the non-published authorized model is identifier-only: {body}"
+    );
+    assert!(
+        !body.contains("href=\"/site/models/model-b\""),
+        "the non-published model has no public link: {body}"
+    );
+    assert!(
+        !body.contains("Unpublished Model B"),
+        "no public fact of a non-published model is shown: {body}"
+    );
+    assert!(
+        !body.contains("model-c") && !body.contains("Hidden Model C"),
+        "an unauthorized published model and its facts are absent: {body}"
+    );
+    assert!(
+        body.contains("This list is filtered by your current model policy."),
+        "the filtered-list explanation stays: {body}"
+    );
+
+    stop_server(handle, task).await;
+}
+
+#[tokio::test]
+async fn the_member_models_page_escapes_labels_and_encodes_reserved_identifiers() {
+    let (_directory, database) = database().await;
+    let admin = bootstrap_admin(&database).await;
+    seed_member_profile(&database, &admin.id).await;
+    seed_runtime_account(&database).await;
+    let member = register_member(&database).await;
+    seed_scoped_profile(&database, &admin.id, &member.id, &["model-a&b"]).await;
+    seed_named_catalog_model(&database, "model-a&b", "Northstar <A&B> \"Quoted\"").await;
+    eggpool::public_offering::add_model(&database, "operator", "model-a&b")
+        .await
+        .expect("the offering accepts the reserved-character model");
+
+    let (address, handle, task) = start_server(&database, public_config()).await;
+    let (cookies, _csrf, _location) =
+        sign_in(address, MEMBER, &MEMBER_PASSWORD.replace(' ', "+")).await;
+    let page = http_request(
+        address,
+        "GET",
+        "/my-account/models",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&page), 200, "{page}");
+    let body = response_body(&page);
+    assert!(
+        body.contains("href=\"/site/models/model-a%26b\""),
+        "the reserved character is percent-encoded in the link: {body}"
+    );
+    assert!(
+        body.contains("<code>model-a&amp;b</code>"),
+        "the identifier is escaped once: {body}"
+    );
+    assert!(
+        body.contains("Northstar &lt;A&amp;B&gt; &quot;Quoted&quot;"),
+        "the published display name is escaped once: {body}"
+    );
+    assert!(
+        !body.contains("<A&B>"),
+        "no raw label markup survives: {body}"
+    );
+
+    stop_server(handle, task).await;
+}
+
+#[tokio::test]
+async fn the_member_models_page_falls_back_to_identifiers_when_publication_read_fails() {
+    let (_directory, database) = database().await;
+    let admin = bootstrap_admin(&database).await;
+    seed_member_profile(&database, &admin.id).await;
+    seed_runtime_account(&database).await;
+    let member = register_member(&database).await;
+    seed_scoped_profile(&database, &admin.id, &member.id, &["model-a"]).await;
+    seed_named_catalog_model(&database, "model-a", "Published Model A").await;
+    eggpool::public_offering::add_model(&database, "operator", "model-a")
+        .await
+        .expect("the offering accepts model-a");
+
+    let (address, handle, task) = start_server(&database, public_config()).await;
+    let (cookies, _csrf, _location) =
+        sign_in(address, MEMBER, &MEMBER_PASSWORD.replace(' ', "+")).await;
+    database
+        .call(|connection| {
+            connection.execute("DROP TABLE public_model_offering", [])?;
+            Ok(())
+        })
+        .await
+        .expect("the offering table is removed");
+
+    let page = http_request(
+        address,
+        "GET",
+        "/my-account/models",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&page), 200, "{page}");
+    let body = response_body(&page);
+    assert!(
+        body.contains("My models") && body.contains("<code>model-a</code>"),
+        "the page still succeeds with identifier-only entries: {body}"
+    );
+    assert!(
+        !body.contains("href=\"/site/models/model-a\""),
+        "a projection read failure emits no link: {body}"
+    );
+    assert!(
+        !body.contains("Published Model A"),
+        "a projection read failure invents no display name: {body}"
+    );
+
+    stop_server(handle, task).await;
+}
+
+#[tokio::test]
+async fn the_member_models_page_preserves_the_empty_state_and_explanation() {
+    let (_directory, database) = database().await;
+    let admin = bootstrap_admin(&database).await;
+    seed_member_profile(&database, &admin.id).await;
+    seed_runtime_account(&database).await;
+    let _member = register_member(&database).await;
+    seed_named_catalog_model(&database, "model-a", "Published Model A").await;
+    eggpool::public_offering::add_model(&database, "operator", "model-a")
+        .await
+        .expect("the offering accepts model-a");
+
+    let (address, handle, task) = start_server(&database, public_config()).await;
+    let (cookies, _csrf, _location) =
+        sign_in(address, MEMBER, &MEMBER_PASSWORD.replace(' ', "+")).await;
+    let page = http_request(
+        address,
+        "GET",
+        "/my-account/models",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&page), 200, "{page}");
+    let body = response_body(&page);
+    assert!(
+        body.contains("No models are available to your account right now."),
+        "the existing empty-state paragraph stays: {body}"
+    );
+    assert!(
+        body.contains("Your profile currently permits no available models; ask an admin to review the profile."),
+        "the profile explanation stays: {body}"
+    );
+    assert!(
+        !body.contains("href=\"/site/models/model-a\""),
+        "an unauthorized model emits no public link: {body}"
+    );
+
+    stop_server(handle, task).await;
+}
+
+#[tokio::test]
+async fn the_admin_console_models_page_uses_the_shared_published_entries_on_a_public_instance() {
+    let (_directory, database) = database().await;
+    let _admin = bootstrap_admin(&database).await;
+    seed_runtime_account(&database).await;
+    seed_named_catalog_model(&database, "model-a", "Published Model A").await;
+    eggpool::public_offering::add_model(&database, "operator", "model-a")
+        .await
+        .expect("the offering accepts model-a");
+
+    let (address, handle, task) = start_server(&database, public_config()).await;
+    let (cookies, _csrf, location) =
+        sign_in(address, "admin", &ADMIN_PASSWORD.replace(' ', "+")).await;
+    assert_eq!(location, "/account");
+    let page = http_request(
+        address,
+        "GET",
+        "/my-account/models",
+        "",
+        Some(&cookies),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(response_status(&page), 200, "{page}");
+    let body = response_body(&page);
+    assert!(
+        body.contains("href=\"/static/dashboard.css\""),
+        "an administrator keeps the console shell: {body}"
+    );
+    assert!(
+        body.contains(
+            "<li><a href=\"/site/models/model-a\">Published Model A</a> <code>model-a</code></li>"
+        ),
+        "the console branch renders the shared published entry: {body}"
+    );
+    assert!(
+        body.contains("This list is filtered by your current model policy."),
+        "the explanation stays on the console branch: {body}"
     );
 
     stop_server(handle, task).await;

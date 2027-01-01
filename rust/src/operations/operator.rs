@@ -385,9 +385,94 @@ pub async fn explain_accounts_near(
     Ok(result)
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelInfoLifecycleSummary {
+    pub enabled: bool,
+    pub provider_catalog_enabled: bool,
+    pub canonical_created: usize,
+    pub canonical_updated: usize,
+    pub aliases_seeded: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ModelInfoRefreshPolicy {
+    known_ttl_s: u64,
+    partial_ttl_s: u64,
+    sparse_new_initial_ttl_s: u64,
+    sparse_new_later_ttl_s: u64,
+    conflict_ttl_s: u64,
+    provider_catalog_ttl_floor_s: u64,
+}
+
+impl ModelInfoRefreshPolicy {
+    fn from_config(config: &Config) -> Self {
+        Self {
+            known_ttl_s: config.model_info.known_ttl_s,
+            partial_ttl_s: config.model_info.partial_ttl_s,
+            sparse_new_initial_ttl_s: config.model_info.sparse_new_initial_ttl_s,
+            sparse_new_later_ttl_s: config.model_info.sparse_new_later_ttl_s,
+            conflict_ttl_s: config.model_info.conflict_ttl_s,
+            provider_catalog_ttl_floor_s: config.model_info.sources.provider_catalog.ttl_seconds,
+        }
+    }
+
+    fn effective_ttl_s(self, status: &str, within_sparse_new_accelerated_window: bool) -> u64 {
+        let selected = match status {
+            "fresh" => self.known_ttl_s,
+            "partial" => self.partial_ttl_s,
+            "sparse_new" if within_sparse_new_accelerated_window => self.sparse_new_initial_ttl_s,
+            "sparse_new" => self.sparse_new_later_ttl_s,
+            "conflicting" => self.conflict_ttl_s,
+            _ => self.partial_ttl_s,
+        };
+        selected.max(self.provider_catalog_ttl_floor_s)
+    }
+}
+
+/// Run the bounded automatic local model-info pass shared by startup and the
+/// generation-leased catalog-refresh callback. No external source is fetched.
+pub async fn run_automatic_model_info_lifecycle(
+    config: &Config,
+    database: &Database,
+) -> Result<ModelInfoLifecycleSummary, DatabaseError> {
+    let enabled = config.model_info.enabled;
+    let provider_catalog_enabled = config.model_info.sources.provider_catalog.enabled;
+    let mut summary = ModelInfoLifecycleSummary {
+        enabled,
+        provider_catalog_enabled,
+        ..ModelInfoLifecycleSummary::default()
+    };
+    if !enabled {
+        return Ok(summary);
+    }
+    if provider_catalog_enabled {
+        let limit = config
+            .model_info
+            .max_models_per_cycle
+            .min(u64::from(MAX_OPERATOR_ROWS)) as i64;
+        let rows = operator_persistence::list_due_catalog_models_for_info(database, limit).await?;
+        let (created, updated) = materialize_catalog_model_info(config, database, rows).await?;
+        summary.canonical_created = created;
+        summary.canonical_updated = updated;
+    }
+    summary.aliases_seeded = seed_configured_aliases(config, database).await?;
+    Ok(summary)
+}
+
 pub async fn refresh_model_info_from_catalog(
     config: &Config,
     database: &Database,
+) -> Result<(usize, usize), DatabaseError> {
+    let rows =
+        operator_persistence::list_catalog_models_for_info(database, i64::from(MAX_OPERATOR_ROWS))
+            .await?;
+    materialize_catalog_model_info(config, database, rows).await
+}
+
+async fn materialize_catalog_model_info(
+    config: &Config,
+    database: &Database,
+    rows: Vec<operator_persistence::CatalogInfoModel>,
 ) -> Result<(usize, usize), DatabaseError> {
     let configured_display_names = config
         .model_info
@@ -402,18 +487,18 @@ pub async fn refresh_model_info_from_catalog(
                 .map(|name| (model_id.clone(), name.to_owned()))
         })
         .collect::<BTreeMap<_, _>>();
-    let rows =
-        operator_persistence::list_catalog_models_for_info(database, i64::from(MAX_OPERATOR_ROWS))
-            .await?;
+    let policy = ModelInfoRefreshPolicy::from_config(config);
     operator_persistence::refresh_model_info_from_catalog(
         database,
         rows,
+        config.model_info.sparse_new_accelerated_days,
         move |row, existing, database_display_name| {
             merge_catalog_model_info(
                 row,
                 existing,
                 database_display_name,
                 &configured_display_names,
+                policy,
             )
         },
     )
@@ -422,12 +507,26 @@ pub async fn refresh_model_info_from_catalog(
 
 fn merge_catalog_model_info(
     row: operator_persistence::CatalogInfoModel,
-    existing: Option<(String, String)>,
+    existing: Option<operator_persistence::ExistingModelInfo>,
     database_display_name: Option<String>,
     configured_display_names: &BTreeMap<String, String>,
+    policy: ModelInfoRefreshPolicy,
 ) -> operator_persistence::ModelInfoCanonicalWrite {
+    let supplied_substantive_facts = catalog_row_substantive_fact_count(&row);
+    let existing_status = existing.as_ref().map(|existing| existing.status.clone());
+    let conflicts = existing
+        .as_ref()
+        .is_some_and(|existing| model_info_conflicts_present(&existing.conflicts_json));
+    let within_sparse_new_accelerated_window = existing
+        .as_ref()
+        .is_none_or(|existing| existing.within_sparse_new_accelerated_window);
     let (mut detail, mut provenance) = existing
-        .map(|(detail, provenance)| (object_from_text(&detail), object_from_text(&provenance)))
+        .map(|existing| {
+            (
+                object_from_text(&existing.detail_json),
+                object_from_text(&existing.provenance_json),
+            )
+        })
         .unwrap_or_default();
     let mut provider_fields = source_provenance_fields(&provenance, "provider_catalog");
     let operator_fields = source_provenance_fields(&provenance, "operator");
@@ -514,6 +613,16 @@ fn merge_catalog_model_info(
         created_at,
     );
 
+    let status = classify_model_info_status(
+        &detail,
+        &provider_fields,
+        existing_status.as_deref(),
+        conflicts,
+        supplied_substantive_facts,
+    );
+    let sparse = status == "sparse_new";
+    let next_refresh_ttl_s = policy.effective_ttl_s(status, within_sparse_new_accelerated_window);
+
     let sources = provenance
         .entry("sources")
         .or_insert_with(|| Value::Object(serde_json::Map::new()));
@@ -542,6 +651,9 @@ fn merge_catalog_model_info(
         model_id,
         detail_json,
         provenance_json,
+        status: status.to_owned(),
+        sparse,
+        next_refresh_ttl_s,
     }
 }
 
@@ -562,6 +674,36 @@ pub async fn show_model_info(
     model_id: &str,
 ) -> Result<Option<Value>, DatabaseError> {
     operator_persistence::show_model_info(database, model_id.to_owned()).await
+}
+
+/// Whether a non-withdrawn catalog model exists for this identifier.
+pub async fn catalog_model_exists(
+    database: &Database,
+    model_id: &str,
+) -> Result<bool, DatabaseError> {
+    operator_persistence::catalog_model_exists(database, model_id.to_owned()).await
+}
+
+/// The operator override fields the console facts form prefills from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelInfoOverrideFacts {
+    pub family: Option<String>,
+    pub display_name: Option<String>,
+    pub notes: Option<String>,
+}
+
+/// Read the stored operator overrides for one existing model, when a row exists.
+pub async fn show_model_info_override_facts(
+    database: &Database,
+    model_id: &str,
+) -> Result<Option<ModelInfoOverrideFacts>, DatabaseError> {
+    let row =
+        operator_persistence::show_model_info_override_facts(database, model_id.to_owned()).await?;
+    Ok(row.map(|row| ModelInfoOverrideFacts {
+        family: row.family,
+        display_name: row.display_name,
+        notes: row.notes,
+    }))
 }
 
 /// Return the newest bounded, metadata-only model observations for dashboard
@@ -1063,6 +1205,140 @@ impl CostRow {
             + self.output_tokens.max(self.reasoning).max(0)
             + self.cache_read.max(0)
             + self.cache_write.max(0)
+    }
+}
+
+fn catalog_row_substantive_fact_count(row: &operator_persistence::CatalogInfoModel) -> usize {
+    let capabilities = object_from_text(&row.capabilities);
+    let source_metadata = object_from_text(&row.source_metadata);
+    let capability_facts = capabilities
+        .iter()
+        .filter(|(key, value)| provider_fact_value_is_substantive(key, value))
+        .count();
+    let source_facts = usize::from(source_metadata.values().any(value_is_nonempty));
+    capability_facts + source_facts
+}
+
+fn materialized_substantive_provider_fact_count(
+    detail: &Map<String, Value>,
+    provider_fields: &Map<String, Value>,
+) -> usize {
+    provider_fields
+        .keys()
+        .filter(|key| key.as_str() != "protocol" && key.as_str() != "display_name")
+        .filter(|key| {
+            detail
+                .get(key.as_str())
+                .is_some_and(|value| provider_fact_value_is_substantive(key, value))
+        })
+        .count()
+}
+
+fn classify_model_info_status(
+    detail: &Map<String, Value>,
+    provider_fields: &Map<String, Value>,
+    existing_status: Option<&str>,
+    conflicts: bool,
+    supplied_substantive_fact_count: usize,
+) -> &'static str {
+    if conflicts {
+        return "conflicting";
+    }
+    let has_provider_materialization = provider_fields
+        .keys()
+        .any(|key| provider_fact_materialized(key, detail));
+    if existing_status == Some("manual_override") && !has_provider_materialization {
+        return "manual_override";
+    }
+    let has_display_name = detail
+        .get("display_name")
+        .and_then(Value::as_str)
+        .is_some_and(|name| !name.trim().is_empty());
+    let materialized_count = materialized_substantive_provider_fact_count(detail, provider_fields);
+    let all_supplied_materialized = supplied_substantive_fact_count == 0
+        || materialized_count >= supplied_substantive_fact_count;
+    if has_display_name && materialized_count > 0 && all_supplied_materialized {
+        return "fresh";
+    }
+    if has_display_name || materialized_count > 0 || supplied_substantive_fact_count > 0 {
+        return "partial";
+    }
+    "sparse_new"
+}
+
+fn provider_fact_materialized(key: &str, detail: &Map<String, Value>) -> bool {
+    let Some(value) = detail.get(key) else {
+        return false;
+    };
+    match key {
+        "protocol" | "display_name" => value.as_str().is_some_and(|text| !text.trim().is_empty()),
+        _ => provider_fact_value_is_substantive(key, value),
+    }
+}
+
+fn provider_fact_value_is_substantive(key: &str, value: &Value) -> bool {
+    match key {
+        "supports_tools" | "supports_vision" => value.as_bool().is_some(),
+        "thinking" => thinking_fact_is_substantive(value),
+        "source_metadata" => value.is_object() && value_is_nonempty(value),
+        _ => value_is_nonempty(value),
+    }
+}
+
+fn thinking_fact_is_substantive(value: &Value) -> bool {
+    let Some(thinking) = value.as_object() else {
+        return value_is_nonempty(value);
+    };
+    let non_unknown_status = thinking
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| !matches!(status.to_ascii_lowercase().as_str(), "unknown" | ""));
+    let non_unknown_source = thinking
+        .get("source")
+        .and_then(Value::as_str)
+        .is_some_and(|source| !matches!(source.to_ascii_lowercase().as_str(), "unknown" | ""));
+    let non_empty_lists = ["native_protocols", "supported_efforts"].iter().any(|key| {
+        thinking
+            .get(*key)
+            .and_then(Value::as_array)
+            .is_some_and(|values| !values.is_empty())
+    });
+    let set_controls = ["toggle", "effort", "budget"].iter().any(|key| {
+        thinking
+            .get(*key)
+            .and_then(Value::as_str)
+            .is_some_and(|status| !matches!(status.to_ascii_lowercase().as_str(), "unknown" | ""))
+    });
+    let configured_budgets = ["budget_tokens_min", "budget_tokens_max"]
+        .iter()
+        .any(|key| thinking.get(*key).is_some_and(|value| !value.is_null()));
+    non_unknown_status
+        || non_unknown_source
+        || non_empty_lists
+        || set_controls
+        || configured_budgets
+}
+
+fn value_is_nonempty(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(object) => object.values().any(value_is_nonempty),
+        Value::Bool(_) | Value::Number(_) => true,
+    }
+}
+
+fn model_info_conflicts_present(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "{}" || trimmed == "[]" || trimmed == "null" {
+        return false;
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(conflicts)) => !conflicts.is_empty(),
+        Ok(Value::Array(conflicts)) => !conflicts.is_empty(),
+        Ok(Value::Null) => false,
+        Ok(_) | Err(_) => true,
     }
 }
 

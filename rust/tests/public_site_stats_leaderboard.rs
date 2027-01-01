@@ -9,16 +9,14 @@
 //! preceding week, the statement of how they are collected, and no
 //! operator-identifying fact.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 use axum::body::Body;
 use eggpool::{
     Config,
     accounts::{AccountRegistry, CredentialStore},
     catalog::ModelCatalogCache,
+    config::{AccountConfig, ProviderConfig, ProviderStaticModelConfig},
     coordinator::{
         AttemptBuilder, DurableFinalizer, FinalizationSupervisor, FiniteCoordinator,
         InferenceState, PublicationService, RetryPolicy, StreamingCoordinator, WireResolver,
@@ -69,11 +67,35 @@ fn public_config() -> Config {
 
 /// An inference state with no providers, enough to build a router.
 fn inference_state(database: &Database, config: &Config) -> Arc<InferenceState> {
+    let accounts = config
+        .providers
+        .iter()
+        .flat_map(|(provider_id, provider)| {
+            provider
+                .accounts
+                .iter()
+                .enumerate()
+                .map(move |(index, account)| eggpool::db::Account {
+                    id: i64::try_from(index + 1).expect("account index"),
+                    name: account.name.clone(),
+                    api_key_env: account.api_key_env.clone(),
+                    enabled: account.enabled,
+                    weight: account.weight,
+                    provider_id: provider_id.clone(),
+                })
+        })
+        .collect::<Vec<_>>();
     let registry =
-        AccountRegistry::from_config(config, &[], &CredentialStore::default()).expect("registry");
+        AccountRegistry::from_config(config, &accounts, &CredentialStore::from_config(config))
+            .expect("registry");
+    let mut catalog = ModelCatalogCache::default();
+    catalog.set_config(config);
+    catalog
+        .seed_static_models(config)
+        .expect("static models seed");
     let router = RoutingRouter::new(
         registry,
-        ModelCatalogCache::default(),
+        catalog,
         QuotaEstimator::new(Vec::<eggpool::quota::AccountQuota>::new()),
         None,
         EligibilityPolicy::default(),
@@ -116,7 +138,7 @@ fn inference_state(database: &Database, config: &Config) -> Arc<InferenceState> 
             .compile_model_router_registry()
             .expect("router registry"),
         Arc::new(eggpool::model_router::ModelRouterAffinity::default()),
-        BTreeSet::new(),
+        config.providers.keys().cloned().collect(),
         10 * 1024 * 1024,
         router,
     ))
@@ -519,4 +541,79 @@ async fn the_model_figures_carry_no_operator_identifying_fact() {
             "the page must not publish {secret}: {body}"
         );
     }
+}
+
+#[tokio::test]
+async fn operator_display_name_reaches_the_leaderboard_and_chart_labels() {
+    let (_directory, database) = database().await;
+    insert_model_traffic(&database).await;
+    write_state(&database, "m031-admin", &stats_state())
+        .await
+        .expect("the stats switch is enabled");
+    for model in ["m031-probe-alpha", "m031-probe-beta", "m031-probe-gamma"] {
+        eggpool::public_offering::add_model(&database, "m031-admin", model)
+            .await
+            .expect("the offering accepts a known model");
+    }
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO model_info_overrides(model_id, display_name) VALUES (?1, ?2)",
+                params!["m031-probe-alpha", "Stored Alpha"],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the stored operator display name inserts");
+    let mut config = public_config();
+    config.providers.insert(
+        "m031-secret-provider".to_owned(),
+        ProviderConfig {
+            id: "m031-secret-provider".to_owned(),
+            base_url: "https://provider.invalid/v1".to_owned(),
+            protocols: vec!["openai".to_owned()],
+            accounts: vec![AccountConfig {
+                name: "m031-traffic-account".to_owned(),
+                api_key: Some("m031-traffic-account-key".into()),
+                enabled: true,
+                ..AccountConfig::default()
+            }],
+            static_models: ["m031-probe-alpha", "m031-probe-beta", "m031-probe-gamma"]
+                .into_iter()
+                .map(|model_id| ProviderStaticModelConfig {
+                    id: model_id.to_owned(),
+                    protocol: Some("openai".to_owned()),
+                    ..ProviderStaticModelConfig::default()
+                })
+                .collect(),
+            ..ProviderConfig::default()
+        },
+    );
+    config.model_info.overrides.insert(
+        "m031-probe-beta".to_owned(),
+        eggpool::config::ModelInfoOverrideConfig {
+            display_name: Some("Configured Beta".to_owned()),
+            ..eggpool::config::ModelInfoOverrideConfig::default()
+        },
+    );
+    let app = build_router(app_state(config, database).await);
+    let (status, body) = get(&app, "/site/stats").await;
+    assert_eq!(status, 200, "{body}");
+
+    assert!(
+        body.contains(r#"<span class="site-leaderboard-model">Stored Alpha</span>"#),
+        "the leaderboard names the stored operator display name: {body}"
+    );
+    assert!(
+        body.contains(r#"<span class="site-leaderboard-model">Configured Beta</span>"#),
+        "the leaderboard names the configured operator display name: {body}"
+    );
+    assert!(
+        body.contains(r#"<th scope="col" class="site-aligned-col-0">Stored Alpha</th>"#),
+        "the chart aligned table labels the stored operator display name: {body}"
+    );
+    assert!(
+        body.contains(r#"<th scope="col" class="site-aligned-col-1">Configured Beta</th>"#),
+        "the chart aligned table labels the configured operator display name: {body}"
+    );
 }

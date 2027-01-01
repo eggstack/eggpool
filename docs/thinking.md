@@ -8,7 +8,7 @@ EggPool models thinking/reasoning as a three-layer problem:
 
 1. **Native support**: a model may support extended thinking natively (e.g. Anthropic's `thinking` blocks, OpenAI's `reasoning_content`).
 2. **Transcoding**: EggPool may be able to translate client controls between protocols (OpenAI `reasoning_effort` ↔ Anthropic `thinking` blocks).
-3. **Discovery**: clients discover support through `eggpool.capabilities` in `/v1/models`.
+3. **Discovery**: thinking metadata is visible on the public model page, the console model-info detail page, and the authenticated `/api/integrations/v1/profile`; `/v1/models` stays the standard OpenAI-compatible model list with only `id`, `object`, `owned_by`, and `name`.
 
 Key invariants:
 
@@ -263,76 +263,21 @@ effort_to_budget_tokens = { low = 1024, medium = 10000, high = 128000 }
 
 Source: `rust/src/config.rs`, `rust/src/catalog/cache.rs`
 
-## 5. `/v1/models` Metadata
+## 5. Thinking Metadata Visibility
 
-Capabilities are exposed under `eggpool.capabilities.thinking` in each model object. The serialization is compact: unknown/empty values are omitted.
+`/v1/models` keeps the standard OpenAI-compatible model-list contract: each
+entry carries only `id`, `object`, `owned_by`, and `name`. It does not carry a
+capability block or another extension object.
 
-### Provider-Scoped Entry (full shape)
+Thinking capability metadata is resolved from the existing catalog, model-info,
+and routing-policy facts for the exact provider/model pair. The authenticated
+`/api/integrations/v1/profile`, the console model-info detail page, and the
+public model pages are where that metadata is presented; the public pages
+disclose only published models and follow the public fact classes. An
+`"unknown"` status means no capability data has been observed; it is not a
+claim that thinking is unsupported.
 
-When `models.collapse_models = false` (the default), each provider gets its own model entry:
-
-```json
-{
-  "id": "claude-sonnet-4-20250514/anthropic-prod",
-  "object": "model",
-  "owned_by": "anthropic-prod",
-  "name": "Claude Sonnet 4",
-  "eggpool": {
-    "provider_id": "anthropic-prod",
-    "base_model_id": "claude-sonnet-4-20250514",
-    "capabilities": {
-      "thinking": {
-        "status": "supported",
-        "source": "provider_catalog",
-        "native_protocols": ["anthropic"],
-        "control_contract": {
-          "toggle": "unsupported",
-          "effort": "supported",
-          "budget": "supported",
-          "accepted_efforts": ["low", "medium", "high"]
-        },
-        "anthropic_request_fields": ["thinking", "thinking_budget"],
-        "anthropic_response_fields": ["thinking"],
-        "anthropic_stream_delta_fields": ["thinking"],
-        "anthropic_response_block_types": ["thinking"],
-        "budget_tokens_min": 1024,
-        "budget_tokens_max": 128000,
-        "effort_to_budget_tokens": {"low": 1024, "medium": 10000, "high": 128000}
-      }
-    }
-  }
-}
-```
-
-### Collapsed Entry with Mixed Status
-
-When `models.collapse_models = true`, a single entry aggregates all providers:
-
-```json
-{
-  "id": "claude-sonnet-4-20250514",
-  "object": "model",
-  "eggpool": {
-    "providers": ["anthropic-prod", "anthropic-readonly"],
-    "routing_priority_max": 5,
-    "capabilities": {
-      "thinking": {
-        "status": "mixed",
-        "source": "aggregate",
-        "native_protocols": ["anthropic"],
-        "providers": {
-          "anthropic-prod": "supported",
-          "anthropic-readonly": "unsupported"
-        }
-      }
-    }
-  }
-}
-```
-
-The `providers` dict in the thinking block shows per-provider status so clients can understand why the aggregate is `mixed`.
-
-Source: `rust/src/catalog/cache.rs`
+Source: `rust/src/catalog/cache.rs`, `rust/src/public_model_facts.rs`
 
 ## 6. Routing Policy
 
@@ -571,9 +516,9 @@ Restart the service after configuration changes.
 
 ---
 
-### Model listing shows `unknown` support
+### Thinking metadata shows `unknown` support
 
-**Symptoms:** `/v1/models` returns `thinking.status = "unknown"` for a model you believe supports thinking.
+**Symptoms:** The public model page or authenticated `/api/integrations/v1/profile` reports thinking status `"unknown"` for a model you believe supports thinking.
 
 **Cause:** No capability data has been populated yet. This is the default state: `"unknown"` means "no data observed", not "unsupported".
 
@@ -594,7 +539,7 @@ native_protocols = ["anthropic"]
 **Cause:** No compatible upstream account was found. All candidates were filtered by the capability policy (e.g. `unsupported_thinking = "reject"` with no `"supported"` providers).
 
 **Fix:**
-- Check the model's capability status in `/v1/models`.
+- Check the model's capability status on the public model page, the console model-info detail, or the authenticated `/api/integrations/v1/profile`.
 - Verify `[transcoder.capability_policy]` settings.
 - If the model does support thinking but status is wrong, set a manual override.
 - If you want best-effort routing, change `unknown_thinking` or `unsupported_thinking` to `route_best_effort`.

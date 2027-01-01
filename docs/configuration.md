@@ -44,9 +44,12 @@ fingerprints retain process-local affinity; changed fingerprints reclassify
 the next request; removed aliases are no longer reachable. A process restart
 clears affinity intentionally.
 
-Configured aliases are appended to `/v1/models` as compact objects owned by
-`eggpool`. They advertise only `virtual` and `model_router` metadata, not
-context limits, capabilities, prices, route descriptions, or selector state.
+Configured aliases do not add discovery extension fields: when a virtual alias
+is exposed in `/v1/models`, it uses the standard OpenAI-compatible model object
+with only `id`, `object`, `owned_by`, and `name`. It does not advertise
+`virtual` or `model_router` metadata, context limits, capabilities, prices,
+route descriptions, or selector state; rich metadata stays on the authenticated
+`/api/integrations/v1/profile` and on the console and public model pages.
 If a virtual alias collides with an unsuffixed concrete catalog ID, the virtual
 alias wins that exact exposure and the provider-qualified concrete entries
 remain available.
@@ -72,6 +75,49 @@ treat an operator-configured provider as an EggPool metadata source.
 Plain `check-config` keeps the current defaults, including OpenRouter
 model-info. Copy the example and restart if a restart-required key
 changed.
+
+## Model information
+
+`[model_info]` configures local, bounded materialization of model facts from
+the persisted provider catalog and operator-supplied facts. No external
+fetcher exists in this build: `sources.openrouter`,
+`sources.artificial_analysis`, and `sources.huggingface` remain parseable and
+inert, and an enabled external source publishes nothing from it.
+
+| Path | Default | Meaning |
+|---|---:|---|
+| `[model_info].enabled` | `true` | Enable automatic local materialization and configured-alias seeding; live-reloadable. |
+| `startup_refresh` | `true` | Run one bounded pass after the startup catalog refresh when `[models].startup_refresh` is also true. |
+| `known_ttl_s` | `86400` | Refresh TTL for fresh rows and observation retention window. |
+| `partial_ttl_s` | `43200` | Refresh TTL for partially-known rows. |
+| `sparse_new_initial_ttl_s` | `3600` | First sparse-row retry TTL. |
+| `sparse_new_later_ttl_s` | `21600` | Sparse-row retry TTL after the acceleration window. |
+| `sparse_new_accelerated_days` | `7` | Days a new sparse row keeps the initial TTL. |
+| `conflict_ttl_s` | `7200` | Retry TTL for conflicting rows. |
+| `max_models_per_cycle` | `50` | Maximum missing or due catalog rows materialized per automatic pass. |
+| `sources.provider_catalog.ttl_seconds` | `300` | Floor for every effective refresh TTL. |
+| `aliases` | `[]` | Configured aliases seeded during an automatic pass. |
+| `overrides` | `{}` | Operator display/status overrides; operator facts survive refresh merges. |
+
+Automatic passes run only after a successful startup catalog refresh and as the
+bounded follow-up to a successful `catalog_refresh` task tick. The recurring
+cadence is `[models].refresh_interval_s` (`0` disables recurring ticks). A
+failed model-info pass is isolated: it logs a warning and never blocks startup,
+catalog refresh, routing, or requests. Each pass materializes missing or due
+rows up to `max_models_per_cycle`, classifies `fresh`, `partial`,
+`sparse_new`, `conflicting`, or `manual_override` from the facts the catalog
+supplies, and never schedules a TTL below `provider_catalog.ttl_seconds`.
+`stale` is derived at read time when a materialized row passes its
+`next_refresh_at`. Setting `[model_info].enabled = false` disables automatic
+work and alias seeding; `eggpool modelinfo refresh` remains an explicit manual
+full sweep.
+
+The retired keys `model_info.refresh_interval_s`,
+`model_info.include_in_models_endpoint`, and
+`model_info.store_raw_observations` are still accepted and ignored for 0.9.0,
+are omitted from serialization and reload classification, and stop being
+accepted in 0.9.1. `eggpool check-config` and startup name each present retired
+key once without echoing its value.
 
 ## Retired tools execution switches
 

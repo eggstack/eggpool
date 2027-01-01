@@ -197,6 +197,37 @@ async fn a_public_dashboard_serves_the_model_page_without_a_session() {
 }
 
 #[tokio::test]
+async fn a_public_dashboard_names_a_known_catalog_model_without_offering_the_operator_form() {
+    let (_directory, database) = database().await;
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO models (model_id, display_name, protocol, provider_id, resolution_status) \
+                 VALUES ('known-model', 'Known Model', 'openai', 'provider-a', 'resolved')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the catalog model inserts");
+    let app = build_router(app_state(config(true), database).await);
+    let (status, _headers, body) = get(&app, "/models/known-model").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains("has not been materialized for this model yet"),
+        "a known catalog model states it has no canonical row yet: {body}"
+    );
+    assert!(
+        !body.contains("Model info not available."),
+        "a known catalog model is not reported as unknown: {body}"
+    );
+    assert!(
+        !body.contains("Operator facts"),
+        "the public read-only dashboard offers no operator facts form: {body}"
+    );
+}
+
+#[tokio::test]
 async fn a_private_dashboard_refuses_the_model_page_without_the_key() {
     let (_directory, database) = database().await;
     let app = build_router(app_state(config(false), database).await);

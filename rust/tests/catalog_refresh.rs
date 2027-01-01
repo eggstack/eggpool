@@ -3,11 +3,21 @@ use std::sync::{Arc, Mutex};
 use eggpool::{
     Config,
     accounts::{AccountRegistry, CredentialStore},
-    catalog::{CatalogModelEvent, CatalogService, RefreshOutcome},
-    config::{AccountConfig as ConfigAccount, ProviderAuthConfig, ProviderConfig},
-    db::{AccountConfig, AccountRepository, Database, DatabaseConfig, MigrationRunner},
+    catalog::{
+        CatalogModelEvent, CatalogService, EffectiveModelLimits, ModelCatalogCache, ModelInput,
+        RefreshOutcome,
+    },
+    config::{
+        AccountConfig as ConfigAccount, ModelOverrideConfig, ProviderAuthConfig, ProviderConfig,
+    },
+    db::{
+        AccountConfig, AccountRepository, CatalogModelWrite, CatalogPersistenceBatch,
+        CatalogRepository, Database, DatabaseConfig, MigrationRunner, ProviderModelWrite,
+    },
     providers::ProviderClientPool,
+    public_model_facts::{FactClass, ModelFactInput, model_facts},
 };
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -475,4 +485,278 @@ fn durable_model_rows_seed_additively_per_account() {
         snapshot.freshness.is_empty(),
         "stored rows are not freshness evidence"
     );
+}
+
+fn fixture_limits(
+    context: Option<u64>,
+    input: Option<u64>,
+    output: Option<u64>,
+    context_source: &str,
+    input_source: &str,
+    output_source: &str,
+) -> EffectiveModelLimits {
+    EffectiveModelLimits {
+        context_tokens: context,
+        input_tokens: input,
+        output_tokens: output,
+        enforce: true,
+        context_source: context_source.to_owned(),
+        input_source: input_source.to_owned(),
+        output_source: output_source.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn parsed_catalog_limits_carry_their_catalog_source_and_missing_stays_unknown() {
+    let (database, _directory) = database().await;
+    let now = 1_700_000_000;
+    let batch = CatalogPersistenceBatch {
+        models: vec![
+            CatalogModelWrite {
+                model_id: "catalog-only".into(),
+                display_name: None,
+                protocol: "openai".into(),
+                capabilities: json!({}),
+                source_metadata: json!({
+                    "max_context_tokens": 131_072,
+                    "max_input_tokens": 65_536
+                }),
+                first_seen_at: now,
+                last_seen_at: now,
+                protocol_source: Some("fixture".into()),
+            },
+            CatalogModelWrite {
+                model_id: "parsed-model".into(),
+                display_name: None,
+                protocol: "openai".into(),
+                capabilities: json!({"max_context_tokens": 128_000}),
+                source_metadata: json!({"max_input_tokens": 64_000}),
+                first_seen_at: now,
+                last_seen_at: now,
+                protocol_source: Some("fixture".into()),
+            },
+        ],
+        provider_models: vec![ProviderModelWrite {
+            model_id: "parsed-model".into(),
+            provider_id: "provider-a".into(),
+            display_name: None,
+            protocol: Some("openai".into()),
+            capabilities: json!({"max_context_tokens": 64_000}),
+            source_metadata: json!({"max_output_tokens": 8_192}),
+            protocol_source: Some("fixture".into()),
+            first_seen_at: now,
+            last_seen_at: now,
+            resolution_status: "resolved".into(),
+        }],
+        ..CatalogPersistenceBatch::default()
+    };
+    CatalogRepository::new(&database)
+        .seed_static_persistence(batch)
+        .await
+        .expect("the persisted catalog rows seed");
+
+    let mut cache = ModelCatalogCache::default();
+    cache
+        .hydrate_from_db(&database)
+        .await
+        .expect("the catalog hydrates from its durable rows");
+
+    let provider_limits = cache
+        .get_effective_limits("parsed-model", Some("provider-a"))
+        .expect("the provider row parsed its limits");
+    assert_eq!(provider_limits.context_tokens, Some(64_000));
+    assert_eq!(provider_limits.context_source, "upstream_metadata");
+    assert_eq!(provider_limits.input_tokens, None);
+    assert_eq!(provider_limits.input_source, "unknown");
+    assert_eq!(provider_limits.output_tokens, Some(8_192));
+    assert_eq!(provider_limits.output_source, "upstream_metadata");
+
+    let model_limits = cache
+        .get_effective_limits("catalog-only", None)
+        .expect("the model row parsed its limits");
+    assert_eq!(model_limits.context_tokens, Some(131_072));
+    assert_eq!(model_limits.context_source, "upstream_metadata");
+    assert_eq!(model_limits.input_tokens, Some(65_536));
+    assert_eq!(model_limits.input_source, "upstream_metadata");
+    assert_eq!(model_limits.output_tokens, None);
+    assert_eq!(model_limits.output_source, "unknown");
+
+    let input = ModelFactInput {
+        model_id: "catalog-only",
+        limits: Some(&model_limits),
+        ..ModelFactInput::default()
+    };
+    let facts = model_facts(&input);
+    let context = facts
+        .iter()
+        .find(|fact| fact.key == "context")
+        .expect("context fact");
+    assert_eq!(context.source.as_deref(), Some("catalog"));
+    assert_eq!(context.class, FactClass::UpstreamCatalog);
+    let output = facts
+        .iter()
+        .find(|fact| fact.key == "output")
+        .expect("output fact");
+    assert_eq!(output.value, eggpool::public_model_facts::UNKNOWN);
+    assert_eq!(output.source.as_deref(), Some("unknown"));
+}
+
+#[test]
+fn multi_provider_minimum_records_the_winning_source_under_deterministic_order() {
+    let mut cache = ModelCatalogCache::default();
+    cache.set_account_provider("account-b", "provider-b");
+    cache.set_account_provider("account-a", "provider-a");
+
+    // provider-b is inserted first and supplies the lower input minimum; for
+    // the equal context minimum, the stable provider order chooses provider-a.
+    let mut provider_b = ModelInput::new("model-a");
+    provider_b.limits = fixture_limits(
+        Some(100_000),
+        Some(64_000),
+        None,
+        "static_config",
+        "static_config",
+        "conservative",
+    );
+    let mut provider_a = ModelInput::new("model-a");
+    provider_a.limits = fixture_limits(
+        Some(100_000),
+        Some(128_000),
+        None,
+        "provider_catalog",
+        "upstream_metadata",
+        "operator",
+    );
+    cache
+        .seed_from_account("account-b", "provider-b", &[provider_b])
+        .expect("provider-b seeds");
+    cache
+        .seed_from_account("account-a", "provider-a", &[provider_a])
+        .expect("provider-a seeds");
+
+    let merged = cache
+        .get_effective_limits("model-a", None)
+        .expect("the merged limits exist");
+    assert_eq!(merged.context_tokens, Some(100_000));
+    assert_eq!(
+        merged.context_source, "provider_catalog",
+        "the tie goes to the stable lower provider id"
+    );
+    assert_eq!(merged.input_tokens, Some(64_000));
+    assert_eq!(
+        merged.input_source, "static_config",
+        "the lower input minimum carries its own provider source"
+    );
+    assert_eq!(merged.output_tokens, None);
+    assert_eq!(
+        merged.output_source, "unknown",
+        "a figure no provider supplies stays unknown, never conservative"
+    );
+
+    let input = ModelFactInput {
+        model_id: "model-a",
+        limits: Some(&merged),
+        ..ModelFactInput::default()
+    };
+    let facts = model_facts(&input);
+    let context = facts
+        .iter()
+        .find(|fact| fact.key == "context")
+        .expect("context fact");
+    assert_eq!(context.source.as_deref(), Some("catalog"));
+    assert_eq!(context.class, FactClass::UpstreamCatalog);
+    let input_limit = facts
+        .iter()
+        .find(|fact| fact.key == "input_limit")
+        .expect("input fact");
+    assert_eq!(input_limit.source.as_deref(), Some("operator"));
+    assert_eq!(input_limit.class, FactClass::OperatorDeclaration);
+    let output = facts
+        .iter()
+        .find(|fact| fact.key == "output")
+        .expect("output fact");
+    assert_eq!(output.value, eggpool::public_model_facts::UNKNOWN);
+    assert_eq!(output.source.as_deref(), Some("unknown"));
+}
+
+#[test]
+fn catalog_limit_overrides_keep_their_operator_source() {
+    let mut config = Config::default();
+    config.model_overrides.insert(
+        "model-a".into(),
+        ModelOverrideConfig {
+            max_context_tokens: Some(300_000),
+            ..ModelOverrideConfig::default()
+        },
+    );
+    config.providers.insert(
+        "provider-a".into(),
+        ProviderConfig {
+            id: "provider-a".into(),
+            ..ProviderConfig::default()
+        },
+    );
+    config
+        .providers
+        .get_mut("provider-a")
+        .expect("provider fixture")
+        .model_overrides
+        .insert(
+            "model-a".into(),
+            ModelOverrideConfig {
+                max_output_tokens: Some(12_000),
+                ..ModelOverrideConfig::default()
+            },
+        );
+
+    let mut cache = ModelCatalogCache::default();
+    cache.set_config(&config);
+    cache.set_account_provider("account-a", "provider-a");
+    let mut input = ModelInput::new("model-a");
+    input.limits = fixture_limits(
+        Some(100_000),
+        Some(50_000),
+        Some(4_000),
+        "upstream_metadata",
+        "upstream_metadata",
+        "upstream_metadata",
+    );
+    cache
+        .seed_from_account("account-a", "provider-a", &[input])
+        .expect("provider-a seeds");
+
+    let effective = cache
+        .get_effective_limits("model-a", Some("provider-a"))
+        .expect("the provider's effective limits exist");
+    assert_eq!(effective.context_tokens, Some(300_000));
+    assert_eq!(effective.context_source, "global_override");
+    assert_eq!(effective.input_tokens, Some(50_000));
+    assert_eq!(effective.input_source, "upstream_metadata");
+    assert_eq!(effective.output_tokens, Some(12_000));
+    assert_eq!(effective.output_source, "provider_override");
+
+    let fact_input = ModelFactInput {
+        model_id: "model-a",
+        limits: Some(&effective),
+        ..ModelFactInput::default()
+    };
+    let facts = model_facts(&fact_input);
+    let context = facts
+        .iter()
+        .find(|fact| fact.key == "context")
+        .expect("context fact");
+    assert_eq!(context.source.as_deref(), Some("operator"));
+    assert_eq!(context.class, FactClass::OperatorDeclaration);
+    let input_limit = facts
+        .iter()
+        .find(|fact| fact.key == "input_limit")
+        .expect("input fact");
+    assert_eq!(input_limit.source.as_deref(), Some("catalog"));
+    assert_eq!(input_limit.class, FactClass::UpstreamCatalog);
+    let output = facts
+        .iter()
+        .find(|fact| fact.key == "output")
+        .expect("output fact");
+    assert_eq!(output.source.as_deref(), Some("operator"));
+    assert_eq!(output.class, FactClass::OperatorDeclaration);
 }

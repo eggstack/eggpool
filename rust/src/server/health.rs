@@ -6,6 +6,11 @@ pub(super) async fn healthz() -> Response {
     json_response(StatusCode::OK, json!({"status": "ok"}))
 }
 
+/// Standard OpenAI-compatible authorized model discovery.
+///
+/// Each entry carries exactly `id`, `object`, `owned_by`, and `name`; the
+/// rich EggPool projection lives on `integration_profile` and the console and
+/// public model pages, never as an extension object here.
 pub(super) async fn models_api(
     State(state): State<AppState>,
     Extension(principal): Extension<crate::identity::AuthenticatedPrincipal>,

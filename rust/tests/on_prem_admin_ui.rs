@@ -1029,13 +1029,25 @@ async fn managed_server_with_proxies(
     ServerRuntimeHandle,
     tokio::task::JoinHandle<()>,
 ) {
-    let process = ProcessRuntime::new(database.clone()).expect("process runtime");
     let mut config = Config::default();
     config.server.host = "127.0.0.1".to_owned();
     config.server.api_key = None;
     config.dashboard.enabled = true;
     config.dashboard.public = true;
     config.security.trusted_proxies = trusted_proxies;
+    managed_server_with_config(database, config).await
+}
+
+/// Start a managed dashboard carrying the supplied configuration.
+async fn managed_server_with_config(
+    database: &Database,
+    config: Config,
+) -> (
+    std::net::SocketAddr,
+    ServerRuntimeHandle,
+    tokio::task::JoinHandle<()>,
+) {
+    let process = ProcessRuntime::new(database.clone()).expect("process runtime");
     let candidate =
         RuntimeGenerationFactory::prepare(&process, config.clone(), "browser-signin".into(), 1)
             .await
@@ -1055,6 +1067,38 @@ async fn managed_server_with_proxies(
         let _ = runtime.serve_listener(listener).await;
     });
     (address, handle, task)
+}
+
+/// A managed dashboard with an operator-public deployment profile and one
+/// configured upstream provider, so the public model pages are mounted.
+fn public_managed_config() -> Config {
+    let mut config = Config::default();
+    config.deployment.profile = "public-invited".to_owned();
+    config.server.host = "127.0.0.1".to_owned();
+    config.server.api_key = None;
+    config.dashboard.enabled = true;
+    config.dashboard.public = true;
+    config.models.startup_refresh = false;
+    config.registration.enabled = true;
+    config.registration.verification_required = false;
+    config.registration.base_url = "https://member.example.test".to_owned();
+
+    let mut provider = eggpool::config::ProviderConfig {
+        id: "provider-a".to_owned(),
+        base_url: "https://provider-a.invalid/v1".to_owned(),
+        protocols: vec!["openai".to_owned()],
+        auth: eggpool::config::ProviderAuthConfig {
+            mode: "none".to_owned(),
+            ..eggpool::config::ProviderAuthConfig::default()
+        },
+        ..eggpool::config::ProviderConfig::default()
+    };
+    provider.accounts.push(eggpool::config::AccountConfig {
+        name: "account-a".to_owned(),
+        ..eggpool::config::AccountConfig::default()
+    });
+    config.providers.insert("provider-a".to_owned(), provider);
+    config
 }
 
 #[tokio::test]
@@ -3391,6 +3435,521 @@ async fn the_administrator_model_facts_form_saves_sparse_facts_and_clears_benchm
         .unwrap();
     let detail: serde_json::Value = serde_json::from_str(&detail_json).unwrap();
     assert!(detail.get("benchmarks").is_none(), "{detail}");
+
+    shutdown(handle, task).await;
+    database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_console_model_list_shows_identifiers_without_dead_public_links_on_a_closed_instance() {
+    let (_directory, database) = database().await;
+    identity::mark_fresh_uninitialized(&database).await.unwrap();
+    let (admin, _) = identity::bootstrap_admin(&database, "admin", ADMIN_PASSWORD)
+        .await
+        .unwrap();
+    identity::enable_managed(&database, &admin.id)
+        .await
+        .unwrap();
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO models (model_id, display_name, protocol, provider_id, resolution_status) \
+                 VALUES ('model-a', 'Published Model A', 'openai', 'provider-a', 'resolved')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    eggpool::public_offering::add_model(&database, "operator", "model-a")
+        .await
+        .expect("the offering accepts model-a");
+    let (address, handle, task) = managed_server(&database).await;
+    let origin = format!("http://{address}");
+    let signed_in = browser_form_post(
+        address,
+        "/login",
+        &format!(
+            "username=admin&password={}",
+            ADMIN_PASSWORD.replace(' ', "+")
+        ),
+        None,
+        &origin,
+        &format!("{origin}/login"),
+    )
+    .await;
+    assert!(signed_in.starts_with("HTTP/1.1 303"), "{signed_in}");
+    let (_session, _csrf, admin_cookies) = session_pair(&signed_in);
+
+    let page = http_request(
+        address,
+        "GET",
+        "/my-account/models",
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    assert!(
+        page.contains("<code>model-a</code>"),
+        "the console model list keeps the identifier visible: {page}"
+    );
+    assert!(
+        !page.contains("href=\"/site/models/model-a\""),
+        "a closed instance emits no dead public link: {page}"
+    );
+    assert!(
+        !page.contains("Published Model A"),
+        "a closed instance shows no published display name: {page}"
+    );
+    assert!(
+        page.contains("href=\"/my-account") && page.contains("href=\"/usage?"),
+        "the member navigation remains intact: {page}"
+    );
+
+    shutdown(handle, task).await;
+    database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_administrator_reaches_the_facts_form_for_a_known_catalog_model_without_a_canonical_row()
+{
+    let (_directory, database, address, handle, task) = managed_member_instance(false).await;
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO models (model_id, display_name, protocol, provider_id, resolution_status) \
+                 VALUES ('m067-console', 'Catalog Display', 'openai', 'provider-a', 'resolved')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO model_info_overrides (model_id, family, display_name, notes) \
+                 VALUES ('m067-console', 'Stored family', 'Stored display', 'Stored note')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let origin = format!("http://{address}");
+    let referer = format!("{origin}/models/m067-console");
+    let (_session, csrf, admin_cookies) = administrator_session(address).await;
+
+    let page = http_request(
+        address,
+        "GET",
+        "/models/m067-console",
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    assert!(
+        page.contains("has not been materialized for this model yet"),
+        "{page}"
+    );
+    assert!(page.contains("Operator facts"), "{page}");
+    assert!(
+        page.contains(r#"name="family" maxlength="128" value="Stored family""#),
+        "{page}"
+    );
+    assert!(
+        page.contains(r#"name="display_name" maxlength="128" value="Stored display""#),
+        "{page}"
+    );
+    assert!(
+        page.contains(r#"name="operator_note" maxlength="256" value="Stored note""#),
+        "{page}"
+    );
+    assert!(
+        page.contains(r#"name="license" maxlength="128" value="""#),
+        "{page}"
+    );
+    assert!(
+        !page.contains(r#"name="display_name" maxlength="128" value="Catalog Display""#),
+        "the catalog name is not synthesized into the operator draft: {page}"
+    );
+    assert!(
+        page.contains(
+            "Family, license, and operator note are console and CLI metadata, not public fact-sheet keys."
+        ),
+        "{page}"
+    );
+    assert!(page.contains("Publication grants no access."), "{page}");
+
+    let missing_csrf = browser_form_post(
+        address,
+        "/admin/models/facts",
+        "action=facts&model_id=m067-console&family=Refused&license=&display_name=&operator_note=&hidden=&csrf=",
+        Some(&admin_cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert!(missing_csrf.starts_with("HTTP/1.1 403"), "{missing_csrf}");
+    assert!(
+        missing_csrf.contains("Invalid request token."),
+        "{missing_csrf}"
+    );
+
+    let forged_csrf = browser_form_post(
+        address,
+        "/admin/models/facts",
+        "action=facts&model_id=m067-console&family=Refused&license=&display_name=&operator_note=&hidden=&csrf=forged",
+        Some(&admin_cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert!(forged_csrf.starts_with("HTTP/1.1 403"), "{forged_csrf}");
+
+    let member_login = browser_form_post(
+        address,
+        "/login",
+        &format!(
+            "username=member&password={}",
+            MEMBER_PASSWORD.replace(' ', "+")
+        ),
+        None,
+        &origin,
+        &format!("{origin}/login"),
+    )
+    .await;
+    assert!(member_login.starts_with("HTTP/1.1 303"), "{member_login}");
+    let (_, member_csrf, member_cookies) = session_pair(&member_login);
+    let member_write = browser_form_post(
+        address,
+        "/admin/models/facts",
+        &format!(
+            "action=facts&model_id=m067-console&family=Member+family&license=&display_name=&operator_note=&hidden=&csrf={member_csrf}"
+        ),
+        Some(&member_cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert!(member_write.starts_with("HTTP/1.1 403"), "{member_write}");
+    assert!(
+        member_write.contains("Administrator access required."),
+        "{member_write}"
+    );
+
+    let unknown_write = browser_form_post(
+        address,
+        "/admin/models/facts",
+        &format!(
+            "action=facts&model_id=m067-unknown&family=Ghost+family&license=&display_name=&operator_note=&hidden=&csrf={csrf}"
+        ),
+        Some(&admin_cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert!(unknown_write.starts_with("HTTP/1.1 400"), "{unknown_write}");
+    assert!(
+        unknown_write.contains("Could not save the model facts."),
+        "{unknown_write}"
+    );
+
+    let (canonical_after_refusals, overrides_after_refusals, unknown_rows): (i64, i64, i64) =
+        database
+            .call(|connection| {
+                let canonical = connection.query_row(
+                    "SELECT COUNT(*) FROM model_info_canonical WHERE model_id='m067-console'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let overrides = connection.query_row(
+                    "SELECT COUNT(*) FROM model_info_overrides WHERE model_id='m067-console' AND display_name='Stored display'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let unknown = connection.query_row(
+                    "SELECT COUNT(*) FROM model_info_canonical WHERE model_id='m067-unknown'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok((canonical, overrides, unknown))
+            })
+            .await
+            .unwrap();
+    assert_eq!(
+        canonical_after_refusals, 0,
+        "a refused write creates no canonical row"
+    );
+    assert_eq!(
+        overrides_after_refusals, 1,
+        "a refused write leaves the stored override unchanged"
+    );
+    assert_eq!(unknown_rows, 0, "an unknown model writes nothing");
+
+    let saved = browser_form_post(
+        address,
+        "/admin/models/facts",
+        &format!(
+            "action=facts&model_id=m067-console&family=Console+family&license=MIT&display_name=Console+Display+Name&operator_note=Console+note&hidden=1&csrf={csrf}"
+        ),
+        Some(&admin_cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert!(saved.starts_with("HTTP/1.1 303"), "{saved}");
+    assert_eq!(
+        response_header(&saved, "location").as_deref(),
+        Some("/models")
+    );
+    let detail_json: String = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT detail_json FROM model_info_canonical WHERE model_id='m067-console'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    let detail: serde_json::Value = serde_json::from_str(&detail_json).unwrap();
+    assert_eq!(detail["family"], "Console family", "{detail}");
+    assert_eq!(detail["license"], "MIT", "{detail}");
+    assert_eq!(detail["display_name"], "Console Display Name", "{detail}");
+    assert_eq!(detail["operator_note"], "Console note", "{detail}");
+    let (family, display_name, notes, hidden): (String, String, String, i64) = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT family, display_name, notes, hide_benchmark_sources FROM model_info_overrides WHERE model_id='m067-console'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(family, "Console family");
+    assert_eq!(display_name, "Console Display Name");
+    assert_eq!(notes, "Console note");
+    assert_eq!(hidden, 1);
+    let audit = identity::admin_audit(&database, 100).await.unwrap();
+    assert!(
+        audit.iter().any(
+            |entry| entry.action == "model_info_facts_set" && entry.target_id == "m067-console"
+        ),
+        "the console facts write is audited: {audit:?}"
+    );
+
+    let refreshed = http_request(
+        address,
+        "GET",
+        "/models/m067-console",
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert!(refreshed.starts_with("HTTP/1.1 200"), "{refreshed}");
+    assert!(
+        !refreshed.contains("has not been materialized for this model yet"),
+        "{refreshed}"
+    );
+    assert!(
+        refreshed.contains(r#"name="family" maxlength="128" value="Console family""#),
+        "{refreshed}"
+    );
+    assert!(
+        refreshed.contains(r#"name="display_name" maxlength="128" value="Console Display Name""#),
+        "{refreshed}"
+    );
+
+    shutdown(handle, task).await;
+    database.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_console_display_name_reaches_the_public_page_and_hidden_benchmarks_republish() {
+    let (_directory, database) = database().await;
+    identity::mark_fresh_uninitialized(&database).await.unwrap();
+    let (admin, _) = identity::bootstrap_admin(&database, "admin", ADMIN_PASSWORD)
+        .await
+        .unwrap();
+    identity::enable_managed(&database, &admin.id)
+        .await
+        .unwrap();
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO accounts (id, name, api_key_env, enabled, provider_id) \
+                 VALUES (1, 'account-a', 'UNUSED', 1, 'provider-a')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO models (model_id, display_name, protocol, provider_id, resolution_status) \
+                 VALUES ('m067-public', 'Catalog Public Name', 'openai', 'provider-a', 'resolved')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    eggpool::public_offering::add_model(&database, "operator", "m067-public")
+        .await
+        .expect("the offering accepts the model");
+    let (address, handle, task) =
+        managed_server_with_config(&database, public_managed_config()).await;
+    let origin = format!("http://{address}");
+    let referer = format!("{origin}/models/m067-public");
+    let (_session, csrf, admin_cookies) = administrator_session(address).await;
+
+    let page = http_request(
+        address,
+        "GET",
+        "/models/m067-public",
+        "",
+        Some(&admin_cookies),
+        None,
+        None,
+    )
+    .await;
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    assert!(page.contains("Operator facts"), "{page}");
+    assert!(
+        page.contains("has not been materialized for this model yet"),
+        "{page}"
+    );
+
+    let named = browser_form_post(
+        address,
+        "/admin/models/facts",
+        &format!(
+            "action=facts&model_id=m067-public&family=&license=&display_name=Console+Public+Name&operator_note=&hidden=&csrf={csrf}"
+        ),
+        Some(&admin_cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert!(named.starts_with("HTTP/1.1 303"), "{named}");
+
+    let added = browser_form_post(
+        address,
+        "/admin/models/facts",
+        &format!(
+            "action=benchmark&model_id=m067-public&benchmark_name=mmlu&benchmark_score=0.82&benchmark_source=vendor-a&benchmark_observed_at=2026-01-01T00%3A00%3A00Z&csrf={csrf}"
+        ),
+        Some(&admin_cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert!(added.starts_with("HTTP/1.1 303"), "{added}");
+
+    let public_page = http_request(
+        address,
+        "GET",
+        "/site/models/m067-public",
+        "",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(public_page.starts_with("HTTP/1.1 200"), "{public_page}");
+    assert!(public_page.contains("Console Public Name"), "{public_page}");
+    assert!(
+        public_page.contains("The operator&#x27;s declaration"),
+        "{public_page}"
+    );
+    assert!(
+        !public_page.contains("Catalog Public Name"),
+        "{public_page}"
+    );
+    assert!(
+        public_page.contains("vendor-a") && public_page.contains("mmlu"),
+        "the published benchmark row is shown before hiding: {public_page}"
+    );
+
+    let hidden = browser_form_post(
+        address,
+        "/admin/models/facts",
+        &format!(
+            "action=facts&model_id=m067-public&family=&license=&display_name=&operator_note=&hidden=1&csrf={csrf}"
+        ),
+        Some(&admin_cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert!(hidden.starts_with("HTTP/1.1 303"), "{hidden}");
+    let hidden_page = http_request(
+        address,
+        "GET",
+        "/site/models/m067-public",
+        "",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(hidden_page.starts_with("HTTP/1.1 200"), "{hidden_page}");
+    assert!(
+        hidden_page.contains("Benchmark sources are hidden by the operator."),
+        "{hidden_page}"
+    );
+    assert!(
+        !hidden_page.contains("vendor-a"),
+        "hiding covers every benchmark source: {hidden_page}"
+    );
+    let detail_json: String = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT detail_json FROM model_info_canonical WHERE model_id='m067-public'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    let detail: serde_json::Value = serde_json::from_str(&detail_json).unwrap();
+    assert!(
+        detail["benchmarks"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 1),
+        "hidden benchmark rows stay stored: {detail}"
+    );
+
+    let republished = browser_form_post(
+        address,
+        "/admin/models/facts",
+        &format!(
+            "action=facts&model_id=m067-public&family=&license=&display_name=&operator_note=&hidden=0&csrf={csrf}"
+        ),
+        Some(&admin_cookies),
+        &origin,
+        &referer,
+    )
+    .await;
+    assert!(republished.starts_with("HTTP/1.1 303"), "{republished}");
+    let republished_page = http_request(
+        address,
+        "GET",
+        "/site/models/m067-public",
+        "",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        republished_page.starts_with("HTTP/1.1 200"),
+        "{republished_page}"
+    );
+    assert!(
+        republished_page.contains("vendor-a") && republished_page.contains("mmlu"),
+        "republishing restores the benchmark rows: {republished_page}"
+    );
 
     shutdown(handle, task).await;
     database.close().await.unwrap();

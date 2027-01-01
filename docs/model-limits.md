@@ -91,23 +91,13 @@ config and run `eggpool rehash` to apply new limits without a restart
 (see `docs/live-config-rehash.md`). A restart is only needed when the same
 edit also touches restart-required fields.
 
-## Dashboard Visibility
+## Dashboard and Public Visibility
 
-The public `/v1/models` response includes configured effective limits under the
-namespaced `eggpool.limits` object when the catalog knows them:
-
-```json
-{
-  "id": "MiniMax-M3/opencode-go",
-  "object": "model",
-  "eggpool": {
-    "limits": {
-      "context": 220000,
-      "output": 16384
-    }
-  }
-}
-```
+`/v1/models` keeps the standard OpenAI-compatible model-list contract: each
+entry carries only `id`, `object`, `owned_by`, and `name`, with no extension
+object for limits. Effective limits are shown on the console model-info detail
+page and on the public model page for a published model; the authenticated
+`/api/integrations/v1/profile` carries the conservative integration projection.
 
 The dashboard Models table links each model ID to its model-info detail page.
 That detail page renders the effective and externally observed context/output

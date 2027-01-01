@@ -1158,29 +1158,77 @@ program.
 ## Model information
 
 EggPool keeps a per-model information record: the facts about a model, where each fact came from,
-and the benchmark rows an operator has published for it. The record's producer is the operator
-path, not a fetcher: this build has no external model-info engine, so an enabled external source
-publishes nothing at all, and the configuration and the startup check say so instead of promising
-a source that stays empty.
+and the benchmark rows an operator has published for it. Its producers are the operator path and
+bounded local materialization from the persisted provider catalog; this build has no external
+model-info fetcher, so an enabled external source publishes nothing at all, and the configuration
+and the startup check say so instead of promising a source that stays empty. Local materialization
+runs after the startup catalog refresh when `[models].startup_refresh`,
+`[model_info].startup_refresh`, and the enabled provider-catalog source permit it, and as a bounded
+follow-up to each successful `catalog_refresh` task tick (cadence `[models].refresh_interval_s`;
+`0` disables recurring ticks). Each pass selects missing or due rows up to
+`[model_info].max_models_per_cycle`, computes truthful `fresh`/`partial`/`sparse_new`/`stale`/
+`conflicting`/`manual_override` state and per-row TTLs with a floor at
+`[model_info.sources.provider_catalog].ttl_seconds`, and seeds configured aliases; a failed pass
+never blocks startup, catalog refresh, or requests. Setting `[model_info].enabled = false` disables
+automatic materialization and alias seeding. The retired keys `model_info.refresh_interval_s`,
+`model_info.include_in_models_endpoint`, and `model_info.store_raw_observations` are tolerated and
+ignored in 0.9.0 and stop being accepted in 0.9.1.
 
 An operator supplies facts in the console on the model's detail page, and from the command line:
 
 ```bash
-eggpool modelinfo fact set <model id> <key> <value>
-eggpool modelinfo benchmark set <model id> <name> <score> <source>
-eggpool modelinfo benchmark clear <model id>
-eggpool modelinfo hide-benchmarks <source>
+eggpool modelinfo aliases <model_id>
+eggpool modelinfo list --status fresh
+eggpool modelinfo show <model_id>
+eggpool modelinfo refresh
+eggpool modelinfo refresh --provider-catalog-only
+eggpool modelinfo repair --limit <limit>
+eggpool modelinfo fact set <model_id> --family <family> --license <license> --display-name <display_name> --operator-note <operator_note>
+eggpool modelinfo benchmark set <model_id> --name <name> --score <score> --source <source> --observed-at <observed_at>
+eggpool modelinfo benchmark clear <model_id> --name <name> --source <source>
+eggpool modelinfo benchmark clear <model_id>
+eggpool modelinfo hide-benchmarks <model_id> --hidden true
+eggpool modelinfo hide-benchmarks <model_id> --hidden false
 ```
 
-Every write is audited and bounded: at most thirty-two benchmark rows per model, and a benchmark
+Every write is audited and bounded: at most 32 benchmark rows per model, and a benchmark
 row is written only through the same validation the public reader applies, so a written row is a
-published row. Hiding a benchmark source removes that source's rows from the published pages
-without deleting them.
+published row. `fact set` requires at least one field on an existing catalog model; omitted fields
+leave existing values unchanged and a supplied blank value is refused. `benchmark set` requires
+`--name`, `--score`, `--source`, and `--observed-at`. `benchmark clear` pairs `--name` with
+`--source` to clear one row, or omits both to clear every row for the model; a lone flag is
+refused with `InvalidBenchmarkSelector`. `hide-benchmarks` requires `--hidden <true|false>` and applies to every benchmark source
+for one model: `--hidden true` hides them and `--hidden false` republishes them, and the stored
+rows are kept either way. `refresh --provider-catalog-only` updates only the provider catalog and
+reports zero canonical and alias counts.
 
 A catalogue refresh updates the catalogue's own facts and merges rather than replaces, so an
 operator's facts and their provenance survive it. The refresh publishes the provider row's input
 modalities, licence, and listing time, and it never publishes a release date, an author, or a
 knowledge cutoff that no source states.
+
+Every fact that carries a source shows that source visibly beside its meaning, escaped as
+untrusted text; a fact with no source shows none. Effective limit provenance names the supplier
+chosen after catalog parsing, deterministic provider-minimum merge, and operator overrides, so a
+parsed catalog value is never reported as unknown and a merged value is never blanket
+conservative; an operator override reads operator.
+
+A model's public label is the routing-policy metadata overlay when present, otherwise the stored
+operator model-info display name, otherwise the configured `[model_info.overrides]` display name,
+otherwise the catalog name. Blank values are ignored, operator-supplied names carry the
+operator-declaration class, catalog names carry the upstream-catalog class, and only models in the
+published offering reflect an operator name. The directory, model page, comparison, statistics,
+and pricing use that resolved name; chart series and selector values keep the raw model identifier.
+
+Hiding benchmarks covers every benchmark source for one model: the stored rows are retained,
+the page states that the sources are hidden rather than showing a zero, and republishing restores
+them. Publication grants no access: an unpublished model keeps its existing admission, routing,
+discovery, and health behavior.
+
+The console facts form is also reachable for a known catalog model with no canonical row; it
+prefills only from the stored override and never synthesizes catalog values, and its copy states
+what is public, that a blank field leaves its existing value unchanged, that hiding keeps rows
+and is republishable, and that publication grants no access.
 
 ## Email, self-registration, and invitations
 
@@ -2059,10 +2107,11 @@ production installation is documented below.
 EggPool ships with a lean SBC default and a fuller standard default. The
 standard install uses one SQLite worker, low-wear analytics, a LAN bind
 (`server.host = "0.0.0.0"`), a public read-only dashboard
-(`dashboard.public = true`), and the metadata-enrichment sidecar (model_info)
-enabled by default. The SBC
-profile keeps optional enrichment/diagnostics disabled to bound resource
-use on Raspberry Pi class hardware, and deliberately stays on a loopback bind
+(`dashboard.public = true`), and bounded local model-info materialization
+(`[model_info].enabled = true`) enabled by default; no external model-info
+fetcher runs. The SBC
+profile disables optional model-info/diagnostics work to bound resource use on
+Raspberry Pi class hardware, and deliberately stays on a loopback bind
 (see `rust/config.sbc.example.toml`). All profiles use the supported
 single-event-loop default (`threads = 1`).
 
@@ -2106,8 +2155,9 @@ HTTPS proxy path above.
 
 Optional background features that remain explicit: set `[backup].enabled = true`
 for in-process archives or `[update_checker].enabled = true` for the periodic
-PyPI status probe. Set `[model_info].enabled = false` to disable the
-metadata-enrichment sidecar (SBC profile does this by default). Host DNS
+PyPI status probe. Set `[model_info].enabled = false` to disable automatic
+local model-info materialization and alias seeding (the SBC profile does
+this by default; the provider catalog still follows `[models]`). Host DNS
 behavior is provided by the operating system; EggPool does not add a
 process-local resolver cache.
 

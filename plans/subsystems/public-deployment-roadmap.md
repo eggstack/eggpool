@@ -3200,6 +3200,237 @@ targets, public/member content, figures, windows, queries, stored data, schema,
 migration, configuration, dependency, script, font, third-party asset, or palette
 colour.
 
+
+### Milestone 66 — Model-info refresh lifecycle, configuration, and console truthfulness corrective
+
+Class: infrastructure
+
+Objective: wire bounded local provider-catalog model-info materialization and
+configured-alias seeding into the existing startup catalog refresh path and the
+generation-leased `catalog_refresh` callback, using the existing enable,
+startup, TTL, and per-cycle bounds; make status, sparse, and next-refresh values
+truthful; honor `--provider-catalog-only`; retire three unconsumed
+`[model_info]` keys with one-release tolerance; and align console, templates,
+architecture, and operator docs with the local-only lifecycle.
+
+Dependencies: none hard. Corrective over Public deployment M051 (with M048),
+whose accepted operator supply, merge, and external-source notice remain as
+written; this milestone is implemented and closed and coordinated shared doc
+regions with M067, M068, and M069. External fetchers stay deferred under ADR-0036.
+
+Deliverable boundary: one shared bounded lifecycle helper on the existing
+startup and catalog refresh paths; due/missing selection capped by
+`max_models_per_cycle`; truthful status/sparse/next-refresh with the configured
+TTLs and provider-catalog floor; runtime `--provider-catalog-only`; one-release
+retired-key tolerance, notices, and reload/fixture cleanup; truthful console
+empty, missing-row, status, and next-refresh presentation; corrected templates,
+configuration, architecture, and operator documentation; focused/tooling
+regression guards. No external fetch, new scheduler or task, schema/migration,
+new configuration leaf, public route or fact, offering, `/v1/models`, or public
+palette/asset/script change.
+
+Identifier: `plans/implementation/public-deployment/066-model-info-refresh-lifecycle-and-console-truthfulness-corrective.md`.
+
+User or operator value: an instance materializes its local model-info rows and
+aliases without manual CLI work, refreshes only due rows within a configured
+bound, tells the operator what is disabled, pending, stale, or scheduled, and
+documents configuration and lifecycle truthfully.
+
+Exit conditions: startup and leased catalog refresh materialize only eligible
+missing/due rows up to the cap and seed aliases; disabled/source-disabled/
+startup-disabled and zero-cadence paths behave as documented without failing
+startup or catalog refresh; status/sparse/next-refresh follow configured TTLs
+with truthful stale and preserved conflict/manual states; flagged refresh is
+provider-catalog-only and unflagged full refresh is unaffected by automatic
+gates; retired keys load ignored for the tolerance release, are omitted and
+reported once, and field counts/fixtures match observed values; console and
+docs have no false lifecycle/source claim; focused, guard, full serial, and
+documentation checks pass.
+
+Closure: `plans/closure/public-deployment/066-status.md` (`closed`). The
+shared local provider-catalog lifecycle runs at startup and in the
+generation-leased `catalog_refresh` callback within `max_models_per_cycle`,
+computes truthful status/TTL/next-refresh values with the provider-catalog
+floor, honors `--provider-catalog-only`, retires the three unconsumed keys under
+the documented 0.9.1 tolerance, and aligns the console, templates, architecture,
+and operator docs; focused, full serial, Clippy both profiles, no-default,
+tooling, and documentation gates pass.
+
+Deferred work: external metadata/benchmark fetchers (need their own ADR),
+standalone model-info scheduler, schema or status-vocabulary changes, public
+fact/provenance fixes (M067), member list metadata (M068), CLI reference/help
+truthfulness (M069), and the `repair_model_info` limits backfill defect.
+
+### Milestone 67 — Operator model-fact publication and provenance corrective
+
+Class: capability
+
+Objective: make operator-supplied display names and fact provenance truthful
+on the public fact sheet and every published label under one precedence
+(routing-policy overlay > stored model-info override > configured model-info
+override > catalog row), show existing fact sources, correct effective limit
+source bookkeeping through catalog parsing/merge/overrides and public mapping,
+and make the admin facts form reachable and truthfully prefilled/copied for an
+existing catalog model without a canonical row.
+
+Dependencies: none hard. Corrective over Public deployment M048, M049, and
+M051, whose nine fact definitions, five classes, offering boundary, and
+operator supply remain as written. ADR-0036 is accepted; soft coordination is
+with M066 local materialization and M068 shared display-name reuse.
+
+Deliverable boundary: shared display-name resolver and bounded stored/configured
+operator-name read inside the existing single public acquisition; `Fact.source`
+rendering on the public fact sheet; deterministic effective-limit source
+selection and complete `limit_source` mapping; catalog-cache/refresh provenance
+fixes; admin facts-form reachability/prefill and truthful copy without changing
+its fence, POST fields, validation, or audit; focused, end-to-end, tooling, and
+digest evidence. No new fact key/class/definition, schema/migration, config
+leaf, route, query, per-model read, palette/asset/script, or external fetch.
+
+Identifier: `plans/implementation/public-deployment/067-operator-model-fact-publication-and-provenance-corrective.md`.
+
+User or operator value: an operator can supply a model's name from CLI or
+console and see it used consistently on the public model pages, and a reader
+can see where each published fact and limit came from instead of an unrendered
+source or a blanket conservative/unknown label.
+
+Exit conditions: operator display names resolve under the documented precedence
+only for published models with the existing operator class; every non-empty
+fact source renders visibly and escaped on the fact sheet without changing the
+nine keys/five classes; effective limits carry the actual supplier through
+parsing, deterministic multi-provider minimum merge, and overrides; an admin
+can open/prefill/save the facts form for a known catalog model with no canonical
+row while read-only dashboards show no form and unknown models are refused;
+copy states public vs metadata fields, blank-unchanged, all-source hiding with
+retained/republishable rows, and publication-not-access; focused, public,
+dashboard, tooling, digest, and full serial checks pass.
+
+Closure: `plans/closure/public-deployment/067-status.md` (`closed`). The
+shared display-name precedence publishes operator names for published models
+with the existing operator class across every public label, non-empty fact
+sources render visibly and escaped, effective limit provenance names its
+supplier through parse/merge/override, and the console facts form is reachable,
+prefilled, and truthful for a known catalog model without a canonical row;
+focused, full serial, Clippy both profiles, no-default, tooling, digest, and
+documentation gates pass.
+
+Deferred work: new public facts/classes, new metadata fields or fetchers,
+model-info lifecycle/config changes (M066), member model-list presentation
+(M068), CLI docs/help (M069), `repair_model_info`, and any schema or offering
+change.
+
+### Milestone 68 — Model discovery and member metadata truthfulness corrective
+
+Class: capability
+
+Objective: keep `/v1/models` exactly the standard four-field authorized
+discovery response and make its documentation truthful, while the member
+`/my-account/models` page shows an authorized model's published display name
+and distinct identifier and links to its public model page only when the model
+is published and the public surface is mounted; non-published models stay
+identifier-only and a projection failure falls back identifiers-only.
+
+Dependencies: none hard. Corrective over Public deployment M047, M048, M051,
+M054, and M055, whose standard discovery contract, offering boundary, and
+member script-free surface remain as written; ADR-0036, ADR-0033, and ADR-0032
+are accepted. Soft coordination with M067's shared display-name resolver and
+M066/M069 shared documentation regions.
+
+Deliverable boundary: exact `/v1/models` field-set tests and corrected
+`docs/api-reference.md`, `docs/thinking.md`, `docs/model-limits.md`,
+`docs/configuration.md`, and `docs/providers.md`; a narrow bounded
+published-member projection helper over the existing offering/catalog read
+(no per-model/benchmark query, one acquisition, percent-encoded link); one
+shared entry builder for member and admin branches; member/admin HTML tests;
+discovery-doc tooling guard with deliberate-revert proof; presentation digest
+if hashed sources change. No `/v1/models` production shape change, new
+route/JSON/cache/query/storage/schema/config leaf, or script/palette/asset
+change.
+
+Identifier: `plans/implementation/public-deployment/068-model-discovery-and-member-metadata-truthfulness-corrective.md`.
+
+User or operator value: a member sees the same published model name the public
+site uses and can open its public model page when the operator publishes it,
+while API clients continue to receive the standard OpenAI model list and
+operators stop reading documentation for fields that do not exist.
+
+Exit conditions: every authorized `/v1/models` entry has exactly `id`, `object`,
+`owned_by`, and `name` with no extension fields and rich metadata stays on the
+authenticated integration profile; all five docs are corrected and guarded;
+published authorized models show the shared display label, distinct identifier,
+and encoded link only on a mounted public surface; non-published authorized
+models show identifier only with no link/facts; unauthorized models are absent;
+projection failure falls back to identifiers; shared entry builder keeps admin
+and member lists consistent; script-free/CSP and fixed-query bounds hold;
+focused, full serial, tooling, and digest checks pass.
+
+Closure: `plans/closure/public-deployment/068-status.md` (`closed`).
+`/v1/models` remains exactly the four standard fields and its false
+documentation is corrected and guarded; the member and admin model lists share
+one entry builder over a bounded published-member projection that shows the
+published display name, distinct identifier, and encoded public link only for
+authorized published models on a mounted public surface, with identifier-only
+fallback; focused, full serial, Clippy both profiles, no-default, tooling, and
+documentation gates pass.
+
+Deferred work: `/v1/models` extension metadata, public facts/offering changes,
+new member routes or client scripts, CLI command truthfulness (M069), model-info
+lifecycle/config truthfulness (M066), and fact publication/provenance (M067).
+
+### Milestone 69 — Model-info CLI and operator documentation truthfulness corrective
+
+Class: polish
+
+Objective: make the CLI reference, the deployment Model information command
+block, architecture operator-path list, and clap help text match the actual
+`modelinfo` parser and handler semantics exactly, including all-source
+per-model hiding with retained rows, required fields, clear selector behavior,
+and status vocabulary; pin the agreement with an executable docs-to-parser
+drift test and tooling guard.
+
+Dependencies: none hard. Corrective over Public deployment M051 and its closure;
+the commands, flags, validation, and behavior stay as written. Soft coordination
+with M066 for `--provider-catalog-only` runtime behavior and with
+M066/M067/M068 for shared documentation regions.
+
+Deliverable boundary: corrected `docs/cli-reference.md`, `docs/deployment.md`
+Model information CLI block/hide paragraph, and
+`architecture/deep-dive-model-info.md` operator-paths list; truthful clap
+help/doc comments with no option or command change; new Rust
+`modelinfo_cli_docs` drift test parsing documented commands with the real
+parser and rejecting old positional/hide forms; tooling guard rejecting stale
+per-source/external claims with deliberate-revert proof. No CLI syntax, option,
+output, exit-code, handler, schema/migration/config, external fetch, or frozen
+CLI matrix change; `--provider-catalog-only` implementation remains M066's.
+
+Identifier: `plans/implementation/public-deployment/069-model-info-cli-and-operator-documentation-truthfulness-corrective.md`.
+
+User or operator value: an operator can copy a documented command and have it
+work as printed, understands that hiding benchmarks applies to every source for
+one model and is reversible without deleting rows, and gets truthful help text.
+
+Exit conditions: every documented `eggpool modelinfo` invocation parses to the
+intended command and old forms fail; docs state exact required/optional flags,
+all-source hide/retain/republish, fact-set requirements/blank behavior, clear
+pair/all/error semantics, valid statuses, audit and row bounds, and no external
+or per-source claim; architecture lists the full operator command set and
+console form; clap help is truthful with no parser change; tooling guard and
+frozen matrix checks pass; `--provider-catalog-only` wording is not false
+before M066; focused, full serial, Clippy, no-default, tooling, and docs checks
+pass as recorded.
+
+Closure: `plans/closure/public-deployment/069-status.md` (`closed`). The CLI
+reference, deployment command block, architecture operator paths, and clap help
+match the implemented `eggpool modelinfo` parser and semantics, with a
+docs-to-parser drift test and tooling guard that fail on obsolete forms; the
+frozen CLI matrix and parser behavior are unchanged; focused, full serial,
+Clippy both profiles, no-default, tooling, and documentation gates pass.
+
+Deferred work: any CLI command/flag/behavior change, implementing
+`--provider-catalog-only` (M066), new status values or commands, external
+fetchers, model-info lifecycle/config (M066), fact publication/provenance
+(M067), and member discovery presentation (M068).
+
 ## 8. Cross-cutting requirements
 
 **Storage and migration.** Append-only migrations only; `0059`/`0062` CHECK
@@ -3410,3 +3641,7 @@ invariant in §2 regressed.
 | 63 | closed | `plans/implementation/public-deployment/063-security-event-payment-codes-schema-corrective.md` | `plans/closure/public-deployment/063-status.md` | — |
 | 64 | closed | `plans/implementation/public-deployment/064-public-statistics-model-label-corrective.md` | `plans/closure/public-deployment/064-status.md` | — |
 | 65 | closed | `plans/implementation/public-deployment/065-member-shell-scroll-gutter-corrective.md` | `plans/closure/public-deployment/065-status.md` | — |
+| 66 | closed | `plans/implementation/public-deployment/066-model-info-refresh-lifecycle-and-console-truthfulness-corrective.md` | `plans/closure/public-deployment/066-status.md` | — |
+| 67 | closed | `plans/implementation/public-deployment/067-operator-model-fact-publication-and-provenance-corrective.md` | `plans/closure/public-deployment/067-status.md` | — |
+| 68 | closed | `plans/implementation/public-deployment/068-model-discovery-and-member-metadata-truthfulness-corrective.md` | `plans/closure/public-deployment/068-status.md` | — |
+| 69 | closed | `plans/implementation/public-deployment/069-model-info-cli-and-operator-documentation-truthfulness-corrective.md` | `plans/closure/public-deployment/069-status.md` | — |

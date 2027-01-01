@@ -121,14 +121,31 @@ pub(in crate::server) async fn model_detail_page(
             .as_deref()
             .unwrap_or(&state.server.dashboard_theme),
     );
-    let model_info = crate::operations::operator::show_model_info(&state.database, model_id)
-        .await
-        .ok()
-        .flatten();
+    let (model_info, model_info_read_error) =
+        match crate::operations::operator::show_model_info(&state.database, model_id).await {
+            Ok(info) => (info, false),
+            Err(error) => {
+                eprintln!("dashboard model info read failed: {error}");
+                (None, true)
+            }
+        };
+    let catalog_model_known = if model_info.is_none() {
+        crate::operations::operator::catalog_model_exists(&state.database, model_id)
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
     let observations =
         crate::operations::operator::list_compact_model_observations(&state.database, model_id)
             .await
             .unwrap_or_default();
+    let model_info_lifecycle = match state.runtime.acquire().await {
+        Ok(lease) => {
+            ModelInfoLifecycleView::from_config(model_info_read_error, lease.generation().config())
+        }
+        Err(_) => ModelInfoLifecycleView::unavailable(model_info_read_error),
+    };
     // The operator's facts form is offered to an administrator only, and it
     // carries the session's own request token. The page itself is part of the
     // dashboard the public read-only mode serves, so it renders without a
@@ -142,11 +159,40 @@ pub(in crate::server) async fn model_detail_page(
                 .unwrap_or_default()
         })
     });
+    let facts_draft = match (facts_form.as_ref(), model_info.as_ref()) {
+        (Some(_), Some(info)) => Some(ModelFactsDraft::from_canonical(info)),
+        (Some(_), None) if catalog_model_known => {
+            let override_facts = crate::operations::operator::show_model_info_override_facts(
+                &state.database,
+                model_id,
+            )
+            .await
+            .unwrap_or_default();
+            let (family, display_name, operator_note) = match override_facts {
+                Some(facts) => (
+                    facts.family.unwrap_or_default(),
+                    facts.display_name.unwrap_or_default(),
+                    facts.notes.unwrap_or_default(),
+                ),
+                None => (String::new(), String::new(), String::new()),
+            };
+            Some(ModelFactsDraft {
+                family,
+                license: String::new(),
+                display_name,
+                operator_note,
+            })
+        }
+        _ => None,
+    };
+    let facts_context = facts_form.as_deref().zip(facts_draft.as_ref());
     let body = render_model_detail(
         model_id,
         model_info.as_ref(),
         &observations,
-        facts_form.as_deref(),
+        facts_context,
+        catalog_model_known,
+        model_info_lifecycle,
     );
     let title_model_id = model_info
         .as_ref()
@@ -465,12 +511,16 @@ pub(super) async fn dashboard_data_page_with_options(
     } else {
         None
     };
-    let model_info = if active_nav == "models" {
-        crate::operations::operator::list_model_info(&state.database, None)
-            .await
-            .unwrap_or_default()
+    let (model_info, model_info_read_error) = if active_nav == "models" {
+        match crate::operations::operator::list_model_info(&state.database, None).await {
+            Ok(rows) => (rows, false),
+            Err(error) => {
+                eprintln!("dashboard model info read failed: {error}");
+                (Vec::new(), true)
+            }
+        }
     } else {
-        Vec::new()
+        (Vec::new(), false)
     };
     let health_snapshots = if active_nav == "accounts" {
         state
@@ -489,24 +539,30 @@ pub(super) async fn dashboard_data_page_with_options(
     } else {
         Vec::new()
     };
-    let provider_priorities = if active_nav == "models" {
-        state
-            .runtime
-            .acquire()
-            .await
-            .ok()
-            .map(|lease| {
-                lease
-                    .generation()
-                    .config()
+    let (provider_priorities, model_info_lifecycle) = if active_nav == "models" {
+        match state.runtime.acquire().await {
+            Ok(lease) => {
+                let config = lease.generation().config();
+                let provider_priorities = config
                     .providers
                     .iter()
                     .map(|(provider_id, provider)| (provider_id.clone(), provider.routing_priority))
-                    .collect::<std::collections::BTreeMap<_, _>>()
-            })
-            .unwrap_or_default()
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                (
+                    provider_priorities,
+                    ModelInfoLifecycleView::from_config(model_info_read_error, config),
+                )
+            }
+            Err(_) => (
+                std::collections::BTreeMap::new(),
+                ModelInfoLifecycleView::unavailable(model_info_read_error),
+            ),
+        }
     } else {
-        std::collections::BTreeMap::new()
+        (
+            std::collections::BTreeMap::new(),
+            ModelInfoLifecycleView::default(),
+        )
     };
     // The `/timeseries` filter form was rendered with six controls but these
     // values were hardcoded, so submitting it re-rendered the identical page.
@@ -604,6 +660,7 @@ pub(super) async fn dashboard_data_page_with_options(
         runtime_diagnostics.as_ref(),
         state.server.started_at.elapsed(),
         &model_info,
+        model_info_lifecycle,
         show_disabled,
         &model_filters,
         &health_snapshots,

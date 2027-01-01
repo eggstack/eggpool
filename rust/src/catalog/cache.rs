@@ -1061,17 +1061,25 @@ impl ModelCatalogCache {
                 .get(model_id)
                 .map(|entry| self.apply_overrides(&entry.limits, model_id, None));
         }
+        let mut rows = rows;
+        rows.sort_by(|left, right| left.provider_id.cmp(&right.provider_id));
+        let (context_tokens, context_source) = merged_limit_minimum(&rows, |limits| {
+            (limits.context_tokens, limits.context_source.as_str())
+        });
+        let (input_tokens, input_source) = merged_limit_minimum(&rows, |limits| {
+            (limits.input_tokens, limits.input_source.as_str())
+        });
+        let (output_tokens, output_source) = merged_limit_minimum(&rows, |limits| {
+            (limits.output_tokens, limits.output_source.as_str())
+        });
         let merged = EffectiveModelLimits {
-            context_tokens: rows
-                .iter()
-                .filter_map(|row| row.limits.context_tokens)
-                .min(),
-            input_tokens: rows.iter().filter_map(|row| row.limits.input_tokens).min(),
-            output_tokens: rows.iter().filter_map(|row| row.limits.output_tokens).min(),
+            context_tokens,
+            input_tokens,
+            output_tokens,
             enforce: rows.iter().any(|row| row.limits.enforce),
-            context_source: "conservative".into(),
-            input_source: "conservative".into(),
-            output_source: "conservative".into(),
+            context_source,
+            input_source,
+            output_source,
         };
         Some(self.apply_overrides(&merged, model_id, None))
     }
@@ -1393,6 +1401,31 @@ fn parse_capabilities(raw: &str) -> ModelCapabilities {
     }
     result
 }
+/// Choose a limit value and the source of the row that supplies it.
+///
+/// Rows arrive in a deterministic provider order (ties are broken by the
+/// stable provider identifier), so two providers publishing the same minimum
+/// always select the same supplier. A figure no row supplies stays unknown.
+fn merged_limit_minimum<'a>(
+    rows: &[&'a ProviderModelIdentity],
+    read: impl Fn(&'a EffectiveModelLimits) -> (Option<u64>, &'a str),
+) -> (Option<u64>, String) {
+    let mut selected: Option<(u64, &'a str)> = None;
+    for &row in rows {
+        let (value, source) = read(&row.limits);
+        let Some(value) = value else {
+            continue;
+        };
+        if selected.is_none_or(|(best, _)| value < best) {
+            selected = Some((value, source));
+        }
+    }
+    match selected {
+        Some((value, source)) => (Some(value), source.to_owned()),
+        None => (None, "unknown".to_owned()),
+    }
+}
+
 fn parse_limits(capabilities: &str, source_metadata: &str) -> EffectiveModelLimits {
     let caps = advisory_json(capabilities);
     let metadata = advisory_json(source_metadata);
@@ -1401,20 +1434,31 @@ fn parse_limits(capabilities: &str, source_metadata: &str) -> EffectiveModelLimi
             .find_map(|key| caps.get(*key).or_else(|| metadata.get(*key)))
             .and_then(parse_positive_u64)
     };
+    let with_source = |value: Option<u64>| match value {
+        Some(value) => (Some(value), "upstream_metadata".to_owned()),
+        None => (None, "unknown".to_owned()),
+    };
+    let (context_tokens, context_source) = with_source(find(&[
+        "max_context_tokens",
+        "context_window",
+        "context_length",
+        "max_position_embeddings",
+    ]));
+    let (input_tokens, input_source) =
+        with_source(find(&["max_input_tokens", "input_token_limit"]));
+    let (output_tokens, output_source) = with_source(find(&[
+        "max_output_tokens",
+        "output_token_limit",
+        "max_completion_tokens",
+    ]));
     EffectiveModelLimits {
-        context_tokens: find(&[
-            "max_context_tokens",
-            "context_window",
-            "context_length",
-            "max_position_embeddings",
-        ]),
-        input_tokens: find(&["max_input_tokens", "input_token_limit"]),
-        output_tokens: find(&[
-            "max_output_tokens",
-            "output_token_limit",
-            "max_completion_tokens",
-        ]),
-        ..Default::default()
+        context_tokens,
+        input_tokens,
+        output_tokens,
+        enforce: true,
+        context_source,
+        input_source,
+        output_source,
     }
 }
 fn parse_positive_u64(value: &Value) -> Option<u64> {

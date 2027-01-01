@@ -84,6 +84,62 @@ impl Default for RoutingTraceSnapshot {
     }
 }
 
+/// The generation's automatic model-info lifecycle state used by the console
+/// to describe empty stores and the Next refresh card truthfully.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ModelInfoLifecycleView {
+    read_error: bool,
+    enabled: bool,
+    provider_catalog_enabled: bool,
+    max_models_per_cycle_positive: bool,
+    automatic_work_possible: bool,
+    automatic_cadence: bool,
+}
+
+impl Default for ModelInfoLifecycleView {
+    fn default() -> Self {
+        Self {
+            read_error: false,
+            enabled: true,
+            provider_catalog_enabled: true,
+            max_models_per_cycle_positive: true,
+            automatic_work_possible: false,
+            automatic_cadence: false,
+        }
+    }
+}
+
+impl ModelInfoLifecycleView {
+    pub(super) fn from_config(read_error: bool, config: &Config) -> Self {
+        let provider_catalog_enabled = config.model_info.sources.provider_catalog.enabled;
+        let max_models_per_cycle_positive = config.model_info.max_models_per_cycle > 0;
+        let materialization_possible =
+            config.model_info.enabled && provider_catalog_enabled && max_models_per_cycle_positive;
+        let automatic_work_possible = materialization_possible
+            && ((config.models.startup_refresh && config.model_info.startup_refresh)
+                || config.models.refresh_interval_s > 0);
+        Self {
+            read_error,
+            enabled: config.model_info.enabled,
+            provider_catalog_enabled,
+            max_models_per_cycle_positive,
+            automatic_work_possible,
+            automatic_cadence: materialization_possible && config.models.refresh_interval_s > 0,
+        }
+    }
+
+    pub(super) fn unavailable(read_error: bool) -> Self {
+        Self {
+            read_error,
+            ..Self::default()
+        }
+    }
+
+    fn materialization_enabled(self) -> bool {
+        self.enabled && self.provider_catalog_enabled && self.max_models_per_cycle_positive
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct TimeseriesQuery {
     period: Option<String>,
@@ -139,7 +195,7 @@ use crate::user_budget::USAGE_ROW_CAP;
 pub(in crate::server) use format::{format_microdollar_usd, html_escape};
 pub(in crate::server) use render::dashboard_standalone_page;
 use render::{
-    AdmissionCeiling, DASHBOARD_TABLE_OPEN, MemberVocabulary, UserAdminFacts,
+    AdmissionCeiling, DASHBOARD_TABLE_OPEN, MemberVocabulary, ModelFactsDraft, UserAdminFacts,
     dashboard_page_with_body, dashboard_query_inputs, member_standalone_page,
     render_dashboard_page_body, render_invitations_admin, render_member_upstream,
     render_model_detail, render_my_usage, render_offering_admin, render_overview,

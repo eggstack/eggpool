@@ -18,7 +18,7 @@ use eggpool::{
     Config,
     accounts::{AccountRegistry, CredentialStore},
     catalog::ModelCatalogCache,
-    config::{AccountConfig, ProviderConfig, ProviderStaticModelConfig},
+    config::{AccountConfig, ModelInfoOverrideConfig, ProviderConfig, ProviderStaticModelConfig},
     coordinator::{
         AttemptBuilder, DurableFinalizer, FinalizationSupervisor, FiniteCoordinator,
         InferenceState, PublicationService, RetryPolicy, StreamingCoordinator, WireResolver,
@@ -112,6 +112,15 @@ fn public_config() -> Config {
 
 /// An inference state whose catalog holds the two static models.
 fn build_inference_state(database: &Database, config: &Config) -> InferenceState {
+    build_inference_state_with_catalog(database, config, |_, _| {})
+}
+
+/// An inference state whose seeded catalog can be adjusted by the test.
+fn build_inference_state_with_catalog(
+    database: &Database,
+    config: &Config,
+    configure: impl FnOnce(&Config, &mut ModelCatalogCache),
+) -> InferenceState {
     let registry = AccountRegistry::from_config(
         config,
         &[Account {
@@ -130,6 +139,7 @@ fn build_inference_state(database: &Database, config: &Config) -> InferenceState
     catalog
         .seed_static_models(config)
         .expect("static models seed");
+    configure(config, &mut catalog);
     let router = RoutingRouter::new(
         registry,
         catalog,
@@ -1549,4 +1559,323 @@ async fn the_statistics_chart_labels_published_models_and_keeps_unpublished_iden
         !body.contains("Hidden Label"),
         "a non-published identifier never exposes a catalog display name: {body}"
     );
+}
+
+/// Set one stored operator display name directly, so a precedence tier can be
+/// staged independently of the other tiers.
+async fn set_stored_display_name(database: &Database, model_id: &str, display_name: &str) {
+    let model_id = model_id.to_owned();
+    let display_name = display_name.to_owned();
+    database
+        .call(move |connection| {
+            connection.execute(
+                "INSERT INTO model_info_overrides (model_id, display_name) VALUES (?1, ?2)
+                 ON CONFLICT(model_id) DO UPDATE SET display_name = excluded.display_name",
+                params![model_id, display_name],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the stored display name writes");
+}
+
+async fn set_catalog_display_name(database: &Database, model_id: &str, display_name: &str) {
+    let model_id = model_id.to_owned();
+    let display_name = display_name.to_owned();
+    database
+        .call(move |connection| {
+            connection.execute(
+                "UPDATE models SET display_name = ?1 WHERE model_id = ?2",
+                params![display_name, model_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the catalog display name updates");
+}
+
+#[tokio::test]
+async fn operator_display_name_precedence_reaches_directory_model_comparison_and_pricing() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    set_catalog_display_name(&database, MODEL_A, "Catalog A").await;
+    for model_id in [MODEL_A, MODEL_B] {
+        public_offering::add_model(&database, "operator", model_id)
+            .await
+            .expect("the offering accepts a known model");
+    }
+    insert_probe_plan_rows(&database).await;
+
+    // The catalog name stays an upstream-catalog fact when no operator tier
+    // supplies a name.
+    let catalog_app = build_router(app_state(public_config(), database.clone()).await);
+    let (status, body) = get(&catalog_app, "/site/models/model-a").await;
+    assert_eq!(status, 200, "{body}");
+    let name_row = fact_row(&body, "Name");
+    assert!(name_row.contains("<td>Catalog A</td>"), "{name_row}");
+    assert!(
+        name_row.contains("The upstream catalog"),
+        "the catalog name is an upstream catalog fact: {name_row}"
+    );
+    assert!(
+        !name_row.contains("The operator&#x27;s declaration"),
+        "{name_row}"
+    );
+    drop(catalog_app);
+
+    // A configured model-info override beats the catalog row and carries the
+    // existing operator-declaration class on the model page and directory.
+    let mut configured = public_config();
+    configured.model_info.overrides.insert(
+        MODEL_A.to_owned(),
+        ModelInfoOverrideConfig {
+            display_name: Some("Configured A".to_owned()),
+            ..ModelInfoOverrideConfig::default()
+        },
+    );
+    let app = build_router(app_state_with_routing_policy(configured, database.clone()).await);
+
+    let (status, body) = get(&app, "/site/models/model-a").await;
+    assert_eq!(status, 200, "{body}");
+    let name_row = fact_row(&body, "Name");
+    assert!(name_row.contains("<td>Configured A</td>"), "{name_row}");
+    assert!(
+        name_row.contains("The operator&#x27;s declaration"),
+        "{name_row}"
+    );
+    let (status, directory) = get(&app, "/site/models").await;
+    assert_eq!(status, 200, "{directory}");
+    assert!(directory.contains("Configured A"), "{directory}");
+    assert!(!directory.contains("Catalog A"), "{directory}");
+
+    // The stored model-info override wins over the configured override, and
+    // the public write path is the same service the console and CLI use.
+    eggpool::operations::model_info_facts::set_facts(
+        &database,
+        "operator",
+        MODEL_A,
+        &eggpool::operations::model_info_facts::ModelFactsUpdate {
+            display_name: Some("Stored A".to_owned()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("the operator display name stores");
+
+    let (status, body) = get(&app, "/site/models/model-a").await;
+    assert_eq!(status, 200, "{body}");
+    let name_row = fact_row(&body, "Name");
+    assert!(name_row.contains("<td>Stored A</td>"), "{name_row}");
+    assert!(
+        name_row.contains("The operator&#x27;s declaration"),
+        "{name_row}"
+    );
+
+    // The routing-policy metadata overlay wins over the stored override and
+    // reaches the directory, comparison labels, and pricing rate label.
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO model_metadata_override(model_id, provider_id, display_name) \
+                 VALUES (?1, NULL, ?2)",
+                params![MODEL_A, "Overlay A"],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the routing-policy metadata overlay inserts");
+
+    let (status, body) = get(&app, "/site/models/model-a").await;
+    assert_eq!(status, 200, "{body}");
+    let name_row = fact_row(&body, "Name");
+    assert!(name_row.contains("<td>Overlay A</td>"), "{name_row}");
+    assert!(
+        name_row.contains("The operator&#x27;s declaration"),
+        "{name_row}"
+    );
+    assert!(
+        !name_row.contains("Stored A"),
+        "the overlay wins over the stored name: {name_row}"
+    );
+
+    let (status, directory) = get(&app, "/site/models").await;
+    assert_eq!(status, 200, "{directory}");
+    assert!(directory.contains("Overlay A"), "{directory}");
+    assert!(!directory.contains("Stored A"), "{directory}");
+
+    let (status, comparison) = get(&app, "/site/models/compare").await;
+    assert_eq!(status, 200, "{comparison}");
+    assert!(
+        comparison.contains(">Overlay A</option>"),
+        "the comparison selector labels the operator name: {comparison}"
+    );
+    assert!(
+        comparison.contains(r#"<th scope="col">Overlay A</th>"#),
+        "the comparison fact table labels the operator name: {comparison}"
+    );
+    assert!(
+        comparison.contains(r#"value="model-a""#),
+        "the selector value stays the raw identifier: {comparison}"
+    );
+
+    let (status, pricing) = get(&app, "/site/pricing").await;
+    assert_eq!(status, 200, "{pricing}");
+    assert!(
+        pricing.contains("Overlay A"),
+        "the pricing rate table labels the operator name: {pricing}"
+    );
+    assert!(!pricing.contains("Stored A"), "{pricing}");
+}
+
+#[tokio::test]
+async fn fact_sheet_shows_operator_and_catalog_limit_sources_and_escapes_names() {
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A]).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+
+    // The static configuration's limits map to the operator source, while a
+    // missing input limit stays unknown.
+    let operator_app = build_router(app_state(public_config(), database.clone()).await);
+    let (status, body) = get(&operator_app, "/site/models/model-a").await;
+    assert_eq!(status, 200, "{body}");
+    let context = fact_row(&body, "Context");
+    assert!(context.contains("<td>1M</td>"), "{context}");
+    assert!(
+        context.contains("The operator&#x27;s declaration"),
+        "{context}"
+    );
+    assert!(
+        context.contains(r#"<span class="site-note">Source: operator</span>"#),
+        "the operator limit source is visible: {context}"
+    );
+    let input_limit = fact_row(&body, "Input limit");
+    assert!(input_limit.contains("Unknown"), "{input_limit}");
+    assert!(
+        input_limit.contains(r#"<span class="site-note">Source: unknown</span>"#),
+        "a missing source reads unknown and is visible: {input_limit}"
+    );
+    drop(operator_app);
+
+    // A provider row parsed from catalog metadata maps to the catalog source;
+    // the stored operator name is escaped once on the page and in its title.
+    eggpool::operations::model_info_facts::set_facts(
+        &database,
+        "operator",
+        MODEL_A,
+        &eggpool::operations::model_info_facts::ModelFactsUpdate {
+            display_name: Some("Ops <Team> & Co".to_owned()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("the operator display name stores");
+    let config = public_config();
+    let inference = build_inference_state_with_catalog(&database, &config, |_config, catalog| {
+        let mut input = eggpool::catalog::ModelInput::new(MODEL_A);
+        input.protocol = Some("openai".to_owned());
+        input.resolution_status = eggpool::catalog::ProtocolResolutionStatus::Resolved;
+        input.limits.context_tokens = Some(128_000);
+        input.limits.context_source = "upstream_metadata".into();
+        input.limits.output_tokens = Some(16_000);
+        input.limits.output_source = "provider_catalog".into();
+        catalog
+            .update_from_account("test-account", PROVIDER, &[input], false, false)
+            .expect("the catalog limit row updates");
+    });
+    let app =
+        build_router(app_state_with_inference(config, database.clone(), Arc::new(inference)).await);
+
+    let (status, body) = get(&app, "/site/models/model-a").await;
+    assert_eq!(status, 200, "{body}");
+    let name_row = fact_row(&body, "Name");
+    assert!(
+        name_row.contains("<td>Ops &lt;Team&gt; &amp; Co</td>"),
+        "the operator name is escaped once: {name_row}"
+    );
+    assert!(
+        !name_row.contains("Ops &amp;lt;"),
+        "the operator name is not double escaped: {name_row}"
+    );
+    assert!(
+        name_row.contains("The operator&#x27;s declaration"),
+        "{name_row}"
+    );
+    assert!(
+        body.contains("<h1 class=\"site-display\">Ops &lt;Team&gt; &amp; Co</h1>"),
+        "the page head uses the escaped operator name: {body}"
+    );
+    assert!(
+        body.contains("<title>Ops &lt;Team&gt; &amp; Co — model statistics</title>"),
+        "the page title uses the escaped operator name: {body}"
+    );
+    assert!(
+        !body.contains("<Team>"),
+        "the raw HTML-like name never reaches the markup: {body}"
+    );
+
+    for (label, value) in [("Context", "128K"), ("Output", "16K")] {
+        let row = fact_row(&body, label);
+        assert!(row.contains(&format!("<td>{value}</td>")), "{row}");
+        assert!(row.contains("The upstream catalog"), "{row}");
+        assert!(
+            row.contains(r#"<span class="site-note">Source: catalog</span>"#),
+            "{label} renders its catalog source: {row}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unpublished_models_operator_name_is_not_reflected() {
+    const STORED_NAME: &str = "Hidden Stored Name";
+    const CONFIGURED_NAME: &str = "Hidden Configured Name";
+    let (_directory, database) = database().await;
+    insert_catalog_rows(&database, &[MODEL_A, MODEL_B]).await;
+    public_offering::add_model(&database, "operator", MODEL_A)
+        .await
+        .expect("the offering accepts a known model");
+    set_stored_display_name(&database, MODEL_B, STORED_NAME).await;
+    let mut config = public_config();
+    config.model_info.overrides.insert(
+        MODEL_B.to_owned(),
+        ModelInfoOverrideConfig {
+            display_name: Some(CONFIGURED_NAME.to_owned()),
+            ..ModelInfoOverrideConfig::default()
+        },
+    );
+    database
+        .call(|connection| {
+            connection.execute(
+                "INSERT INTO billing_tariff_revisions(
+                    revision, provider_id, model_id, input_price, output_price,
+                    cache_read_price, cache_write_price, free, created_at)
+                 VALUES (1, 'vendor', ?1, 1000000, 2000000, 0, 0, 0, CURRENT_TIMESTAMP)",
+                [MODEL_B],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the unpublished model's tariff row inserts");
+    let app = build_router(app_state(config, database.clone()).await);
+
+    let (status, missing) = get(&app, "/site/models/model-b").await;
+    assert_eq!(status, 404, "{missing}");
+    assert!(!missing.contains(MODEL_B), "{missing}");
+    assert!(!missing.contains(STORED_NAME), "{missing}");
+    assert!(!missing.contains(CONFIGURED_NAME), "{missing}");
+
+    let (status, directory) = get(&app, "/site/models").await;
+    assert_eq!(status, 200, "{directory}");
+    assert!(!directory.contains(STORED_NAME), "{directory}");
+    assert!(!directory.contains(CONFIGURED_NAME), "{directory}");
+
+    let (status, pricing) = get(&app, "/site/pricing").await;
+    assert_eq!(status, 200, "{pricing}");
+    assert!(
+        pricing.contains(">model-b<"),
+        "an unpublished model keeps its identifier as its pricing label: {pricing}"
+    );
+    assert!(!pricing.contains(STORED_NAME), "{pricing}");
+    assert!(!pricing.contains(CONFIGURED_NAME), "{pricing}");
 }

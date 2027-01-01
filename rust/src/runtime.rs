@@ -1813,17 +1813,26 @@ async fn modelinfo(
                 .map(|row| ("model_info", row.unwrap_or(Value::Null)))
                 .map_err(|error| error.to_string())
         }
-        crate::cli::ModelInfoCommand::Refresh { .. } => {
+        crate::cli::ModelInfoCommand::Refresh {
+            provider_catalog_only,
+        } => {
             let catalog = crate::operations::operator::refresh_catalog(&config, path, &database)
                 .await
                 ?;
-            let (created, updated) =
-                crate::operations::operator::refresh_model_info_from_catalog(&config, &database)
-                    .await
-                    .map_err(|error| error.to_string())?;
-            let aliases = crate::operations::operator::seed_configured_aliases(&config, &database)
+            let (created, updated, aliases) = if provider_catalog_only {
+                (0, 0, 0)
+            } else {
+                let (created, updated) = crate::operations::operator::
+                    refresh_model_info_from_catalog(&config, &database)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                let aliases = crate::operations::operator::seed_configured_aliases(
+                    &config, &database,
+                )
                 .await
                 .map_err(|error| error.to_string())?;
+                (created, updated, aliases)
+            };
             Ok((
                 "refresh",
                 json!({"catalog": catalog, "canonical_created": created, "canonical_updated": updated, "aliases": aliases}),
@@ -3195,6 +3204,32 @@ fn retired_configuration_notice(config: &config::Config) -> Option<String> {
             config::RETIRED_REDISTRIBUTION_APPROVED_LAST_ACCEPTED_RELEASE,
         ));
     }
+    for (present, key, last_accepted) in [
+        (
+            config.model_info.retired_refresh_interval_s.is_some(),
+            config::RETIRED_MODEL_INFO_REFRESH_INTERVAL_KEY,
+            config::RETIRED_MODEL_INFO_REFRESH_INTERVAL_LAST_ACCEPTED_RELEASE,
+        ),
+        (
+            config
+                .model_info
+                .retired_include_in_models_endpoint
+                .is_some(),
+            config::RETIRED_MODEL_INFO_INCLUDE_IN_MODELS_ENDPOINT_KEY,
+            config::RETIRED_MODEL_INFO_INCLUDE_IN_MODELS_ENDPOINT_LAST_ACCEPTED_RELEASE,
+        ),
+        (
+            config.model_info.retired_store_raw_observations.is_some(),
+            config::RETIRED_MODEL_INFO_STORE_RAW_OBSERVATIONS_KEY,
+            config::RETIRED_MODEL_INFO_STORE_RAW_OBSERVATIONS_LAST_ACCEPTED_RELEASE,
+        ),
+    ] {
+        if present {
+            notices.push(format!(
+                "Warning: {key} is retired and ignored; it stops being accepted in {last_accepted}.",
+            ));
+        }
+    }
     (!notices.is_empty()).then(|| notices.join("\n"))
 }
 
@@ -3224,6 +3259,32 @@ fn retired_configuration_check_line(config: &config::Config) -> String {
             config::RETIRED_REDISTRIBUTION_APPROVED_KEY,
             config::RETIRED_REDISTRIBUTION_APPROVED_LAST_ACCEPTED_RELEASE
         ));
+    }
+    for (present, key, last_accepted) in [
+        (
+            config.model_info.retired_refresh_interval_s.is_some(),
+            config::RETIRED_MODEL_INFO_REFRESH_INTERVAL_KEY,
+            config::RETIRED_MODEL_INFO_REFRESH_INTERVAL_LAST_ACCEPTED_RELEASE,
+        ),
+        (
+            config
+                .model_info
+                .retired_include_in_models_endpoint
+                .is_some(),
+            config::RETIRED_MODEL_INFO_INCLUDE_IN_MODELS_ENDPOINT_KEY,
+            config::RETIRED_MODEL_INFO_INCLUDE_IN_MODELS_ENDPOINT_LAST_ACCEPTED_RELEASE,
+        ),
+        (
+            config.model_info.retired_store_raw_observations.is_some(),
+            config::RETIRED_MODEL_INFO_STORE_RAW_OBSERVATIONS_KEY,
+            config::RETIRED_MODEL_INFO_STORE_RAW_OBSERVATIONS_LAST_ACCEPTED_RELEASE,
+        ),
+    ] {
+        if present {
+            keys.push(format!(
+                "{key} (retired, ignored; no longer accepted after {last_accepted})"
+            ));
+        }
     }
     if keys.is_empty() {
         "none".to_owned()
@@ -5279,6 +5340,45 @@ mod tests {
             line.contains(crate::config::RETIRED_REDISTRIBUTION_APPROVED_LAST_ACCEPTED_RELEASE)
         );
         assert!(!line.contains("true"));
+    }
+
+    #[test]
+    fn the_retired_model_info_notices_name_each_key_and_the_release() {
+        let mut config = crate::config::Config::default();
+        config.model_info.retired_refresh_interval_s = Some(12345);
+        config.model_info.retired_include_in_models_endpoint = Some(false);
+        config.model_info.retired_store_raw_observations = Some(true);
+        let notice = retired_configuration_notice(&config).expect("retired keys are reported");
+        assert_eq!(notice.lines().count(), 3, "{notice}");
+        for key in [
+            crate::config::RETIRED_MODEL_INFO_REFRESH_INTERVAL_KEY,
+            crate::config::RETIRED_MODEL_INFO_INCLUDE_IN_MODELS_ENDPOINT_KEY,
+            crate::config::RETIRED_MODEL_INFO_STORE_RAW_OBSERVATIONS_KEY,
+        ] {
+            assert_eq!(notice.matches(key).count(), 1, "{notice}");
+        }
+        for release in [
+            crate::config::RETIRED_MODEL_INFO_REFRESH_INTERVAL_LAST_ACCEPTED_RELEASE,
+            crate::config::RETIRED_MODEL_INFO_INCLUDE_IN_MODELS_ENDPOINT_LAST_ACCEPTED_RELEASE,
+            crate::config::RETIRED_MODEL_INFO_STORE_RAW_OBSERVATIONS_LAST_ACCEPTED_RELEASE,
+        ] {
+            assert!(notice.contains(release), "{notice}");
+        }
+        assert!(!notice.contains("12345"), "{notice}");
+        assert!(!notice.contains("true"), "{notice}");
+        assert!(!notice.contains("false"), "{notice}");
+        let line = retired_configuration_check_line(&config);
+        assert_eq!(line.lines().count(), 1, "{line}");
+        for key in [
+            crate::config::RETIRED_MODEL_INFO_REFRESH_INTERVAL_KEY,
+            crate::config::RETIRED_MODEL_INFO_INCLUDE_IN_MODELS_ENDPOINT_KEY,
+            crate::config::RETIRED_MODEL_INFO_STORE_RAW_OBSERVATIONS_KEY,
+        ] {
+            assert_eq!(line.matches(key).count(), 1, "{line}");
+        }
+        assert!(!line.contains("12345"), "{line}");
+        assert!(!line.contains("true"), "{line}");
+        assert!(!line.contains("false"), "{line}");
     }
 
     #[test]

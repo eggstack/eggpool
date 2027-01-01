@@ -40,8 +40,10 @@ pool_max_connections = 8
 journal_size_limit = 67108864
 
 [models]
-# This creates the recurring catalog/model-info opportunity; per-row model-info
-# TTLs and source cooldowns decide whether external work is due.
+# The recurring catalog refresh also carries the bounded local model-info
+# follow-up: missing or due rows up to model_info.max_models_per_cycle are
+# materialized from the provider catalog after a successful refresh, and
+# configured aliases are seeded. No external model-info fetch runs.
 refresh_interval_s = 300
 startup_refresh = true
 
@@ -65,6 +67,8 @@ sample_rate = 0.0
 enabled = false
 
 [model_info]
+# Disabled on the SBC profile: no automatic local model-info materialization
+# or alias seeding. The provider catalog still refreshes on the cadence above.
 enabled = false
 
 [metrics]

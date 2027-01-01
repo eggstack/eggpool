@@ -672,36 +672,52 @@ pub enum ModelsCommand {
     },
 }
 
+/// Inspect or change the model information record and its published facts.
 #[derive(Debug, Subcommand)]
 pub enum ModelInfoCommand {
+    /// List bounded read-only alias rows for one model, optionally filtered to one source.
     Aliases {
         model_id: String,
+        /// Restrict the list to aliases from this source.
         #[arg(long)]
         source: Option<String>,
     },
+    /// List bounded read-only canonical model-info rows.
     List {
+        /// Filter by effective status: fresh, partial, sparse_new, stale, conflicting, or unmatched.
         #[arg(long)]
         status: Option<String>,
     },
+    /// Refresh the provider catalog, then materialize bounded model-info rows from it and seed
+    /// configured aliases.
+    ///
+    /// Without flags this runs the explicit full bounded sweep over catalog rows and configured
+    /// aliases, independent of automatic gates, TTLs, and max_models_per_cycle.
     Refresh {
+        /// Refresh only the provider catalog and skip canonical and alias work; reported canonical
+        /// and alias counts are zero.
         #[arg(long = "provider-catalog-only")]
         provider_catalog_only: bool,
     },
+    /// Backfill limits over a bounded scan of legacy canonical detail rows.
     Repair {
+        /// Maximum rows to scan (default 200).
         #[arg(long)]
         limit: Option<u32>,
     },
-    Show {
-        model_id: String,
-    },
+    /// Show one canonical model-info row.
+    Show { model_id: String },
     /// Set or clear attributed third-party benchmark observations.
     Benchmark(ModelInfoBenchmarkArgs),
-    /// Set operator-supplied facts for a catalog model.
+    /// Set operator-supplied facts for an existing catalog model.
     Fact(ModelInfoFactArgs),
-    /// Choose whether public benchmark sources are hidden for one model.
+    /// Hide or republish every benchmark source for one model.
+    ///
+    /// Requires --hidden <true|false>. The setting covers every benchmark source for the model,
+    /// stored rows are kept, and the write is audited.
     HideBenchmarks {
         model_id: String,
-        /// Whether benchmark sources are hidden (true or false).
+        /// Required: true hides every benchmark source for the model; false republishes them.
         #[arg(long, action = ArgAction::Set)]
         hidden: bool,
         #[arg(long)]
@@ -709,27 +725,42 @@ pub enum ModelInfoCommand {
     },
 }
 
+/// Set or clear attributed third-party benchmark observations for one model.
 #[derive(Debug, clap::Args)]
 pub struct ModelInfoBenchmarkArgs {
     #[command(subcommand)]
     pub command: ModelInfoBenchmarkCommand,
 }
 
+/// Manage benchmark observation rows for one model.
 #[derive(Debug, Subcommand)]
 pub enum ModelInfoBenchmarkCommand {
+    /// Set one attributed benchmark row; requires --name, --score, --source, and --observed-at.
+    ///
+    /// At most 32 benchmark rows are retained per model. The row is validated with the public
+    /// reader's own rules, so a written row is publishable, and the write is audited.
     Set {
         model_id: String,
+        /// Benchmark name (at most 128 characters).
         #[arg(long)]
         name: String,
+        /// Numeric benchmark score.
         #[arg(long)]
         score: f64,
+        /// Attributed benchmark source (at most 128 characters).
         #[arg(long)]
         source: String,
+        /// Observation timestamp recorded with the row.
         #[arg(long = "observed-at")]
         observed_at: String,
         #[arg(long)]
         json: bool,
     },
+    /// Clear benchmark rows: pair --name with --source to clear one row, or omit both to clear all
+    /// rows.
+    ///
+    /// Providing only one of --name or --source is refused with a typed selector error; the write
+    /// is audited.
     Clear {
         model_id: String,
         /// Benchmark name; pair with --source to clear exactly one row.
@@ -743,22 +774,33 @@ pub enum ModelInfoBenchmarkCommand {
     },
 }
 
+/// Inspect or set operator-supplied model facts.
 #[derive(Debug, clap::Args)]
 pub struct ModelInfoFactArgs {
     #[command(subcommand)]
     pub command: ModelInfoFactCommand,
 }
 
+/// Manage operator-supplied facts for an existing catalog model.
 #[derive(Debug, Subcommand)]
 pub enum ModelInfoFactCommand {
+    /// Set operator-supplied facts for an existing catalog model.
+    ///
+    /// At least one field is required, the model must already exist in the catalog, omitted
+    /// fields leave existing values unchanged, a supplied blank value is refused, and every write
+    /// is audited.
     Set {
         model_id: String,
+        /// Model family.
         #[arg(long)]
         family: Option<String>,
+        /// License identifier.
         #[arg(long)]
         license: Option<String>,
+        /// Operator display name for the model.
         #[arg(long = "display-name")]
         display_name: Option<String>,
+        /// Operator note.
         #[arg(long = "operator-note")]
         operator_note: Option<String>,
         #[arg(long)]

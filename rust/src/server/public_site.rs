@@ -839,6 +839,10 @@ struct PublishedModels {
     published_model_ids: Vec<String>,
     /// The durable catalog rows, keyed by model id.
     rows: BTreeMap<String, crate::db::CatalogModel>,
+    /// The stored operator display names, keyed by model id.
+    stored_display_names: BTreeMap<String, String>,
+    /// The configured operator display names, keyed by model id.
+    configured_display_names: BTreeMap<String, String>,
     /// The published rates, keyed by model id.
     rates: BTreeMap<String, crate::public_site_content::PublicRate>,
     /// The operator's author map.
@@ -877,6 +881,11 @@ impl PublishedModels {
         crate::public_model_facts::ModelFactInput {
             model_id,
             display_name: row.and_then(|row| row.display_name.as_deref()),
+            stored_display_name: self.stored_display_names.get(model_id).map(String::as_str),
+            configured_display_name: self
+                .configured_display_names
+                .get(model_id)
+                .map(String::as_str),
             overlay: self.overlays.get(model_id),
             limits: self.limits.get(model_id),
             capabilities: self.capabilities.get(model_id),
@@ -949,6 +958,7 @@ impl PublishedModels {
             validator.value("fact.label", fact.label);
             validator.value("fact.class", fact.class.label());
             validator.value("fact.value", &fact.value);
+            validator.value("fact.source", fact.source.as_deref().unwrap_or(""));
             validator.flag("fact.known", fact.known);
         }
         stamp_benchmarks(group, validator);
@@ -967,10 +977,12 @@ impl PublishedModels {
         // when the selected pair is unchanged.
         for model_id in &self.published_model_ids {
             validator.value("comparison.option", model_id);
+            validator.value("comparison.option_label", &self.display_name(model_id));
             validator.value("comparison.option_value", &percent_encode(model_id));
         }
         for model_id in [first, second] {
             validator.value("comparison.model_id", model_id);
+            validator.value("comparison.model_label", &self.display_name(model_id));
             let group = benchmark_group(benchmarks, model_id);
             for fact in &self.model_facts(model_id, benchmark_rows(group)) {
                 validator.value("fact.key", fact.key);
@@ -981,9 +993,36 @@ impl PublishedModels {
         }
         for group in benchmarks {
             validator.value("comparison.group", &group.model_id);
+            validator.value(
+                "comparison.benchmark_model",
+                &self.display_name(&group.model_id),
+            );
             stamp_benchmarks(Some(group), validator);
         }
     }
+}
+
+/// The configured operator display names for the published offering.
+///
+/// Only a non-blank configured value counts; the published precedence in
+/// `public_model_facts::resolve_display_name` decides whether it wins.
+fn configured_display_names(
+    model_info: &crate::config::ModelInfoConfig,
+    published_model_ids: &[String],
+) -> BTreeMap<String, String> {
+    let mut names = BTreeMap::new();
+    for model_id in published_model_ids {
+        if let Some(name) = model_info
+            .overrides
+            .get(model_id)
+            .and_then(|override_| override_.display_name.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            names.insert(model_id.clone(), name.to_owned());
+        }
+    }
+    names
 }
 
 /// The benchmark group of one model within a page's bounded read.
@@ -1143,7 +1182,10 @@ async fn published_models(
     let declared = inputs.declared_model_ids?;
     let rows = inputs.catalog_models?;
     let rates = inputs.rates?;
+    let stored_display_names = inputs.stored_display_names.unwrap_or_default();
     let offering = crate::public_offering::published_from_declared(declared, &servable).ok()?;
+    let configured_display_names =
+        configured_display_names(&config.model_info, &offering.published_model_ids);
     let benchmarks = inputs.benchmarks.unwrap_or_default();
     let comparison_pair = inputs.comparison_pair;
     let parse_ids = catalog_rows_to_parse(
@@ -1177,6 +1219,8 @@ async fn published_models(
         models: PublishedModels {
             published_model_ids: offering.published_model_ids,
             rows,
+            stored_display_names,
+            configured_display_names,
             rates,
             authors,
             currency_label: currency_label.map(str::to_owned),
@@ -1188,6 +1232,113 @@ async fn published_models(
         benchmarks,
         comparison_pair,
     })
+}
+
+/// One authorized model's public label and link path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::server) struct PublishedMemberModel {
+    /// The public display name resolved by the shared published projection.
+    pub display_name: String,
+    /// The percent-encoded path of the model's public page.
+    pub path: String,
+}
+
+/// The bounded published projection of a member's authorized model ids.
+///
+/// Returns only the authorized ids that are in the declared public offering
+/// intersected with the servable set. Each value carries the public display
+/// name resolved by the same published projection the public pages render and
+/// the percent-encoded model path. The read reuses the caller's generation
+/// lease and routing policy snapshot so the request keeps one gate
+/// acquisition, and it reads the existing one-acquisition offering/catalog
+/// inputs with no benchmark query and no per-model query.
+///
+/// A projection read failure, or a closed deployment profile whose public
+/// model surface is not mounted, returns `None`; callers then render
+/// identifier-only entries with no public link or display name.
+pub(in crate::server) async fn published_member_models(
+    state: &AppState,
+    lease: &crate::runtime_lifecycle::GenerationLease,
+    routing_policy: &crate::routing_policy::RoutingPolicySnapshot,
+    authorized_model_ids: &[String],
+) -> Option<BTreeMap<String, PublishedMemberModel>> {
+    if !state.server.deployment_profile.is_operator_public() {
+        return None;
+    }
+    if authorized_model_ids.is_empty() {
+        return Some(BTreeMap::new());
+    }
+    let inference = lease.generation().inference();
+    let config = lease.generation().config();
+    let servable = inference.servable_model_ids(routing_policy, None);
+    let hidden_sources: BTreeSet<String> = BTreeSet::new();
+    let inputs = crate::db::domains::public_read_models::published_page_inputs(
+        &state.database,
+        &servable,
+        PublishedRead::Directory,
+        &hidden_sources,
+    )
+    .await
+    .ok()?;
+    let declared = inputs.declared_model_ids?;
+    let catalog = inputs.catalog_models?;
+    let rates = inputs.rates?;
+    let stored_display_names = inputs.stored_display_names.unwrap_or_default();
+    let offering = crate::public_offering::published_from_declared(declared, &servable).ok()?;
+    let configured_display_names =
+        configured_display_names(&config.model_info, &offering.published_model_ids);
+    let rows = catalog
+        .into_iter()
+        .map(|row| (row.model_id.clone(), row))
+        .collect::<BTreeMap<String, crate::db::CatalogModel>>();
+    let rates = rates
+        .into_iter()
+        .map(|rate| (rate.model_id.clone(), rate))
+        .collect::<BTreeMap<String, crate::public_site_content::PublicRate>>();
+    let mut overlays = BTreeMap::new();
+    let mut limits = BTreeMap::new();
+    for model_id in &offering.published_model_ids {
+        if let Some(overlay) = routing_policy.metadata_override(model_id, None) {
+            overlays.insert(model_id.clone(), overlay.clone());
+        }
+        if let Some(effective) = inference
+            .router_handle()
+            .effective_model_limits(model_id, None)
+        {
+            limits.insert(model_id.clone(), effective);
+        }
+    }
+    let (capabilities, source_metadata) =
+        parse_published_facts(&rows, &offering.published_model_ids);
+    let published = PublishedModels {
+        published_model_ids: offering.published_model_ids,
+        rows,
+        stored_display_names,
+        configured_display_names,
+        rates,
+        authors: config.public_stats.model_authors.clone(),
+        currency_label: None,
+        overlays,
+        limits,
+        capabilities,
+        source_metadata,
+    };
+    let authorized: BTreeSet<&str> = authorized_model_ids.iter().map(String::as_str).collect();
+    let projected = published
+        .published_model_ids
+        .iter()
+        .filter(|model_id| authorized.contains(model_id.as_str()))
+        .map(|model_id| {
+            (
+                model_id.clone(),
+                PublishedMemberModel {
+                    display_name: published.display_name(model_id),
+                    path: model_page_path(model_id),
+                },
+            )
+        })
+        .collect();
+    Some(projected)
 }
 
 /// Parse the catalog's JSON only for the rows a rendered page reads.
@@ -1251,8 +1402,8 @@ fn requested_comparison_pair(uri: &Uri) -> [Option<String>; 2] {
     requested
 }
 
-/// Percent-encode one value for a query string.
-fn percent_encode(value: &str) -> String {
+/// Percent-encode one value for a query string or path segment.
+pub(in crate::server) fn percent_encode(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
@@ -1312,14 +1463,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 /// Build a model route from a trusted published identifier, encoding its
 /// UTF-8 bytes once as one path segment.
 fn model_page_path(model_id: &str) -> String {
-    let mut segment = String::new();
-    for byte in model_id.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            segment.push(char::from(byte));
-        } else {
-            segment.push_str(&format!("%{byte:02X}"));
-        }
-    }
+    let mut segment = percent_encode(model_id);
     // The fixed comparison page owns the literal `compare` segment, so a
     // published model with that identifier encodes its first byte. The router
     // matches the raw segment and `Path` decodes it once back to the
@@ -2955,7 +3099,13 @@ fn render_model_page(
     let group = benchmark_group(benchmarks, model_id);
     let facts = published.model_facts(model_id, benchmark_rows(group));
     let path = model_page_path(model_id);
-    let title = format!("{model_id} — model statistics");
+    let display_name = published_fact(&facts, "display_name");
+    let title_name = if display_name == crate::public_model_facts::UNKNOWN {
+        model_id
+    } else {
+        display_name
+    };
+    let title = format!("{title_name} — model statistics");
     let windows = match stats {
         Some(stats) => format!(
             "{}{}{}",
@@ -3046,12 +3196,25 @@ fn published_fact_value(fact: &crate::public_model_facts::Fact) -> String {
 fn render_model_facts(facts: &[crate::public_model_facts::Fact]) -> String {
     let mut rows = String::new();
     for fact in facts {
+        let source = fact
+            .source
+            .as_deref()
+            .map(str::trim)
+            .filter(|source| !source.is_empty())
+            .map(|source| {
+                format!(
+                    r#" <span class="site-note">Source: {}</span>"#,
+                    html_escape(source)
+                )
+            })
+            .unwrap_or_default();
         rows.push_str(&format!(
-            r#"<tr><th scope="row">{}</th><td>{}</td><td>{}</td><td>{}</td></tr>"#,
+            r#"<tr><th scope="row">{}</th><td>{}</td><td>{}</td><td>{}{}</td></tr>"#,
             html_escape(fact.label),
             published_fact_value(fact),
             html_escape(fact.class.label()),
             html_escape(fact.definition()),
+            source,
         ));
     }
     format!(
@@ -3103,19 +3266,22 @@ fn render_model_benchmarks(group: Option<&crate::public_stats::PublicModelBenchm
 ///
 /// Every row names the model it belongs to: the two models may publish the
 /// same benchmark, and a row without its model would be unreadable.
-fn render_comparison_benchmarks(groups: &[crate::public_stats::PublicModelBenchmarks]) -> String {
+fn render_comparison_benchmarks(
+    published: &PublishedModels,
+    groups: &[crate::public_stats::PublicModelBenchmarks],
+) -> String {
     let mut rows = String::new();
     let mut hidden = Vec::new();
     for group in groups {
         if group.sources_hidden {
-            hidden.push(group.model_id.clone());
+            hidden.push(published.display_name(&group.model_id));
             continue;
         }
         for benchmark in &group.benchmarks {
             rows.push_str(&format!(
                 r#"<tr><th scope="row">{}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>"#,
                 html_escape(&benchmark.name),
-                html_escape(&group.model_id),
+                html_escape(published.display_name(&group.model_id)),
                 html_escape(benchmark_scalar(benchmark.score)),
                 html_escape(&benchmark.source),
                 html_escape(&benchmark.observed_age),
@@ -3136,10 +3302,10 @@ fn render_comparison_benchmarks(groups: &[crate::public_stats::PublicModelBenchm
         html.push_str(&rows);
         html.push_str("</tbody></table></div>");
     }
-    for model_id in hidden {
+    for model_label in hidden {
         html.push_str(&format!(
             r#"<p class="site-note">Benchmark sources are hidden by the operator for {}.</p>"#,
-            html_escape(&model_id)
+            html_escape(&model_label)
         ));
     }
     html.push_str("</section>");
@@ -3769,12 +3935,14 @@ fn render_model_comparison(
     let second_group = benchmark_group(benchmarks, second);
     let first_facts = published.model_facts(first, benchmark_rows(first_group));
     let second_facts = published.model_facts(second, benchmark_rows(second_group));
+    let first_label = published.display_name(first);
+    let second_label = published.display_name(second);
     let week = match stats {
         Some(stats) => format!(
             "<section class=\"site-card\">{}<div class=\"site-table-wrap\"><table><thead><tr><th scope=\"col\">Figure</th><th scope=\"col\">{}</th><th scope=\"col\">{}</th></tr></thead><tbody>{}</tbody></table></div>{}</section>",
             section_head("Last 7 days", ""),
-            html_escape(first),
-            html_escape(second),
+            html_escape(&first_label),
+            html_escape(&second_label),
             comparison_week_rows(&stats.week, first, second),
             render_combined_totals(&stats.week, first, second),
         ),
@@ -3786,8 +3954,8 @@ fn render_model_comparison(
     let sections = format!(
         r#"{}{}{}{}{}"#,
         render_comparison_control(published, first, second),
-        render_comparison_facts(first, second, &first_facts, &second_facts),
-        render_comparison_benchmarks(benchmarks),
+        render_comparison_facts(&first_label, &second_label, &first_facts, &second_facts),
+        render_comparison_benchmarks(published, benchmarks),
         week,
         render_model_methodology(),
     );
@@ -3836,7 +4004,7 @@ fn comparison_options(published: &PublishedModels, selected: &str) -> String {
         options.push_str(&format!(
             r#"<option value="{}"{marker}>{}</option>"#,
             html_escape(percent_encode(model_id)),
-            html_escape(model_id),
+            html_escape(published.display_name(model_id)),
         ));
     }
     options
@@ -3844,16 +4012,16 @@ fn comparison_options(published: &PublishedModels, selected: &str) -> String {
 
 /// The facts of two compared models, side by side.
 fn render_comparison_facts(
-    first: &str,
-    second: &str,
+    first_label: &str,
+    second_label: &str,
     first_facts: &[crate::public_model_facts::Fact],
     second_facts: &[crate::public_model_facts::Fact],
 ) -> String {
     format!(
         r#"<section class="site-card site-model-facts">{}<p class="site-note">Each row names the fact and what it means; the two value columns are the compared models' own values for it.</p><div class="site-table-wrap site-facts site-compare-facts"><table><thead><tr><th scope="col">Fact</th><th scope="col">{}</th><th scope="col">{}</th><th scope="col">Meaning</th></tr></thead><tbody>{}</tbody></table></div></section>"#,
         section_head("Model facts", ""),
-        html_escape(first),
-        html_escape(second),
+        html_escape(first_label),
+        html_escape(second_label),
         comparison_fact_rows(first_facts, second_facts),
     )
 }

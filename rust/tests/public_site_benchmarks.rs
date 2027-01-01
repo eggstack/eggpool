@@ -224,3 +224,85 @@ async fn oversized_model_lists_fail_closed_without_an_unbounded_database_read() 
     assert!(published.iter().all(|model| model.benchmarks.is_empty()));
     assert_eq!(database.stats().calls, calls_before);
 }
+
+#[tokio::test]
+async fn hiding_all_benchmark_sources_retains_rows_and_republishing_restores_them() {
+    let (_directory, database) = database().await;
+    let timestamp: String = database
+        .call(|connection| {
+            connection.query_row("SELECT datetime('now', '-2 days')", [], |row| row.get(0))
+        })
+        .await
+        .expect("fixture timestamp is available");
+    let detail = json!({
+        "benchmarks": [
+            {"name": "First benchmark", "score": 42.5, "source": "Benchmark Lab", "observed_at": timestamp},
+            {"name": "Second benchmark", "score": 71.25, "source": "Second Lab", "observed_at": timestamp}
+        ]
+    });
+    insert_model(&database, "m067-benchmark-model", Some(detail), false).await;
+    let model_ids = vec!["m067-benchmark-model".to_owned()];
+    let hidden_sources = BTreeSet::new();
+
+    let before = public_benchmarks(&database, &model_ids, &hidden_sources).await;
+    assert_eq!(before.len(), 1);
+    assert!(!before[0].sources_hidden);
+    assert_eq!(before[0].benchmarks.len(), 2);
+    let stored_before: i64 = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT length(detail_json) FROM model_info_canonical WHERE model_id = ?1",
+                ["m067-benchmark-model"],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("the canonical row remains stored");
+
+    eggpool::operations::model_info_facts::set_hide_benchmark_sources(
+        &database,
+        "operator",
+        "m067-benchmark-model",
+        true,
+    )
+    .await
+    .expect("the hide flag stores");
+    let hidden = public_benchmarks(&database, &model_ids, &hidden_sources).await;
+    assert!(hidden[0].sources_hidden);
+    assert!(
+        hidden[0].benchmarks.is_empty(),
+        "every benchmark source is hidden for the model"
+    );
+    let stored_after_hide: i64 = database
+        .call(|connection| {
+            connection.query_row(
+                "SELECT length(detail_json) FROM model_info_canonical WHERE model_id = ?1",
+                ["m067-benchmark-model"],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("the canonical row remains stored after hiding");
+    assert_eq!(
+        stored_after_hide, stored_before,
+        "hiding keeps the stored benchmark rows"
+    );
+
+    eggpool::operations::model_info_facts::set_hide_benchmark_sources(
+        &database,
+        "operator",
+        "m067-benchmark-model",
+        false,
+    )
+    .await
+    .expect("the republish flag stores");
+    let republished = public_benchmarks(&database, &model_ids, &hidden_sources).await;
+    assert!(!republished[0].sources_hidden);
+    assert_eq!(
+        republished[0].benchmarks.len(),
+        2,
+        "republishing restores the stored rows"
+    );
+    assert_eq!(republished[0].benchmarks[0].name, "First benchmark");
+    assert_eq!(republished[0].benchmarks[1].name, "Second benchmark");
+}

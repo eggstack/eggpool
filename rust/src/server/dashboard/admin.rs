@@ -1239,6 +1239,19 @@ pub(in crate::server) async fn my_models_page(
     } else {
         "This list is filtered by your current model policy."
     };
+    let published = if available_models.is_empty() {
+        None
+    } else {
+        crate::server::public_site::published_member_models(
+            &state,
+            &lease,
+            routing_policy.as_ref(),
+            &available_models,
+        )
+        .await
+    };
+    let entries =
+        crate::server::member_surface::model_entries(&available_models, published.as_ref());
     let theme = selected_theme(
         query
             .theme
@@ -1249,7 +1262,7 @@ pub(in crate::server) async fn my_models_page(
         let csrf = crate::web_session::csrf_cookie_value(&headers)
             .filter(|token| crate::web_session::verify_csrf(&session, token))
             .unwrap_or_default();
-        let body = crate::server::member_surface::models_body(&available_models, explanation);
+        let body = crate::server::member_surface::models_body(&entries, explanation);
         let page = crate::server::member_surface::MemberPage {
             title: "My models",
             description: "The models your profile permits on this instance.",
@@ -1263,9 +1276,14 @@ pub(in crate::server) async fn my_models_page(
             crate::server::member_surface::member_document(&state, &page).await,
         );
     }
-    let models = available_models
-        .into_iter()
-        .map(|model| format!("<li><code>{}</code></li>", html_escape(&model)))
+    let models = entries
+        .iter()
+        .map(|entry| {
+            format!(
+                "<li>{}</li>",
+                crate::server::member_surface::model_entry_html(entry)
+            )
+        })
         .collect::<String>();
     html_response(account_page_for_role(
         &session.role,

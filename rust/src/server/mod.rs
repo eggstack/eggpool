@@ -1268,9 +1268,25 @@ pub async fn run_with_digest(
     if config.models.startup_refresh
         && let Some(generation) = prepared.generation()
         && let Some(catalog) = generation.inference().catalog_service()
-        && let Err(error) = catalog.refresh().await
     {
-        tracing::warn!(error = %error, "initial catalog refresh failed");
+        match catalog.refresh().await {
+            Ok(_) => {
+                if config.model_info.enabled
+                    && config.model_info.startup_refresh
+                    && let Err(error) =
+                        crate::operations::operator::run_automatic_model_info_lifecycle(
+                            &config, &database,
+                        )
+                        .await
+                {
+                    tracing::warn!(
+                        error = %error,
+                        "automatic model-info pass failed after initial catalog refresh"
+                    );
+                }
+            }
+            Err(error) => tracing::warn!(error = %error, "initial catalog refresh failed"),
+        }
     }
     let generation = match prepared.transfer() {
         Ok(generation) => generation,

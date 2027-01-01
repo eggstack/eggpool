@@ -129,10 +129,31 @@ dir, then `serve` (it daemonizes), curl, `stop`.
   path. A page's fact sheet and its benchmark panel read one set of rows, so
   a page never denies a score it shows, and a compared benchmark row names
   the model it belongs to.
-- The model-info store's producer is the operator path, and no external
-  fetcher exists in this build: an enabled external model-info source
-  publishes nothing, the configuration says so, and the catalogue refresh
-  merges rather than replaces, so an operator's own facts survive it.
+- The public fact sheet keeps its nine keys and five classes. An operator
+  display name reaches a model's public labels only while it is in the
+  published offering, under one precedence — routing-policy metadata overlay,
+  stored `model_info_overrides.display_name`, configured
+  `[model_info.overrides].display_name`, then catalog — with blank values
+  ignored, operator tiers `OperatorDeclaration`, and the catalog tier
+  `UpstreamCatalog`. Every non-empty `Fact.source` renders visibly and escaped;
+  effective limit provenance names the supplier chosen after catalog parsing,
+  deterministic provider-minimum merge, and overrides (parsed catalog values
+  are not unknown and merged values are not blanket `conservative`). The
+  console facts form is reachable for a known catalog model with no canonical
+  row, prefills only from the stored override, and states truthfully what is
+  public, what blank means, what hiding covers (all benchmark sources, rows
+  retained and republishable), and that publication grants no access; the
+  admin/CSRF/unknown-model fences and audit remain.
+- The model-info store's producer is the operator path plus bounded local
+  provider-catalog materialization (startup after a successful catalog refresh
+  and the generation-leased `catalog_refresh` follow-up, missing/due rows up to
+  `max_models_per_cycle`, computed status/TTL with the provider-catalog floor);
+  no external fetcher exists in this build: an enabled external model-info
+  source publishes nothing, the configuration says so, and the catalogue
+  refresh merges rather than replaces, so an operator's own facts survive it.
+  The retired keys `model_info.refresh_interval_s`,
+  `model_info.include_in_models_endpoint`, and
+  `model_info.store_raw_observations` are tolerated and ignored until 0.9.1.
 - Operator routing policy lives in SQLite (v69), not configuration: a stored
   row overrides, absence inherits the config baseline and then the upstream
   fact, and an unreadable snapshot fails closed. `models.expose_mode` stays

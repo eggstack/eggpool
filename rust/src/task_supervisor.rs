@@ -877,18 +877,38 @@ impl TaskCallbackRegistry {
         );
         registry.register(
             "catalog_refresh",
-            task_callback(|context| async move {
-                let Some(lease) = context.into_generation() else {
-                    return Err(TaskCallbackError::Failed);
-                };
-                let Some(service) = lease.generation().inference().catalog_service() else {
-                    return Err(TaskCallbackError::Failed);
-                };
-                service
-                    .refresh()
-                    .await
-                    .map(|_| ())
-                    .map_err(|error| TaskCallbackError::FailedWithDetail(error.to_string()))
+            task_callback({
+                let database = database.clone();
+                move |context| {
+                    let database = database.clone();
+                    async move {
+                        let Some(lease) = context.into_generation() else {
+                            return Err(TaskCallbackError::Failed);
+                        };
+                        let Some(service) = lease.generation().inference().catalog_service() else {
+                            return Err(TaskCallbackError::Failed);
+                        };
+                        service.refresh().await.map_err(|error| {
+                            TaskCallbackError::FailedWithDetail(error.to_string())
+                        })?;
+                        // Materialization failure is isolated from the refreshed
+                        // catalog result: the catalog remains published and the
+                        // next tick retries due rows.
+                        if let Err(error) =
+                            crate::operations::operator::run_automatic_model_info_lifecycle(
+                                lease.generation().config(),
+                                &database,
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                error = %error,
+                                "automatic model-info pass failed after catalog refresh"
+                            );
+                        }
+                        Ok(())
+                    }
+                }
             }),
         );
         registry.register(

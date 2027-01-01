@@ -400,3 +400,61 @@ async fn model_pages_comparison_and_sitemap_obey_the_public_boundary() {
         );
     }
 }
+
+#[tokio::test]
+async fn operator_display_name_reaches_the_encoded_model_page_and_comparison() {
+    let (_directory, database) = database().await;
+    let model_ids = vec!["m042-probe alpha".to_owned(), "m042-probe-beta".to_owned()];
+    insert_model_facts(&database, &model_ids).await;
+    write_state(&database, "m042-test-admin", &stats_state())
+        .await
+        .expect("the stats switch is enabled");
+    for model_id in &model_ids {
+        eggpool::public_offering::add_model(&database, "m042-test-admin", model_id)
+            .await
+            .expect("the offering accepts a known model");
+    }
+    let stored_model = model_ids[0].clone();
+    database
+        .call(move |connection| {
+            connection.execute(
+                "INSERT INTO model_info_overrides(model_id, display_name) VALUES (?1, ?2)",
+                params![stored_model, "Operator Alpha"],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("the stored operator display name inserts");
+
+    let app = build_router(app_state(public_config(), database.clone(), &model_ids).await);
+    let alpha_path = format!("/site/models/{}", encode_segment(&model_ids[0]));
+    let (status, _, alpha) = request(&app, &alpha_path, None).await;
+    assert_eq!(status, 200, "{alpha}");
+    assert!(
+        alpha.contains(r#"<h1 class="site-display">Operator Alpha</h1>"#),
+        "the encoded model page head uses the operator name: {alpha}"
+    );
+    assert!(
+        alpha.contains(r#"<span class="site-crumb-current">m042-probe alpha</span>"#),
+        "the page keeps the published identifier as the crumb: {alpha}"
+    );
+    assert!(
+        alpha.contains("The operator&#x27;s declaration"),
+        "the operator name is classed as the operator's declaration: {alpha}"
+    );
+    assert!(
+        alpha.contains(r#"<span class="site-note">Source: unknown</span>"#),
+        "the fact sheet renders existing provenance labels: {alpha}"
+    );
+
+    let (compare_status, _, compare) = request(&app, "/site/models/compare", None).await;
+    assert_eq!(compare_status, 200, "{compare}");
+    assert!(
+        compare.contains(">Operator Alpha</option>"),
+        "the comparison selector labels the operator name: {compare}"
+    );
+    assert!(
+        compare.contains(r#"<th scope="col">Operator Alpha</th>"#),
+        "the comparison fact table labels the operator name: {compare}"
+    );
+}

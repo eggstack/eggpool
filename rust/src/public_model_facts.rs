@@ -149,6 +149,63 @@ impl Fact {
     }
 }
 
+/// The display name one published model renders, and whether the operator declared it.
+///
+/// A selected operator name uses the existing operator-declaration class; a
+/// catalog name stays an upstream catalog fact; an absent name stays absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayNameSelection<'a> {
+    /// The selected trimmed name, when one is present.
+    pub name: Option<&'a str>,
+    /// Whether the selected name is an operator declaration.
+    pub operator_declared: bool,
+}
+
+/// Resolve one model's published display name under the documented precedence.
+///
+/// The routing-policy metadata overlay wins over the stored
+/// `model_info_overrides.display_name`, which wins over the configured
+/// `[model_info.overrides].display_name`, which wins over the catalog row. A
+/// blank or whitespace-only value is absent and never hides a later source.
+pub fn resolve_display_name<'a>(
+    overlay: Option<&'a str>,
+    stored_override: Option<&'a str>,
+    configured_override: Option<&'a str>,
+    catalog: Option<&'a str>,
+) -> DisplayNameSelection<'a> {
+    fn present(value: Option<&str>) -> Option<&str> {
+        value.map(str::trim).filter(|value| !value.is_empty())
+    }
+    if let Some(name) = present(overlay) {
+        return DisplayNameSelection {
+            name: Some(name),
+            operator_declared: true,
+        };
+    }
+    if let Some(name) = present(stored_override) {
+        return DisplayNameSelection {
+            name: Some(name),
+            operator_declared: true,
+        };
+    }
+    if let Some(name) = present(configured_override) {
+        return DisplayNameSelection {
+            name: Some(name),
+            operator_declared: true,
+        };
+    }
+    match present(catalog) {
+        Some(name) => DisplayNameSelection {
+            name: Some(name),
+            operator_declared: false,
+        },
+        None => DisplayNameSelection {
+            name: None,
+            operator_declared: false,
+        },
+    }
+}
+
 /// The compact line the directory renders for one published model.
 ///
 /// The line carries no benchmark row and no detail object, so the directory's
@@ -177,8 +234,12 @@ pub struct ModelFactLine {
 pub struct ModelFactInput<'a> {
     /// The model identifier.
     pub model_id: &'a str,
-    /// The display name the catalog or the operator overlay holds.
+    /// The display name the catalog row holds.
     pub display_name: Option<&'a str>,
+    /// The operator's stored `model_info_overrides.display_name`, when one exists.
+    pub stored_display_name: Option<&'a str>,
+    /// The operator's configured `[model_info.overrides].display_name`, when one exists.
+    pub configured_display_name: Option<&'a str>,
     /// The operator's metadata overlay, when one exists.
     pub overlay: Option<&'a MetadataOverride>,
     /// The catalog's effective limits, when the catalog knows the model.
@@ -207,28 +268,27 @@ pub struct ModelFactInput<'a> {
 pub fn model_facts(input: &ModelFactInput<'_>) -> Vec<Fact> {
     let mut facts = Vec::with_capacity(FACT_DEFINITIONS.len());
 
-    let display_name = input
-        .overlay
-        .and_then(|overlay| overlay.display_name.as_deref())
-        .or(input.display_name)
-        .map(str::trim)
-        .filter(|name| !name.is_empty());
+    let display_name = resolve_display_name(
+        input
+            .overlay
+            .and_then(|overlay| overlay.display_name.as_deref()),
+        input.stored_display_name,
+        input.configured_display_name,
+        input.display_name,
+    );
     facts.push(Fact {
         key: "display_name",
         label: "Name",
-        class: if input
-            .overlay
-            .and_then(|overlay| overlay.display_name.as_deref())
-            .is_some()
-        {
+        class: if display_name.operator_declared {
             FactClass::OperatorDeclaration
         } else {
             FactClass::UpstreamCatalog
         },
         value: display_name
+            .name
             .map(str::to_owned)
             .unwrap_or_else(|| UNKNOWN.to_owned()),
-        known: display_name.is_some(),
+        known: display_name.name.is_some(),
         source: None,
     });
 
@@ -323,14 +383,17 @@ fn format_first_seen(value: &str) -> Option<String> {
 
 /// The compact line for one published model.
 pub fn model_fact_line(input: &ModelFactInput<'_>) -> ModelFactLine {
-    let display_name = input
-        .overlay
-        .and_then(|overlay| overlay.display_name.as_deref())
-        .or(input.display_name)
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| UNKNOWN.to_owned());
+    let display_name = resolve_display_name(
+        input
+            .overlay
+            .and_then(|overlay| overlay.display_name.as_deref()),
+        input.stored_display_name,
+        input.configured_display_name,
+        input.display_name,
+    )
+    .name
+    .map(str::to_owned)
+    .unwrap_or_else(|| UNKNOWN.to_owned());
     let author = input
         .author
         .map(str::trim)
@@ -431,10 +494,12 @@ fn limit_source(input: &ModelFactInput<'_>, figure: LimitFigure) -> Option<Strin
         LimitFigure::Output => input.limits.map(|limits| limits.output_source.as_str()),
     };
     match source {
-        Some("static_config" | "global_override" | "provider_override") => {
+        Some("static_config" | "global_override" | "provider_override" | "operator") => {
             Some("operator".to_owned())
         }
-        Some("conservative" | "upstream_metadata") => Some("catalog".to_owned()),
+        Some("upstream_metadata" | "provider_catalog" | "conservative" | "catalog") => {
+            Some("catalog".to_owned())
+        }
         _ => Some("unknown".to_owned()),
     }
 }

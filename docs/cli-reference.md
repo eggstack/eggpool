@@ -3,7 +3,7 @@
 Every command accepts `--config /path/to/config.toml`. Config resolution:
 `--config` > `$EGGPOOL_CONFIG` > `$XDG_CONFIG_HOME/eggpool/config.toml` (or
 `~/.config/eggpool/config.toml` when unset, if present) > `./config.toml`.
-Command list verified against `eggpool help` (0.8.3).
+Command syntax follows the in-repo parser (`rust/src/cli.rs`) and the installed `eggpool --help` / `eggpool <command> --help` output.
 
 ## Lifecycle
 
@@ -30,15 +30,37 @@ Command list verified against `eggpool help` (0.8.3).
 | `eggpool accounts list` | List configured provider accounts |
 | `eggpool accounts status` | Show account status (provider, priority, weight, enabled) |
 | `eggpool accounts explain` | Show per-account routing eligibility for a model |
-| `eggpool modelinfo show` | Show enriched model metadata |
-| `eggpool modelinfo list` | List model-info entries |
-| `eggpool modelinfo refresh` | Trigger model-info source refresh |
-| `eggpool modelinfo aliases` | Show model aliases |
-| `eggpool modelinfo repair` | Repair legacy canonical model-info detail blocks |
-| `eggpool modelinfo fact set <model id> <key> <value>` | Record one operator-supplied fact for a model, with its provenance; audited |
-| `eggpool modelinfo benchmark set <model id> <name> <score> <source>` | Record one operator-supplied benchmark row; validated with the public reader's own rules, at most 32 rows per model |
-| `eggpool modelinfo benchmark clear <model id>` | Remove every operator-supplied benchmark row for a model; audited |
-| `eggpool modelinfo hide-benchmarks <source>` | Hide one benchmark source from the published pages without deleting its rows; audited |
+| `eggpool modelinfo aliases <MODEL_ID> [--source <SOURCE>]` | List bounded read-only alias rows for one model, optionally filtered to one source |
+| `eggpool modelinfo list [--status <STATUS>]` | List bounded read-only canonical model-info rows. Valid `--status` values are `fresh`, `partial`, `sparse_new`, `stale`, `conflicting`, and `unmatched`; effective `stale` is applied |
+| `eggpool modelinfo refresh [--provider-catalog-only]` | Refresh the provider catalog. Without the flag, also materialize bounded model-info rows from the local provider catalog and seed configured aliases as an explicit full sweep independent of automatic gates, TTLs, and `max_models_per_cycle`. With `--provider-catalog-only`, skip canonical and alias work and report zero counts |
+| `eggpool modelinfo repair [--limit <N>]` | Backfill limits over a bounded scan of legacy canonical detail rows (`--limit` defaults to 200) |
+| `eggpool modelinfo show <MODEL_ID>` | Show one canonical model-info row |
+| `eggpool modelinfo fact set <MODEL_ID> [--family <FAMILY>] [--license <LICENSE>] [--display-name <DISPLAY_NAME>] [--operator-note <OPERATOR_NOTE>] [--json]` | Set operator-supplied facts for an existing catalog model. At least one field is required; omitted fields leave existing values unchanged; a supplied blank value is refused; every write is audited |
+| `eggpool modelinfo benchmark set <MODEL_ID> --name <NAME> --score <SCORE> --source <SOURCE> --observed-at <OBSERVED_AT> [--json]` | Record one attributed benchmark row; requires all four flags, is validated with the public reader's own rules, keeps at most 32 rows per model, and is audited |
+| `eggpool modelinfo benchmark clear <MODEL_ID> [--name <NAME> --source <SOURCE>] [--json]` | Clear one benchmark row by pairing `--name` with `--source`, or omit both to clear every row for the model. Providing only one flag is refused with `InvalidBenchmarkSelector`; the write is audited |
+| `eggpool modelinfo hide-benchmarks <MODEL_ID> --hidden <true\|false> [--json]` | Hide (`--hidden true`) or republish (`--hidden false`) every benchmark source for one model. The flag is required, stored rows are kept, and the write is audited |
+
+### Model information commands
+
+Every `modelinfo` command reads or writes the local model-information record;
+the local provider catalog is the only producer in this build (no external
+fetcher exists, and enabled external sources stay inert). `list --status`
+accepts exactly `fresh`, `partial`, `sparse_new`, `stale`, `conflicting`, and
+`unmatched`. `fact set` requires at least one field on an existing catalog
+model; omitted fields stay unchanged, a supplied blank value is refused, and
+every write is audited. `benchmark set` requires `--name`, `--score`,
+`--source`, and `--observed-at`, keeps at most 32 rows per model, validates the
+row with the public reader's own rules, and is audited. `benchmark clear`
+clears one row when `--name` and `--source` are paired, clears every row when
+both are omitted, and refuses a lone flag with `InvalidBenchmarkSelector`.
+`hide-benchmarks` requires `--hidden <true|false>`, applies to every benchmark
+source for one model, keeps stored rows, and can republish them with
+`--hidden false`; the write is audited. `refresh --provider-catalog-only`
+updates only the provider catalog and reports zero canonical and alias counts,
+while `refresh` without the flag runs the explicit bounded full sweep over
+catalog rows and configured aliases. Operator mutations accept `--json` as
+shown in the table; every command accepts the global
+`--config /path/to/config.toml`.
 
 ## Stats & insight
 

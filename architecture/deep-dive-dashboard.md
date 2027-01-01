@@ -224,6 +224,26 @@ listed plans with one `LEFT JOIN commercial_plan_limits` and groups in Rust; it 
 and a visitor cannot pick a cheaper provider. Both reads run per request; neither is cached,
 and neither has a configuration leaf or a second store.
 
+### Console model-information facts form
+
+`/admin/models/{id}` offers the operator facts form only to an administrator and
+only for a model the catalog knows. When the catalog knows a model that has no
+canonical row, a bounded `catalog_model_exists` check reaches the same form, and
+the draft comes only from `show_model_info_override_facts`, one row read of the
+stored override columns (`family`, `display_name`, `notes`) that never
+synthesizes catalog values. The copy states that only the display name is
+published on the model's public page while the model is in the published
+offering and that a routing-policy metadata overlay takes precedence over a
+stored or configured name; that family, license, and operator note are console
+and CLI metadata rather than public fact-sheet keys; that a blank field leaves
+its existing value unchanged; that benchmark visibility hides every benchmark
+source for the model while its rows stay stored and republishable; and that
+publication grants no access and an unheld fact reads as unknown rather than
+zero. The existing audited POST (`/admin/models/facts`) keeps its CSRF-first
+and administrator fence, refuses an unknown model without writing, and records
+`model_info_facts_set` or `model_info_benchmarks_visibility_set`. A public or
+read-only dashboard renders no operator form.
+
 ### Public page reads, revalidation, and cache exclusion
 
 Visitor-independent public pages compose their stored reads into bounded gate
@@ -231,11 +251,15 @@ acquisitions instead of one acquisition per stored piece. `site_content` reads t
 site state, the fixed page set, and the operator's markdown page summaries inside one
 `Database` acquisition, and each owner keeps its own statement and its own fallback.
 `published_models` reads the operator's declaration, the durable catalog rows, the active
-tariff's rates, and, for a page that renders them, its bounded benchmark rows inside one
-acquisition; catalog `capabilities` and `source_metadata` JSON is parsed only for the
-catalog rows the rendered page reads — every published row for the directory, one row for
-a model page, the resolved pair for a comparison, and none for the sitemap — never for the
-whole catalog or the whole published set. A page combining the
+tariff's rates, the bounded stored operator display names, and, for a page that renders
+them, its bounded benchmark rows inside one acquisition; catalog `capabilities` and
+`source_metadata` JSON is parsed only for the catalog rows the rendered page reads — every
+published row for the directory, one row for a model page, the resolved pair for a
+comparison, and none for the sitemap — never for the whole catalog or the whole published
+set. The stored display-name lookup is one parameterized query keyed by the offering's
+published model ids inside that same acquisition, so it is never per-model; a failed read
+falls back to the configured override, the catalog name, or the identifier, and a
+directory or sitemap request still reads no benchmark rows. A page combining the
 shell and the published set — the directory, a model page, and the comparison page — takes
 at most two acquisitions: one for `site_content` and one for `published_models`, with the
 model or comparison page's benchmark rows read inside the published-set acquisition. The
@@ -279,14 +303,29 @@ Public presentation rules:
 - **Block links.** The model breadcrumb links, the directory row model links,
   and the registration sign-in prompt reach 44px; prose links stay inline,
   and only the standalone prompt carries `.site-block-link`.
-- **Display names.** `published_model_label` returns a display name only for
-  an identifier in the current published offering and otherwise returns the
-  identifier. The directory, model page, comparison page's fact row,
-  statistics leaderboard, statistics daily-chart aligned table headers, legend
-  names, tooltip lines, and bucket aria-label descriptions, and pricing rates
-  read the same published display name, and the published set never changes.
-  The chart and comparison selector keep raw identifiers for series matching,
-  segment classes, ordering, and selection keys.
+- **Display names.** `public_model_facts::resolve_display_name` is the one
+  precedence for a published model's label: the routing-policy metadata
+  overlay, then the stored `model_info_overrides.display_name`, then the
+  configured `[model_info.overrides].display_name`, then the catalog name;
+  blank or whitespace values count as absent, the three operator tiers carry
+  `OperatorDeclaration`, and the catalog tier carries `UpstreamCatalog`. A
+  name is reflected only for an identifier in the current published offering:
+  an unpublished identifier keeps its identifier and renders no page. The
+  directory, model page title and crumbs, comparison selector options,
+  headers, fact row, and benchmark names, statistics leaderboard and
+  chart-aligned table headers, legend names, tooltip lines and bucket
+  aria-label descriptions, and pricing rates all read that resolved display
+  name, and the published set never changes. The chart and comparison
+  selector keep the raw percent-encoded identifiers as values for series
+  matching, segment classes, ordering, and selection keys, and the comparison
+  validator folds the resolved option label, model label, and benchmark model
+  name so a rename invalidates the cached page.
+- **Fact provenance.** A fact that carries a non-empty `Fact.source` renders
+  that source visibly in the fact sheet's Meaning cell, escaped once through
+  `html_escape` in the existing quiet `.site-note` typography; a fact with no
+  source adds no markup, and no fact key, class, definition, column, palette
+  colour, script, or asset is added. The model validator folds the rendered
+  `fact.source`, and the comparison fact rows render no source.
 - **Scrollable rows.** `.site-nav` scrolls horizontally and uses a thin
   scrollbar gutter, so the public and member navigation rows stay compact on
   classic-scrollbar hosts while every destination remains a 44px target.
@@ -409,6 +448,18 @@ confirmation field. The client-configuration page carries an index of eleven
 links above eleven native `<details>` blocks; all eleven targets, snippets,
 the `EGGPOOL_API_KEY` name, the declared origin, and the standalone links
 remain, and toggling needs no script.
+
+The member models page (`/my-account/models`) renders one shared model-list
+entry per authorized model from the bounded published-member projection: an
+authorized model that is published while the public surface is mounted shows
+its resolved public display name, its identifier when distinct, and a
+percent-encoded link to `/site/models/{id}`; a non-published authorized model
+stays identifier-only with no link and no public facts, and a projection read
+failure falls back to identifiers only. The admin console branch renders the
+same entries, keeps identifiers visible, and emits no link on a closed
+instance. The projection reuses the existing offering/catalog read in one gate
+acquisition with fixed queries, no per-model query, and no benchmark read;
+`member_surface::models_body` stays server-rendered and script-free.
 
 The retired surface is guarded: the stylesheet selectors and the script
 exports that no renderer produces are listed in `rust/src/server/dashboard/tests.rs`
