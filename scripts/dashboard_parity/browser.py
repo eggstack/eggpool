@@ -44,6 +44,9 @@ ORACLE_CANDIDATE_CORRECTIONS = {
         "fade cue while the theme picker stays outside the scroller",
         "give an empty table body one textual row so a header-only body never "
         "reads as a rendering fault",
+        "give each console heatmap a visible low-to-high level legend using "
+        "the same theme heatmap colours as its cells and keep month labels "
+        "inside the SVG width",
     ),
     "static/dashboard.js": (
         "submit the timeseries filter form natively so the server renders the "
@@ -53,6 +56,10 @@ ORACLE_CANDIDATE_CORRECTIONS = {
         "a second time",
         "retire the update command copy handler and the script exports that no "
         "caller uses, and name the charts the script creates",
+        "read the console theme's own colour tokens for Chart.js text, grid, "
+        "tooltip borders and series contrast, format values by metric, leave "
+        "missing latency and TTFT buckets as gaps, and reflect submitted "
+        "account and model timeseries filters on the controls and canvas",
     ),
 }
 

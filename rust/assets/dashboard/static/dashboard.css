@@ -1017,6 +1017,28 @@ table.data.compact td {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
+.heatmap-legend {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  margin: 0.6rem 0 0;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+
+.heatmap-legend-label {
+  margin: 0 3px;
+}
+
+.heatmap-legend-swatch {
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  border: 1px solid var(--card-border);
+  border-radius: 2px;
+  box-sizing: border-box;
+}
+
 .theme-selector {
   display: inline-flex;
   align-items: center;

@@ -47,7 +47,7 @@
       "path": "dashboard/manifest.json",
       "category": "dashboard-assets",
       "source": "rust/assets/dashboard/manifest.json",
-      "sha256": "7610668905f814c92f961e20f8744ef3e80f41b024ff21154ded381b7140cfe2",
+      "sha256": "899bfe079d624e9c91a33ce5e4462632276b4d1dc034aa7c13fe5ee61193ca1d",
       "identity": "exact"
     },
     {

@@ -87,6 +87,162 @@
     return "$" + (Number(microdollars) / 1_000_000).toFixed(2);
   };
 
+  function readThemeColor(name, fallback) {
+    try {
+      const value = window
+        .getComputedStyle(document.documentElement)
+        .getPropertyValue(name)
+        .trim();
+      return value || fallback;
+    } catch (_err) {
+      return fallback;
+    }
+  }
+
+  function parseCssColor(value) {
+    if (typeof value !== "string") return null;
+    const trimmed = value.trim().toLowerCase();
+    let match = /^#([0-9a-f]{3}|[0-9a-f]{6})$/.exec(trimmed);
+    if (match) {
+      const hex = match[1];
+      if (hex.length === 3) {
+        return {
+          r: parseInt(hex[0] + hex[0], 16),
+          g: parseInt(hex[1] + hex[1], 16),
+          b: parseInt(hex[2] + hex[2], 16),
+        };
+      }
+      return {
+        r: parseInt(hex.slice(0, 2), 16),
+        g: parseInt(hex.slice(2, 4), 16),
+        b: parseInt(hex.slice(4, 6), 16),
+      };
+    }
+    match = /^rgba?\(\s*([0-9.]+)[,\s]+([0-9.]+)[,\s]+([0-9.]+)/.exec(
+      trimmed
+    );
+    if (match) {
+      return {
+        r: Number(match[1]),
+        g: Number(match[2]),
+        b: Number(match[3]),
+      };
+    }
+    return null;
+  }
+
+  function relativeLuminance(color) {
+    const channel = function (value) {
+      const scaled = Math.max(0, Math.min(255, value)) / 255;
+      return scaled <= 0.03928
+        ? scaled / 12.92
+        : Math.pow((scaled + 0.055) / 1.055, 2.4);
+    };
+    return (
+      0.2126 * channel(color.r) +
+      0.7152 * channel(color.g) +
+      0.0722 * channel(color.b)
+    );
+  }
+
+  function colorContrast(foreground, background) {
+    const first = relativeLuminance(foreground);
+    const second = relativeLuminance(background);
+    const lighter = Math.max(first, second);
+    const darker = Math.min(first, second);
+    return (lighter + 0.05) / (darker + 0.05);
+  }
+
+  function formatRgb(color) {
+    return (
+      "rgb(" +
+      Math.round(color.r) +
+      ", " +
+      Math.round(color.g) +
+      ", " +
+      Math.round(color.b) +
+      ")"
+    );
+  }
+
+  // Pick the minimum amount of black or white to blend into a series colour
+  // so it stays distinguishable against the current theme's card surface.
+  function ensureChartContrast(color, backgroundValue, minimum) {
+    const foreground = parseCssColor(color);
+    const background = parseCssColor(backgroundValue);
+    if (!foreground || !background) return color;
+    if (colorContrast(foreground, background) >= minimum) return color;
+    const target =
+      relativeLuminance(background) < 0.5
+        ? { r: 255, g: 255, b: 255 }
+        : { r: 0, g: 0, b: 0 };
+    let low = 0;
+    let high = 1;
+    let best = foreground;
+    for (let step = 0; step < 16; step++) {
+      const amount = (low + high) / 2;
+      const candidate = {
+        r: foreground.r + (target.r - foreground.r) * amount,
+        g: foreground.g + (target.g - foreground.g) * amount,
+        b: foreground.b + (target.b - foreground.b) * amount,
+      };
+      if (colorContrast(candidate, background) >= minimum) {
+        best = candidate;
+        high = amount;
+      } else {
+        low = amount;
+      }
+    }
+    return formatRgb(best);
+  }
+
+  function chartTheme() {
+    const text = readThemeColor("--page-text", "#333333");
+    const muted = readThemeColor("--text-muted", "#666666");
+    const card = readThemeColor("--card-bg", "#ffffff");
+    const grid = readThemeColor(
+      "--table-border",
+      readThemeColor(
+        "--card-border",
+        readThemeColor("--page-border", "rgba(128, 128, 128, 0.25)")
+      )
+    );
+    return { text: text, muted: muted, card: card, grid: grid };
+  }
+
+  function applyChartTheme() {
+    const theme = chartTheme();
+    if (
+      typeof window.Chart !== "undefined" &&
+      window.Chart &&
+      window.Chart.defaults
+    ) {
+      const defaults = window.Chart.defaults;
+      defaults.color = theme.text;
+      defaults.borderColor = theme.grid;
+      if (defaults.plugins && defaults.plugins.legend) {
+        if (!defaults.plugins.legend.labels) {
+          defaults.plugins.legend.labels = {};
+        }
+        defaults.plugins.legend.labels.color = theme.text;
+      }
+      if (defaults.plugins && defaults.plugins.tooltip) {
+        defaults.plugins.tooltip.backgroundColor = theme.card;
+        defaults.plugins.tooltip.titleColor = theme.text;
+        defaults.plugins.tooltip.bodyColor = theme.text;
+        defaults.plugins.tooltip.borderColor = theme.grid;
+        defaults.plugins.tooltip.borderWidth = 1;
+      }
+      if (defaults.scale) {
+        if (defaults.scale.grid) defaults.scale.grid.color = theme.grid;
+        if (defaults.scale.border) defaults.scale.border.color = theme.grid;
+        if (defaults.scale.ticks) defaults.scale.ticks.color = theme.muted;
+        if (defaults.scale.title) defaults.scale.title.color = theme.muted;
+      }
+    }
+    return theme;
+  }
+
   const GROUPED_TIMESERIES_PALETTE = [
     "rgb(75, 192, 192)",
     "rgb(255, 99, 132)",
@@ -102,9 +258,46 @@
     "rgb(255, 215, 0)",
   ];
 
+  function chartSeriesColors(cardBackground) {
+    return GROUPED_TIMESERIES_PALETTE.map(function (color) {
+      return ensureChartContrast(color, cardBackground, 3.0);
+    });
+  }
+
+  function themedScale(theme, options) {
+    const scale = Object.assign({}, options || {});
+    scale.ticks = Object.assign({ color: theme.muted }, scale.ticks || {});
+    scale.grid = Object.assign({ color: theme.grid }, scale.grid || {});
+    scale.title = Object.assign({ color: theme.muted }, scale.title || {});
+    scale.border = Object.assign({ color: theme.grid }, scale.border || {});
+    return scale;
+  }
+
+  function formatByteCount(bytes) {
+    const numeric = Number(bytes);
+    if (!Number.isFinite(numeric)) return "—";
+    if (Math.abs(numeric) < 1000) return numeric.toFixed(0) + " B";
+    const units = ["KB", "MB", "GB", "TB"];
+    let scaled = numeric;
+    let unit = "B";
+    for (let index = 0; index < units.length; index++) {
+      scaled /= 1000;
+      unit = units[index];
+      if (Math.abs(scaled) < 1000) break;
+    }
+    return scaled.toFixed(1) + " " + unit;
+  }
+
+  function nullableMetricValue(value) {
+    if (value === null || value === undefined || value === "") return null;
+    const numeric = Number(value);
+    return Number.isFinite(numeric) ? numeric : null;
+  }
+
   function metricValue(point, metric) {
+    const gapWhenMissing = metric === "latency" || metric === "ttft";
     if (!point) {
-      return 0;
+      return gapWhenMissing ? null : 0;
     }
     switch (metric) {
       case "tokens":
@@ -118,13 +311,52 @@
           Number(point.bytes_received || 0) + Number(point.bytes_emitted || 0)
         );
       case "latency":
-        return Number(point.avg_latency_ms || 0);
+        return nullableMetricValue(point.avg_latency_ms);
       case "ttft":
-        return Number(point.avg_ttft_ms || 0);
+        return nullableMetricValue(point.avg_ttft_ms);
       case "requests":
       default:
         return Number(point.request_count || 0);
     }
+  }
+
+  function formatMetricTooltip(metric, label, value) {
+    const numeric =
+      value === null || value === undefined ? NaN : Number(value);
+    if (!Number.isFinite(numeric)) return label + ": —";
+    switch (metric) {
+      case "cost":
+        return label + ": $" + numeric.toFixed(6);
+      case "tokens":
+        return label + ": " + namespace.formatTokens(numeric);
+      case "bytes":
+        return label + ": " + formatByteCount(numeric);
+      case "latency":
+      case "ttft":
+        return label + ": " + namespace.formatDurationMs(numeric);
+      case "errors":
+      case "requests":
+      default:
+        return label + ": " + namespace.formatCount(numeric);
+    }
+  }
+
+  function formatTickValue(metric, value) {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric)) return "";
+    if (metric === "cost") {
+      const abs = Math.abs(numeric);
+      if (abs === 0) return "$0";
+      if (abs < 0.01) return "$" + numeric.toFixed(4);
+      if (abs < 1) return "$" + numeric.toFixed(3);
+      return "$" + numeric.toFixed(2);
+    }
+    if (metric === "latency" || metric === "ttft") {
+      return namespace.formatDurationMs(numeric);
+    }
+    if (metric === "tokens") return namespace.formatTokens(numeric);
+    if (metric === "bytes") return formatByteCount(numeric);
+    return namespace.formatCount(numeric);
   }
 
   function destroyChartOn(canvas) {
@@ -237,6 +469,8 @@
         pointIndex.set(key, pt);
       }
 
+      const theme = applyChartTheme();
+      const palette = chartSeriesColors(theme.card);
       const nonStackedMetric = metric === "latency" || metric === "ttft";
       const datasets = series.map((s, idx) => {
         const key = String(s.key || "");
@@ -244,10 +478,7 @@
           const pt = pointIndex.get(key + "::" + String(b || ""));
           return metricValue(pt, metric);
         });
-        const color =
-          GROUPED_TIMESERIES_PALETTE[
-            idx % GROUPED_TIMESERIES_PALETTE.length
-          ];
+        const color = palette[idx % palette.length];
         const dataset = {
           label: String(s.label || key || "series"),
           data: data,
@@ -295,8 +526,16 @@
           maintainAspectRatio: false,
           interaction: { mode: "index", intersect: false },
           plugins: {
-            legend: { position: "bottom" },
+            legend: {
+              position: "bottom",
+              labels: { color: theme.text },
+            },
             tooltip: {
+              backgroundColor: theme.card,
+              titleColor: theme.text,
+              bodyColor: theme.text,
+              borderColor: theme.grid,
+              borderWidth: 1,
               callbacks: {
                 title: function (items) {
                   if (!items || !items.length) return "";
@@ -305,17 +544,8 @@
                 },
                 label: function (item) {
                   const label = item.dataset.label || "";
-                  const value = item.parsed && item.parsed.y;
-                  if (metric === "cost") {
-                    return (
-                      label +
-                      ": $" +
-                      (Number(value) || 0).toFixed(6)
-                    );
-                  }
-                  return (
-                    label + ": " + namespace.formatCount(Number(value) || 0)
-                  );
+                  const value = item.parsed ? item.parsed.y : null;
+                  return formatMetricTooltip(metric, label, value);
                 },
                 afterBody: function (items) {
                   if (!items || !items.length) return [];
@@ -336,9 +566,9 @@
                         total.cost_microdollars || 0
                       ),
                     "  Avg latency: " +
-                      namespace.formatDurationMs(total.avg_latency_ms || 0),
+                      namespace.formatDurationMs(total.avg_latency_ms),
                     "  Avg TTFT: " +
-                      namespace.formatDurationMs(total.avg_ttft_ms || 0),
+                      namespace.formatDurationMs(total.avg_ttft_ms),
                   ];
                   return lines;
                 },
@@ -346,15 +576,20 @@
             },
           },
           scales: {
-            x: {
+            x: themedScale(theme, {
               stacked: !nonStackedMetric,
               title: { display: true, text: "Time" },
-            },
-            y: {
+            }),
+            y: themedScale(theme, {
               stacked: !nonStackedMetric,
               beginAtZero: true,
               title: { display: true, text: yTitle },
-            },
+              ticks: {
+                callback: function (value) {
+                  return formatTickValue(metric, value);
+                },
+              },
+            }),
           },
         },
       });
@@ -390,6 +625,8 @@
       const errors = list.map(function (d) {
         return Number(d.error_count || 0);
       });
+      const theme = applyChartTheme();
+      const palette = chartSeriesColors(theme.card);
       destroyChartOn(canvas);
       canvas.__eggpoolChart = new window.Chart(canvas, {
         type: "line",
@@ -399,13 +636,15 @@
             {
               label: "Requests",
               data: requests,
-              borderColor: "rgb(75, 192, 192)",
+              borderColor: palette[0],
+              backgroundColor: palette[0],
               tension: 0.1,
             },
             {
               label: "Errors",
               data: errors,
-              borderColor: "rgb(255, 99, 132)",
+              borderColor: palette[1],
+              backgroundColor: palette[1],
               tension: 0.1,
             },
           ],
@@ -413,12 +652,36 @@
         options: {
           responsive: true,
           maintainAspectRatio: false,
+          interaction: { mode: "index", intersect: false },
+          plugins: {
+            legend: { labels: { color: theme.text } },
+            tooltip: {
+              backgroundColor: theme.card,
+              titleColor: theme.text,
+              bodyColor: theme.text,
+              borderColor: theme.grid,
+              borderWidth: 1,
+              callbacks: {
+                label: function (item) {
+                  const label = item.dataset.label || "";
+                  const value = item.parsed ? item.parsed.y : null;
+                  return formatMetricTooltip("requests", label, value);
+                },
+              },
+            },
+          },
           scales: {
-            x: { title: { display: true, text: "Time" } },
-            y: {
+            x: themedScale(theme, { title: { display: true, text: "Time" } }),
+            y: themedScale(theme, {
               title: { display: true, text: "Count" },
               beginAtZero: true,
-            },
+              ticks: {
+                precision: 0,
+                callback: function (value) {
+                  return namespace.formatCount(value);
+                },
+              },
+            }),
           },
         },
       });
@@ -543,16 +806,85 @@
       const chartType = String(payload.type || "bar");
       const labels = Array.isArray(payload.labels) ? payload.labels : [];
       const datasets = Array.isArray(payload.datasets) ? payload.datasets : [];
-      const options =
+      const rawOptions =
         payload.options && typeof payload.options === "object"
           ? payload.options
           : {};
+      const options = Object.assign({}, rawOptions);
       if (options.animation === undefined) options.animation = false;
       if (options.normalized === undefined) options.normalized = true;
+      const theme = applyChartTheme();
+      const preparedDatasets = datasets.map(function (dataset) {
+        const prepared = Object.assign({}, dataset);
+        const adjustColor = function (value) {
+          return typeof value === "string"
+            ? ensureChartContrast(value, theme.card, 2.5)
+            : value;
+        };
+        if (prepared.backgroundColor !== undefined) {
+          prepared.backgroundColor = Array.isArray(prepared.backgroundColor)
+            ? prepared.backgroundColor.map(adjustColor)
+            : adjustColor(prepared.backgroundColor);
+        }
+        if (prepared.borderColor !== undefined) {
+          prepared.borderColor = Array.isArray(prepared.borderColor)
+            ? prepared.borderColor.map(adjustColor)
+            : adjustColor(prepared.borderColor);
+        }
+        return prepared;
+      });
+      const rawPlugins =
+        options.plugins && typeof options.plugins === "object"
+          ? options.plugins
+          : {};
+      const plugins = Object.assign({}, rawPlugins);
+      const legend =
+        plugins.legend && typeof plugins.legend === "object"
+          ? Object.assign({}, plugins.legend)
+          : {};
+      legend.labels = Object.assign(
+        { color: theme.text },
+        legend.labels && typeof legend.labels === "object"
+          ? legend.labels
+          : {}
+      );
+      plugins.legend = legend;
+      const tooltip =
+        plugins.tooltip && typeof plugins.tooltip === "object"
+          ? Object.assign({}, plugins.tooltip)
+          : {};
+      tooltip.backgroundColor = tooltip.backgroundColor || theme.card;
+      tooltip.titleColor = tooltip.titleColor || theme.text;
+      tooltip.bodyColor = tooltip.bodyColor || theme.text;
+      tooltip.borderColor = tooltip.borderColor || theme.grid;
+      if (tooltip.borderWidth === undefined) tooltip.borderWidth = 1;
+      tooltip.callbacks = Object.assign(
+        {
+          label: function (item) {
+            const label = item.dataset.label || "";
+            const value = item.parsed ? item.parsed.y : null;
+            return formatMetricTooltip("requests", label, value);
+          },
+        },
+        tooltip.callbacks && typeof tooltip.callbacks === "object"
+          ? tooltip.callbacks
+          : {}
+      );
+      plugins.tooltip = tooltip;
+      options.plugins = plugins;
+      const rawScales =
+        options.scales && typeof options.scales === "object"
+          ? options.scales
+          : {};
+      const scales = {};
+      Object.keys(rawScales).forEach(function (key) {
+        scales[key] = themedScale(theme, rawScales[key]);
+      });
+      options.scales = scales;
       destroyChartOn(canvas);
       canvas.__eggpoolChart = new window.Chart(canvas, {
         type: chartType,
-        data: { labels: labels, datasets: datasets },
+        data: { labels: labels, datasets: preparedDatasets },
         options: options,
       });
     }
@@ -660,13 +992,27 @@
       var labels = list.map(function (d) { return d.bucket; });
       var requests = list.map(function (d) { return Number(d.request_count || 0); });
       var errors = list.map(function (d) { return Number(d.error_count || 0); });
+      var theme = applyChartTheme();
+      var palette = chartSeriesColors(theme.card);
       canvas.__eggpoolChart = new window.Chart(canvas, {
         type: "line",
         data: {
           labels: labels,
           datasets: [
-            { label: "Requests", data: requests, borderColor: "rgb(75, 192, 192)", tension: 0.1 },
-            { label: "Errors", data: errors, borderColor: "rgb(255, 99, 132)", tension: 0.1 },
+            {
+              label: "Requests",
+              data: requests,
+              borderColor: palette[0],
+              backgroundColor: palette[0],
+              tension: 0.1,
+            },
+            {
+              label: "Errors",
+              data: errors,
+              borderColor: palette[1],
+              backgroundColor: palette[1],
+              tension: 0.1,
+            },
           ],
         },
         options: {
@@ -674,9 +1020,36 @@
           maintainAspectRatio: false,
           animation: false,
           normalized: true,
+          interaction: { mode: "index", intersect: false },
+          plugins: {
+            legend: { labels: { color: theme.text } },
+            tooltip: {
+              backgroundColor: theme.card,
+              titleColor: theme.text,
+              bodyColor: theme.text,
+              borderColor: theme.grid,
+              borderWidth: 1,
+              callbacks: {
+                label: function (item) {
+                  var label = item.dataset.label || "";
+                  var value = item.parsed ? item.parsed.y : null;
+                  return formatMetricTooltip("requests", label, value);
+                },
+              },
+            },
+          },
           scales: {
-            x: { title: { display: true, text: "Time" } },
-            y: { title: { display: true, text: "Count" }, beginAtZero: true },
+            x: themedScale(theme, { title: { display: true, text: "Time" } }),
+            y: themedScale(theme, {
+              title: { display: true, text: "Count" },
+              beginAtZero: true,
+              ticks: {
+                precision: 0,
+                callback: function (value) {
+                  return namespace.formatCount(value);
+                },
+              },
+            }),
           },
         },
       });

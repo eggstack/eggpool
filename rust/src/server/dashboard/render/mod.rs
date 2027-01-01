@@ -98,12 +98,23 @@ pub(in crate::server::dashboard) fn render_dashboard_page_body(
             theme,
             model_filters.event_type.as_deref().unwrap_or_default(),
         )),
-        "timeseries" => body.push_str(&render_timeseries_page(
-            data,
-            period,
-            theme,
-            timeseries_projection.unwrap_or(&Value::Null),
-        )),
+        "timeseries" => {
+            let timeseries_filters = model_filters.timeseries.as_ref();
+            let active_account = timeseries_filters
+                .and_then(|filters| filters.account.as_deref())
+                .filter(|value| !value.is_empty());
+            let active_model = timeseries_filters
+                .and_then(|filters| filters.model.as_deref())
+                .filter(|value| !value.is_empty());
+            body.push_str(&render_timeseries_page(
+                data,
+                period,
+                theme,
+                timeseries_projection.unwrap_or(&Value::Null),
+                active_account,
+                active_model,
+            ));
+        }
         "bandwidth" => body.push_str(&render_bandwidth_page(
             data,
             period,

@@ -2973,6 +2973,8 @@ fn decimal_microdollars(microdollars: i64) -> String {
 /// drawing scales with the page without a script and without a bitmap.
 const CHART_WIDTH: f64 = 960.0;
 const CHART_HEIGHT: f64 = 300.0;
+/// The narrowest left margin the stacked chart uses; a wider axis label grows
+/// the margin from here.
 const CHART_LEFT: f64 = 58.0;
 const CHART_RIGHT: f64 = 16.0;
 const CHART_TOP: f64 = 44.0;
@@ -3053,14 +3055,15 @@ impl TrafficMetric {
     }
 }
 
-/// The width of a chart tooltip, in drawing units.
-const TOOLTIP_WIDTH: f64 = 208.0;
+/// The narrowest and widest chart tooltip, in drawing units.
+const TOOLTIP_MIN_WIDTH: f64 = 168.0;
+const TOOLTIP_MAX_WIDTH: f64 = 320.0;
 
 /// The height of one tooltip line, in drawing units.
 const TOOLTIP_LINE: f64 = 15.0;
 
 /// The longest model name a tooltip shows.
-const TOOLTIP_NAME_MAX: usize = 20;
+const TOOLTIP_NAME_MAX: usize = 28;
 
 fn public_model_message(
     site: &SiteContent,
@@ -3344,7 +3347,7 @@ fn render_model_daily_traffic(
         r#"<section class="site-card site-model-traffic">{}{}{}</section>"#,
         section_head(
             "Traffic by day",
-            "This model's own daily tokens across the published thirty-day window.",
+            "This model's own daily tokens across the published thirty-day window. Days with no published traffic are omitted.",
         ),
         build_model_day_chart(&days, model_id),
         render_model_day_table(&days),
@@ -3409,7 +3412,9 @@ fn model_days(series: &[crate::public_stats::PublicMonthDay], model_id: &str) ->
 /// band, which is the reference's composition.
 const MODEL_CHART_WIDTH: f64 = 960.0;
 const MODEL_CHART_HEIGHT: f64 = 330.0;
-const MODEL_CHART_LEFT: f64 = 96.0;
+/// The narrowest left margin the model chart uses; a wider axis label grows
+/// the margin from here.
+const MODEL_CHART_LEFT: f64 = 56.0;
 const MODEL_CHART_RIGHT: f64 = 18.0;
 const MODEL_CHART_TOP: f64 = 20.0;
 const MODEL_CHART_AREA_BOTTOM: f64 = 188.0;
@@ -3424,7 +3429,17 @@ fn build_model_day_chart(days: &[ModelDay], model_id: &str) -> String {
     if busiest <= 0 {
         return String::new();
     }
-    let plot_width = MODEL_CHART_WIDTH - MODEL_CHART_LEFT - MODEL_CHART_RIGHT;
+    let (top, divisions) = chart_scale(busiest);
+    let axis_labels: Vec<String> = (0..=divisions)
+        .map(|division| group_digits(top * division / divisions))
+        .collect();
+    let longest_label = axis_labels
+        .iter()
+        .map(|label| label.chars().count())
+        .max()
+        .unwrap_or(0) as f64;
+    let left = (longest_label * 7.5 + 18.0).max(MODEL_CHART_LEFT);
+    let plot_width = MODEL_CHART_WIDTH - left - MODEL_CHART_RIGHT;
     let band = plot_width / days.len() as f64;
     let bar_width = (band * 0.5).max(1.5);
     let area_height = MODEL_CHART_AREA_BOTTOM - MODEL_CHART_TOP;
@@ -3433,8 +3448,8 @@ fn build_model_day_chart(days: &[ModelDay], model_id: &str) -> String {
 
     let mut points: Vec<(f64, f64)> = Vec::new();
     for (index, day) in days.iter().enumerate() {
-        let x = MODEL_CHART_LEFT + band * index as f64 + band / 2.0;
-        let y = MODEL_CHART_AREA_BOTTOM - (day.tokens() as f64 / busiest as f64) * area_height;
+        let x = left + band * index as f64 + band / 2.0;
+        let y = MODEL_CHART_AREA_BOTTOM - (day.tokens() as f64 / top as f64) * area_height;
         points.push((x, y));
     }
 
@@ -3457,20 +3472,21 @@ fn build_model_day_chart(days: &[ModelDay], model_id: &str) -> String {
         html_escape(&label),
     ));
 
-    // The scale: the busiest day, and the day half of it.
+    // The scale: the same round ceiling the stacked chart uses, labelled
+    // with grouped digits so a large token total stays readable.
     svg.push_str(r#"<g class="site-chart-grid" aria-hidden="true">"#);
-    for fraction in [1.0f64, 0.5] {
-        let value = (busiest as f64 * fraction) as i64;
-        let y = MODEL_CHART_AREA_BOTTOM - fraction * area_height;
+    for division in 0..=divisions {
+        let value = top * division / divisions;
+        let y = MODEL_CHART_AREA_BOTTOM - (value as f64 / top as f64) * area_height;
         svg.push_str(&format!(
             r#"<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}"></line><text x="{:.1}" y="{:.1}" text-anchor="end">{}</text>"#,
-            MODEL_CHART_LEFT,
+            left,
             y,
             MODEL_CHART_WIDTH - MODEL_CHART_RIGHT,
             y,
-            MODEL_CHART_LEFT - 8.0,
+            left - 8.0,
             y + 4.0,
-            group_digits(value)
+            axis_labels[division as usize]
         ));
     }
     svg.push_str("</g>");
@@ -3479,7 +3495,7 @@ fn build_model_day_chart(days: &[ModelDay], model_id: &str) -> String {
     svg.push_str(r#"<g class="site-chart-axis" aria-hidden="true">"#);
     svg.push_str(&format!(
         r#"<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}"></line>"#,
-        MODEL_CHART_LEFT,
+        left,
         MODEL_CHART_BAR_BOTTOM,
         MODEL_CHART_WIDTH - MODEL_CHART_RIGHT,
         MODEL_CHART_BAR_BOTTOM
@@ -3487,7 +3503,7 @@ fn build_model_day_chart(days: &[ModelDay], model_id: &str) -> String {
     for index in labelled_indices(days.len(), 8) {
         svg.push_str(&format!(
             r#"<text x="{:.1}" y="{:.1}">{}</text>"#,
-            MODEL_CHART_LEFT + band * index as f64 + band / 2.0,
+            left + band * index as f64 + band / 2.0,
             MODEL_CHART_LABEL_Y,
             html_escape(day_label(&days[index].day))
         ));
@@ -3496,13 +3512,13 @@ fn build_model_day_chart(days: &[ModelDay], model_id: &str) -> String {
 
     // The raw daily values, repeated beneath the smoothed area.
     for (index, day) in days.iter().enumerate() {
-        let height = (day.tokens() as f64 / busiest as f64) * bar_height;
+        let height = (day.tokens() as f64 / top as f64) * bar_height;
         if height <= 0.0 {
             continue;
         }
         svg.push_str(&format!(
             r#"<rect class="site-chart-bar" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}"></rect>"#,
-            MODEL_CHART_LEFT + band * index as f64 + (band - bar_width) / 2.0,
+            left + band * index as f64 + (band - bar_width) / 2.0,
             MODEL_CHART_BAR_BOTTOM - height,
             bar_width,
             height
@@ -3586,9 +3602,11 @@ fn render_model_day_table(days: &[ModelDay]) -> String {
 
 /// A smooth path through a series of points.
 ///
-/// The curve is a Catmull-Rom spline written as cubic Béziers, so the line
-/// reads as the reference's trend line. It is a presentation curve: it
-/// draws the published points and adds no figure of its own.
+/// The curve is a monotone cubic Hermite spline (PCHIP tangents) written as
+/// cubic Béziers, so the line reads as the reference's trend line without
+/// dipping below the baseline or overshooting a local peak. It is a
+/// presentation curve: it passes through the published points and adds no
+/// figure of its own.
 fn smooth_line(points: &[(f64, f64)]) -> String {
     if points.is_empty() {
         return String::new();
@@ -3598,23 +3616,60 @@ fn smooth_line(points: &[(f64, f64)]) -> String {
         // drawing stays a valid path and the dot marks the day.
         return format!("M{:.1},{:.1}", points[0].0, points[0].1);
     }
+    let mut slopes = Vec::with_capacity(points.len() - 1);
+    for pair in points.windows(2) {
+        let dx = pair[1].0 - pair[0].0;
+        slopes.push(if dx.abs() < f64::EPSILON {
+            0.0
+        } else {
+            (pair[1].1 - pair[0].1) / dx
+        });
+    }
+    let mut tangents = vec![0.0f64; points.len()];
+    tangents[0] = slopes[0];
+    let last = points.len() - 1;
+    tangents[last] = slopes[last - 1];
+    for index in 1..last {
+        let previous = slopes[index - 1];
+        let next = slopes[index];
+        if previous == 0.0 || next == 0.0 || previous.signum() != next.signum() {
+            tangents[index] = 0.0;
+            continue;
+        }
+        let left = points[index].0 - points[index - 1].0;
+        let right = points[index + 1].0 - points[index].0;
+        if left <= 0.0 || right <= 0.0 {
+            tangents[index] = 0.0;
+            continue;
+        }
+        let first_weight = 2.0 * right + left;
+        let second_weight = right + 2.0 * left;
+        let denominator = first_weight / previous + second_weight / next;
+        tangents[index] = if denominator.abs() < f64::EPSILON {
+            0.0
+        } else {
+            (first_weight + second_weight) / denominator
+        };
+    }
     let mut path = format!("M{:.1},{:.1}", points[0].0, points[0].1);
     for index in 1..points.len() {
         let previous = points[index - 1];
         let current = points[index];
-        let next = points.get(index + 1).copied().unwrap_or(current);
-        let after = points.get(index + 2).copied().unwrap_or(next);
-        let first_control = (
-            current.0 + (next.0 - previous.0) / 6.0,
-            current.1 + (next.1 - previous.1) / 6.0,
-        );
-        let second_control = (
-            next.0 - (after.0 - current.0) / 6.0,
-            next.1 - (after.1 - current.1) / 6.0,
-        );
+        let dx = current.0 - previous.0;
+        let first_control_x = previous.0 + dx / 3.0;
+        let second_control_x = current.0 - dx / 3.0;
+        let low = previous.1.min(current.1);
+        let high = previous.1.max(current.1);
+        let first_control_y = (previous.1 + tangents[index - 1] * dx / 3.0).clamp(low, high);
+        let second_control_y = (current.1 - tangents[index] * dx / 3.0).clamp(low, high);
         path.push_str(&format!(
             "C{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}",
-            first_control.0, first_control.1, second_control.0, second_control.1, next.0, next.1
+            first_control_x,
+            first_control_y,
+            second_control_x,
+            second_control_y,
+            current.0,
+            current.1
         ));
     }
     path
@@ -5001,8 +5056,17 @@ fn build_stats_chart(
         return None;
     }
     let (top, divisions) = chart_scale(busiest);
+    let axis_labels: Vec<String> = (0..=divisions)
+        .map(|division| group_digits(top * division / divisions))
+        .collect();
+    let longest_label = axis_labels
+        .iter()
+        .map(|label| label.chars().count())
+        .max()
+        .unwrap_or(0) as f64;
+    let left = (longest_label * 7.5 + 16.0).max(CHART_LEFT);
 
-    let plot_width = CHART_WIDTH - CHART_LEFT - CHART_RIGHT;
+    let plot_width = CHART_WIDTH - left - CHART_RIGHT;
     let plot_height = CHART_HEIGHT - CHART_TOP - CHART_BOTTOM;
     let baseline = CHART_TOP + plot_height;
     let band = plot_width / buckets.len() as f64;
@@ -5021,19 +5085,19 @@ fn build_stats_chart(
         let y = baseline - (value as f64 / top as f64) * plot_height;
         svg.push_str(&format!(
             r#"<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}"></line><text x="{:.1}" y="{:.1}" text-anchor="end">{}</text>"#,
-            CHART_LEFT,
+            left,
             y,
             CHART_WIDTH - CHART_RIGHT,
             y,
-            CHART_LEFT - 8.0,
+            left - 8.0,
             y + 4.0,
-            value
+            axis_labels[division as usize]
         ));
     }
     svg.push_str(r#"</g><g class="site-chart-axis" aria-hidden="true">"#);
     svg.push_str(&format!(
         r#"<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}"></line>"#,
-        CHART_LEFT,
+        left,
         baseline,
         CHART_WIDTH - CHART_RIGHT,
         baseline
@@ -5045,33 +5109,38 @@ fn build_stats_chart(
     for index in labelled_indices(buckets.len(), 8) {
         svg.push_str(&format!(
             r#"<text x="{:.1}" y="{:.1}">{}</text>"#,
-            CHART_LEFT + band * index as f64 + band / 2.0,
+            left + band * index as f64 + band / 2.0,
             26.0,
             html_escape(label(buckets[index]))
         ));
     }
     svg.push_str("</g>");
     for (index, bucket) in buckets.iter().enumerate() {
-        let x = CHART_LEFT + band * index as f64 + (band - bar) / 2.0;
-        let mut drawn = 0.0f64;
-        let mut stack_top = baseline;
+        let x = left + band * index as f64 + (band - bar) / 2.0;
+        let mut drawn_value = 0i64;
         let mut breakdown: Vec<(String, String)> = Vec::new();
         for (segment, model) in named.iter().enumerate() {
             let value = bucket_model_value(series, metric, bucket, model);
             if value <= 0 {
                 continue;
             }
-            let height = ((value as f64 / top as f64) * plot_height).max(1.0);
+            // Position the segment from the exact cumulative value, not
+            // from the sum of rounded heights: a one-unit segment floors
+            // to a visible pixel without pushing every segment above it
+            // out of place.
+            let bottom = baseline - (drawn_value as f64 / top as f64) * plot_height;
+            let next_value = drawn_value.saturating_add(value);
+            let top_y = baseline - (next_value as f64 / top as f64) * plot_height;
+            let height = (bottom - top_y).max(1.0);
             svg.push_str(&format!(
                 r#"<rect class="site-chart-seg-{} site-chart-seg" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}"></rect>"#,
                 segment,
                 x,
-                baseline - drawn - height,
+                bottom - height,
                 bar,
                 height
             ));
-            drawn += height;
-            stack_top = stack_top.min(baseline - drawn);
+            drawn_value = next_value;
             breakdown.push((published_model_label(published, model), group_digits(value)));
         }
         let named_total: i64 = named
@@ -5080,21 +5149,24 @@ fn build_stats_chart(
             .sum();
         let other = bucket_total(series, metric, bucket) - named_total;
         if other > 0 {
-            let height = ((other as f64 / top as f64) * plot_height).max(1.0);
+            let bottom = baseline - (drawn_value as f64 / top as f64) * plot_height;
+            let next_value = drawn_value.saturating_add(other);
+            let top_y = baseline - (next_value as f64 / top as f64) * plot_height;
+            let height = (bottom - top_y).max(1.0);
             svg.push_str(&format!(
                 r#"<rect class="site-chart-other site-chart-seg" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}"></rect>"#,
                 x,
-                baseline - drawn - height,
+                bottom - height,
                 bar,
                 height
             ));
-            drawn += height;
-            stack_top = stack_top.min(baseline - drawn);
+            drawn_value = next_value;
             breakdown.push(("Other models".to_owned(), group_digits(other)));
         }
-        if drawn <= 0.0 {
+        if drawn_value <= 0 {
             continue;
         }
+        let stack_top = baseline - (drawn_value as f64 / top as f64) * plot_height;
         let total = bucket_total(series, metric, bucket);
         let description = bucket_description(&label(bucket), metric, total, &breakdown);
         let attributes = if interactive {
@@ -5111,7 +5183,7 @@ fn build_stats_chart(
         ));
         svg.push_str(&format!(
             r#"<rect class="site-chart-hit" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}"></rect>"#,
-            CHART_LEFT + band * index as f64,
+            left + band * index as f64,
             CHART_TOP,
             band,
             plot_height
@@ -5123,6 +5195,7 @@ fn build_stats_chart(
             &breakdown,
             x + bar / 2.0,
             stack_top,
+            left,
         ));
         svg.push_str("</g>");
     }
@@ -5143,6 +5216,7 @@ fn render_bucket_tooltip(
     breakdown: &[(String, String)],
     center: f64,
     top: f64,
+    plot_left: f64,
 ) -> String {
     let mut rows: Vec<String> = Vec::new();
     rows.push(html_escape(bucket_label));
@@ -5158,16 +5232,22 @@ fn render_bucket_tooltip(
             value
         ));
     }
+    let longest_row = rows
+        .iter()
+        .map(|row| row.chars().count())
+        .max()
+        .unwrap_or(0) as f64;
+    let width = (longest_row * 8.2 + 24.0).clamp(TOOLTIP_MIN_WIDTH, TOOLTIP_MAX_WIDTH);
     let height = 12.0 + TOOLTIP_LINE * rows.len() as f64;
-    let x =
-        (center - TOOLTIP_WIDTH / 2.0).clamp(CHART_LEFT, CHART_WIDTH - CHART_RIGHT - TOOLTIP_WIDTH);
+    let max_x = (CHART_WIDTH - CHART_RIGHT - width).max(plot_left);
+    let x = (center - width / 2.0).clamp(plot_left, max_x);
     let mut y = top - height - 8.0;
     if y < CHART_TOP {
         y = CHART_TOP + 2.0;
     }
     let mut tooltip = format!(
         r#"<g class="site-chart-tip" transform="translate({:.1},{:.1})"><rect class="site-chart-tip-bg" x="0" y="0" width="{:.1}" height="{:.1}" rx="4"></rect>"#,
-        x, y, TOOLTIP_WIDTH, height
+        x, y, width, height
     );
     for (index, row) in rows.iter().enumerate() {
         let class = match index {
@@ -5792,10 +5872,10 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{
-        PageValidator, PublishedRead, TrafficMetric, benchmark_scalar, catalog_rows_to_parse,
-        group_digits, parse_published_facts, percent_decode, plan_limit_phrase,
-        render_empty_metric_note, render_model_methodology, render_plan_cards,
-        render_stats_methodology,
+        PageValidator, PublishedRead, TrafficMetric, benchmark_scalar, build_stats_chart,
+        catalog_rows_to_parse, group_digits, parse_published_facts, percent_decode,
+        plan_limit_phrase, render_empty_metric_note, render_model_methodology, render_plan_cards,
+        render_stats_methodology, smooth_line,
     };
 
     #[test]
@@ -5918,6 +5998,68 @@ mod tests {
         assert_eq!(group_digits(1_234_567), "1,234,567");
         assert_eq!(group_digits(-1_234_567), "-1,234,567");
         assert_eq!(benchmark_scalar(79.2), "79.2");
+    }
+
+    #[test]
+    fn the_smoothed_line_never_overshoots_a_published_day() {
+        let points = [
+            (0.0, 100.0),
+            (10.0, 20.0),
+            (20.0, 90.0),
+            (30.0, 90.0),
+            (40.0, 0.0),
+        ];
+        let path = smooth_line(&points);
+        assert_eq!(path.matches('C').count(), points.len() - 1);
+        let cleaned = path.replace(['M', 'C'], " ").replace(',', " ");
+        let values: Vec<f64> = cleaned
+            .split_whitespace()
+            .map(|part| part.parse::<f64>().expect("path coordinate"))
+            .collect();
+        assert_eq!(values.len(), 2 + 6 * (points.len() - 1));
+        assert_eq!((values[0], values[1]), (0.0, 100.0));
+        for (segment, pair) in points.windows(2).enumerate() {
+            let base = 2 + segment * 6;
+            let low = pair[0].1.min(pair[1].1);
+            let high = pair[0].1.max(pair[1].1);
+            for y in [values[base + 1], values[base + 3], values[base + 5]] {
+                assert!(
+                    (low..=high).contains(&y),
+                    "segment {segment} y={y} left [{low}, {high}]"
+                );
+            }
+            assert_eq!(values[base + 5], pair[1].1);
+        }
+    }
+
+    #[test]
+    fn a_large_stats_chart_groups_labels_and_widens_the_axis_and_tooltip() {
+        let series = [crate::public_stats::PublicSeriesPoint {
+            hour: "2026-01-01 00:00:00".to_owned(),
+            model_id: "model-with-a-name-long-enough-to-overflow-the-old-tooltip".to_owned(),
+            requests: 1_234_567,
+            errors: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+        }];
+        let chart = build_stats_chart(
+            &series,
+            TrafficMetric::Requests,
+            "Requests per hour",
+            super::hour_label,
+            true,
+            None,
+        )
+        .expect("the busy series draws a chart");
+        assert!(chart.contains(">1,500,000<"), "{chart}");
+        assert!(
+            !chart.contains(r#"x1="58.0""#),
+            "the left margin grows for the wider label: {chart}"
+        );
+        assert!(
+            chart.contains(r#"class="site-chart-tip-bg" x="0" y="0" width="320.0""#),
+            "the tooltip widens for the long model name: {chart}"
+        );
     }
 
     #[test]

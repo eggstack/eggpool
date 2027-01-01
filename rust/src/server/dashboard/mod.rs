@@ -208,8 +208,8 @@ use render::{DASHBOARD_TABLE_OPEN_COMPACT, usage_truncation_notice};
 #[cfg(test)]
 use render::{
     format_runtime_age, host_platform_label, load_average_summary, render_bandwidth_heatmap,
-    render_bandwidth_page, render_models_page, render_timeseries_page, render_token_heatmap,
-    render_traces_page,
+    render_bandwidth_page, render_models_page, render_reliability_page, render_timeseries_page,
+    render_token_heatmap, render_traces_page,
 };
 pub(in crate::server) use response::apply_public_html_security_headers;
 pub(in crate::server) use response::html_response;

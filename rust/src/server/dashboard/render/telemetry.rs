@@ -157,6 +157,8 @@ pub(in crate::server::dashboard) fn render_timeseries_page(
     period: &str,
     theme: &str,
     grouped: &Value,
+    account: Option<&str>,
+    model: Option<&str>,
 ) -> String {
     let grouped_json = escape_script_end_tags(&grouped_timeseries_json(grouped));
     let has_data = !grouped["points"].as_array().is_none_or(Vec::is_empty)
@@ -249,41 +251,69 @@ pub(in crate::server::dashboard) fn render_timeseries_page(
         "Timeseries ({} · group by {active_group_by})",
         html_escape(&bucket_label)
     );
+    let active_account = account.unwrap_or_default();
+    let active_model = model.unwrap_or_default();
+    let active_account_attr = html_escape(active_account);
+    let active_model_attr = html_escape(active_model);
+    let any_account_selected = if active_account.is_empty() {
+        " selected"
+    } else {
+        ""
+    };
+    let any_model_selected = if active_model.is_empty() {
+        " selected"
+    } else {
+        ""
+    };
+    let any_account_option =
+        format!("<option value=\"\"{any_account_selected}>(any account)</option>");
+    let any_model_option = format!("<option value=\"\"{any_model_selected}>(any model)</option>");
     // The page-level period selector is a separate GET form, so navigating it
     // would otherwise drop the filters chosen above. Carry them across.
     let carried_filters = format!(
-        "<input type=\"hidden\" name=\"bucket\" value=\"{}\"><input type=\"hidden\" name=\"group_by\" value=\"{}\"><input type=\"hidden\" name=\"metric\" value=\"{}\"><input type=\"hidden\" name=\"limit\" value=\"{}\">",
+        "<input type=\"hidden\" name=\"bucket\" value=\"{}\"><input type=\"hidden\" name=\"group_by\" value=\"{}\"><input type=\"hidden\" name=\"metric\" value=\"{}\"><input type=\"hidden\" name=\"limit\" value=\"{}\"><input type=\"hidden\" name=\"account\" value=\"{}\"><input type=\"hidden\" name=\"model\" value=\"{}\">",
         query_component(&active_bucket),
         query_component(&active_group_by),
         query_component(&active_metric),
-        active_limit
+        active_limit,
+        active_account_attr,
+        active_model_attr
     );
     let period_form = dashboard_period_selector(period, theme).replacen(
         "</form>",
         &format!("{carried_filters}</form>"),
         1,
     );
-    let account_options = data
-        .accounts
+    let mut account_names: Vec<String> = data.accounts.iter().map(|row| row.name.clone()).collect();
+    if !active_account.is_empty() && !account_names.iter().any(|name| name == active_account) {
+        account_names.push(active_account.to_owned());
+    }
+    let account_options = account_names
         .iter()
-        .map(|row| {
+        .map(|name| {
             format!(
-                "<option value=\"{}\">{}</option>",
-                html_escape(&row.name),
-                html_escape(&row.name)
+                "<option value=\"{}\"{}>{}</option>",
+                html_escape(name),
+                selected(name, active_account),
+                html_escape(name)
             )
         })
         .collect::<String>();
-    let model_options = data
+    let mut models = data
         .timeseries
         .iter()
         .map(|row| format!("{}/{}", row.model_id, row.provider_id))
-        .collect::<std::collections::BTreeSet<_>>()
+        .collect::<std::collections::BTreeSet<_>>();
+    if !active_model.is_empty() {
+        models.insert(active_model.to_owned());
+    }
+    let model_options = models
         .into_iter()
         .map(|model| {
             format!(
-                "<option value=\"{}\">{}</option>",
+                "<option value=\"{}\"{}>{}</option>",
                 html_escape(&model),
+                selected(&model, active_model),
                 html_escape(&model)
             )
         })
@@ -336,7 +366,7 @@ pub(in crate::server::dashboard) fn render_timeseries_page(
         )
     };
     format!(
-        "<h2>{heading}</h2>{}<form method=\"get\" class=\"filter-form timeseries-controls\" data-timeseries-controls aria-label=\"Timeseries filters\"><label>Bucket: <select name=\"bucket\">{bucket_options}</select></label><label>Group by: <select name=\"group_by\">{group_by_options}</select></label><label>Metric: <select name=\"metric\">{metric_options}</select></label><label>Limit: <select name=\"limit\">{limit_options}</select></label><label>Account: <select name=\"account\"><option value=\"\" selected>(any account)</option>{account_options}</select></label><label>Model: <select name=\"model\"><option value=\"\" selected>(any model)</option>{model_options}</select></label><input type=\"hidden\" name=\"period\" value=\"{}\"><input type=\"hidden\" name=\"theme\" value=\"{}\"><button type=\"submit\">Apply</button></form><section class=\"panel timeseries-chart-panel\"><h3>Usage breakdown</h3><div class=\"chart-container\"{chart_display}><canvas class=\"grouped-timeseries-chart\" role=\"img\" aria-label=\"Usage breakdown grouped by {active_group_by} for the selected period\" data-chart-id=\"grouped-timeseries-chart\" data-period=\"{}\" data-bucket=\"{active_bucket}\" data-group-by=\"{active_group_by}\" data-metric=\"{active_metric}\" data-limit=\"{active_limit}\" data-account=\"\" data-model=\"\"></canvas></div><p class=\"empty grouped-timeseries-empty\"{empty_display}>No requests in this window.</p><script type=\"application/json\" class=\"grouped-timeseries-data\" data-chart-id=\"grouped-timeseries-chart\">{grouped_json}</script></section><section class=\"panel\"><details class=\"advanced-details\"><summary>Grouped detail: {bucket_label} grouped by {active_group_by}</summary><div class=\"advanced-body\">{usage_table}</div></details></section><section class=\"panel\"><h3>Aggregate per bucket</h3>{aggregate_table}</section>",
+        "<h2>{heading}</h2>{}<form method=\"get\" class=\"filter-form timeseries-controls\" data-timeseries-controls aria-label=\"Timeseries filters\"><label>Bucket: <select name=\"bucket\">{bucket_options}</select></label><label>Group by: <select name=\"group_by\">{group_by_options}</select></label><label>Metric: <select name=\"metric\">{metric_options}</select></label><label>Limit: <select name=\"limit\">{limit_options}</select></label><label>Account: <select name=\"account\">{any_account_option}{account_options}</select></label><label>Model: <select name=\"model\">{any_model_option}{model_options}</select></label><input type=\"hidden\" name=\"period\" value=\"{}\"><input type=\"hidden\" name=\"theme\" value=\"{}\"><button type=\"submit\">Apply</button></form><section class=\"panel timeseries-chart-panel\"><h3>Usage breakdown</h3><div class=\"chart-container\"{chart_display}><canvas class=\"grouped-timeseries-chart\" role=\"img\" aria-label=\"Usage breakdown grouped by {active_group_by} for the selected period\" data-chart-id=\"grouped-timeseries-chart\" data-period=\"{}\" data-bucket=\"{active_bucket}\" data-group-by=\"{active_group_by}\" data-metric=\"{active_metric}\" data-limit=\"{active_limit}\" data-account=\"{active_account_attr}\" data-model=\"{active_model_attr}\"></canvas></div><p class=\"empty grouped-timeseries-empty\"{empty_display}>No requests in this window.</p><script type=\"application/json\" class=\"grouped-timeseries-data\" data-chart-id=\"grouped-timeseries-chart\">{grouped_json}</script></section><section class=\"panel\"><details class=\"advanced-details\"><summary>Grouped detail: {bucket_label} grouped by {active_group_by}</summary><div class=\"advanced-body\">{usage_table}</div></details></section><section class=\"panel\"><h3>Aggregate per bucket</h3>{aggregate_table}</section>",
         period_form,
         html_escape(period),
         html_escape(theme),
@@ -492,6 +522,53 @@ pub(in crate::server::dashboard) fn render_pings_page(
     )
 }
 
+/// The month labels across the top of a heatmap.
+///
+/// A month transition near the right edge would otherwise draw a label past
+/// the SVG's viewBox, where it is clipped mid-word. The label is skipped when
+/// its estimated width does not fit before the right margin.
+fn heatmap_month_labels(grid_start: i64, weeks: i64, left: i64, step: i64, max_x: i64) -> String {
+    let mut labels = String::new();
+    let mut prior_month = 0;
+    for week in 0..weeks {
+        let (_, month, _) = civil_date_from_days(grid_start + week * 7);
+        if month == prior_month {
+            continue;
+        }
+        prior_month = month;
+        let label = month_name(month);
+        let x = left + week * step;
+        // A heatmap label is 11px monospace; seven pixels per character plus
+        // a small right margin keeps it inside the viewBox.
+        let width = label.chars().count() as i64 * 7 + 4;
+        if x + width > max_x {
+            continue;
+        }
+        labels.push_str(&format!(
+            "<text x=\"{x}\" y=\"10\" class=\"heatmap-label\" text-anchor=\"start\">{label}</text>"
+        ));
+    }
+    labels
+}
+
+/// A visible low-to-high key for the heatmap's five activity levels.
+///
+/// The swatches carry the same colours the cells were rendered with, so a
+/// reader can judge a cell's level without hovering it.
+fn heatmap_legend(colors: &[String; 5]) -> String {
+    let mut legend = String::from(
+        r#"<div class="heatmap-legend"><span class="heatmap-legend-label">Less</span>"#,
+    );
+    for color in colors {
+        legend.push_str(&format!(
+            r#"<span class="heatmap-legend-swatch" style="background:{}" aria-hidden="true"></span>"#,
+            html_escape(color)
+        ));
+    }
+    legend.push_str(r#"<span class="heatmap-legend-label">More</span></div>"#);
+    legend
+}
+
 pub(in crate::server::dashboard) fn render_token_heatmap(
     rows: &[crate::db::DashboardTokenActivityRow],
     theme: &str,
@@ -537,19 +614,7 @@ pub(in crate::server::dashboard) fn render_token_heatmap(
             )
         })
         .collect::<String>();
-    let mut month_labels = String::new();
-    let mut prior_month = 0;
-    for week in 0..weeks {
-        let (_, month, _) = civil_date_from_days(grid_start + week * 7);
-        if month != prior_month {
-            prior_month = month;
-            month_labels.push_str(&format!(
-                "<text x=\"{}\" y=\"10\" class=\"heatmap-label\" text-anchor=\"start\">{}</text>",
-                left + week * step,
-                month_name(month)
-            ));
-        }
-    }
+    let month_labels = heatmap_month_labels(grid_start, weeks, left, step, svg_width);
     let mut cells = format!("{day_labels}{month_labels}");
     let mut hitboxes = String::new();
     for week in 0..weeks {
@@ -596,8 +661,9 @@ pub(in crate::server::dashboard) fn render_token_heatmap(
             ));
         }
     }
+    let legend = heatmap_legend(&colors);
     format!(
-        "<div class=\"heatmap\" tabindex=\"0\" role=\"region\" aria-label=\"Token activity heatmap, scroll horizontally for older weeks\"><svg width=\"{svg_width}\" height=\"{svg_height}\" viewBox=\"0 0 {svg_width} {svg_height}\" role=\"img\" aria-label=\"Token activity (last 180 days)\">{cells}</svg><div class=\"heatmap-overlay\" style=\"--heatmap-weeks: {weeks}\" aria-hidden=\"true\">{hitboxes}</div></div>"
+        "<div class=\"heatmap\" tabindex=\"0\" role=\"region\" aria-label=\"Token activity heatmap, scroll horizontally for older weeks\"><svg width=\"{svg_width}\" height=\"{svg_height}\" viewBox=\"0 0 {svg_width} {svg_height}\" role=\"img\" aria-label=\"Token activity (last 180 days)\">{cells}</svg><div class=\"heatmap-overlay\" style=\"--heatmap-weeks: {weeks}\" aria-hidden=\"true\">{hitboxes}</div></div>{legend}"
     )
 }
 
@@ -652,18 +718,7 @@ pub(in crate::server::dashboard) fn render_bandwidth_heatmap(
             top + day * step + cell / 2
         ));
     }
-    let mut last_month = 0;
-    for week in 0..weeks {
-        let (_, month, _) = civil_date_from_days(grid_start + week * 7);
-        if month != last_month {
-            last_month = month;
-            cells.push_str(&format!(
-                "<text x=\"{}\" y=\"10\" class=\"heatmap-label\" text-anchor=\"start\">{}</text>",
-                left + week * step,
-                month_name(month)
-            ));
-        }
-    }
+    cells.push_str(&heatmap_month_labels(start, weeks, left, step, width));
     let mut hitboxes = String::new();
     for week in 0..weeks {
         for weekday_offset in 0..7 {
@@ -713,7 +768,8 @@ pub(in crate::server::dashboard) fn render_bandwidth_heatmap(
             ));
         }
     }
+    let legend = heatmap_legend(&colors);
     format!(
-        "<div class=\"heatmap\" tabindex=\"0\" role=\"region\" aria-label=\"Bandwidth activity heatmap, scroll horizontally for older weeks\"><svg width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" role=\"img\" aria-label=\"Bandwidth activity (last 180 days)\">{cells}</svg><div class=\"heatmap-overlay\" style=\"--heatmap-weeks: {weeks}\" aria-hidden=\"true\">{hitboxes}</div></div>"
+        "<div class=\"heatmap\" tabindex=\"0\" role=\"region\" aria-label=\"Bandwidth activity heatmap, scroll horizontally for older weeks\"><svg width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" role=\"img\" aria-label=\"Bandwidth activity (last 180 days)\">{cells}</svg><div class=\"heatmap-overlay\" style=\"--heatmap-weeks: {weeks}\" aria-hidden=\"true\">{hitboxes}</div></div>{legend}"
     )
 }

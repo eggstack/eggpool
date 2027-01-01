@@ -171,6 +171,8 @@ fn timeseries_chart_contract_uses_a_canvas_even_without_rows() {
         "24h",
         "default",
         &empty,
+        None,
+        None,
     );
     assert!(html.contains("class=\"chart-container\""));
     assert!(html.contains("data-timeseries-controls"));
@@ -178,6 +180,93 @@ fn timeseries_chart_contract_uses_a_canvas_even_without_rows() {
     assert!(html.contains("class=\"grouped-timeseries-data\""));
     assert!(html.contains("Aggregate per bucket"));
     assert!(!html.contains("<section class=\"panel\" id=\"timeseries-chart\""));
+}
+
+#[test]
+fn timeseries_filters_reflect_the_submitted_account_and_model() {
+    let empty = serde_json::json!({
+        "bucket": "hour",
+        "group_by": "provider_model",
+        "metric": "requests",
+        "limit": 12,
+        "source": "empty",
+        "degraded_reason": "rollup_empty",
+        "buckets": [],
+        "series": [],
+        "points": [],
+        "bucket_totals": [],
+    });
+    let html = super::render_timeseries_page(
+        &crate::db::DashboardData::default(),
+        "24h",
+        "Nord",
+        &empty,
+        Some("account-b"),
+        Some("vendor/model"),
+    );
+    assert!(
+        html.contains("data-account=\"account-b\" data-model=\"vendor/model\""),
+        "{html}"
+    );
+    assert!(
+        html.contains("<option value=\"account-b\" selected=\"selected\">account-b</option>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<option value=\"vendor/model\" selected=\"selected\">vendor/model</option>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<input type=\"hidden\" name=\"account\" value=\"account-b\">"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<input type=\"hidden\" name=\"model\" value=\"vendor/model\">"),
+        "{html}"
+    );
+    assert!(
+        !html.contains("<option value=\"\" selected>(any account)</option>"),
+        "{html}"
+    );
+    assert!(
+        !html.contains("<option value=\"\" selected>(any model)</option>"),
+        "{html}"
+    );
+
+    let default_html = super::render_timeseries_page(
+        &crate::db::DashboardData::default(),
+        "24h",
+        "Nord",
+        &empty,
+        None,
+        None,
+    );
+    assert!(
+        default_html.contains("<option value=\"\" selected>(any account)</option>"),
+        "{default_html}"
+    );
+    assert!(
+        default_html.contains("<option value=\"\" selected>(any model)</option>"),
+        "{default_html}"
+    );
+    assert!(
+        default_html.contains("data-account=\"\" data-model=\"\""),
+        "{default_html}"
+    );
+}
+
+#[test]
+fn reliability_chart_labels_attempt_outcomes_truthfully() {
+    let html =
+        super::render_reliability_page(&crate::db::DashboardData::default(), "24h", "default");
+    assert!(html.contains("<h3>Attempts by outcome</h3>"), "{html}");
+    assert!(
+        html.contains(
+            "aria-label=\"Success, retry, and failed attempt counts over the selected period\""
+        ),
+        "{html}"
+    );
+    assert!(!html.contains("Attempts by provider"), "{html}");
 }
 
 #[test]
@@ -1234,6 +1323,44 @@ fn token_heatmap_emits_bounded_theme_aware_calendar_markup() {
     assert!(html.contains("data-tooltip=\""));
     let hitboxes = html.matches("class=\"heatmap-hitbox\"").count();
     assert!(matches!(hitboxes, 182 | 189));
+    assert!(html.contains("class=\"heatmap-legend\""), "{html}");
+    assert_eq!(
+        html.matches("class=\"heatmap-legend-swatch\"").count(),
+        5,
+        "the level legend shows every heatmap shade"
+    );
+    // Month labels are clipped to the SVG rather than running past its edge.
+    let svg_width: i64 = html
+        .split("<svg width=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .and_then(|value| value.parse().ok())
+        .expect("the heatmap carries its SVG width");
+    let mut rest = html.as_str();
+    let mut month_labels = 0;
+    while let Some(index) = rest.find("y=\"10\" class=\"heatmap-label\"") {
+        let before = &rest[..index];
+        let x_start = before
+            .rfind("<text x=\"")
+            .expect("a month label carries an x coordinate");
+        let x_text = &before[x_start + "<text x=\"".len()..];
+        let x: i64 = x_text
+            .split('"')
+            .next()
+            .and_then(|value| value.parse().ok())
+            .expect("the month label x coordinate parses");
+        let after = &rest[index..];
+        let label_start = after.find('>').expect("the month label opens") + 1;
+        let label_end = after.find("</text>").expect("the month label closes");
+        let label = &after[label_start..label_end];
+        assert!(
+            x + label.chars().count() as i64 * 7 <= svg_width,
+            "month label {label} at {x} clips past {svg_width}"
+        );
+        month_labels += 1;
+        rest = &after[label_end..];
+    }
+    assert!(month_labels > 0, "the heatmap still labels its months");
 }
 
 #[test]
@@ -1249,6 +1376,8 @@ fn bandwidth_heatmap_uses_byte_totals_and_byte_tooltips() {
     assert!(html.contains("aria-label=\"Bandwidth activity (last 180 days)\""));
     assert!(html.contains("2.0 KB in · 4.1 KB out · 2 requests"));
     assert!(!html.contains("1234 tokens"));
+    assert!(html.contains("class=\"heatmap-legend\""), "{html}");
+    assert_eq!(html.matches("class=\"heatmap-legend-swatch\"").count(), 5);
 }
 
 #[test]
@@ -2041,6 +2170,8 @@ fn every_chart_canvas_carries_an_accessible_name() {
             "points": [],
             "bucket_totals": [],
         }),
+        None,
+        None,
     );
     assert!(html.contains("role=\"img\""));
     assert!(html.contains("aria-label=\"Usage breakdown grouped by"));
@@ -2482,6 +2613,8 @@ fn the_timeseries_grouped_detail_is_disclosed() {
             "points": [],
             "bucket_totals": [],
         }),
+        None,
+        None,
     );
     assert!(html.contains("<details class=\"advanced-details\"><summary>Grouped detail: hour buckets grouped by provider_model</summary>"));
     assert!(html.contains("</details>"));
